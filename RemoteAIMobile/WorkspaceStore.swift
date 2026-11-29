@@ -3691,6 +3691,21 @@ final class WorkspaceStore: ObservableObject {
                 // of the CLI/provider state; cached event replay is not such proof.
                 await markCLIErrorSourceRecovered("windows-agent")
                 await markCLIErrorSourceRecovered("relay")
+                // A successful status read resolves only that read's prior failure;
+                // rejected sends/configuration and API failures retain their outcome.
+                if var history = cliErrorHistoryBySession[sessionId] {
+                    let at = Date().formatted(.iso8601)
+                    for index in history.indices where history[index].source == "windows-agent"
+                        && history[index].code == "INTERNAL_ERROR"
+                        && history[index].message.hasPrefix("getSessionStatus:")
+                        && !history[index].recovered {
+                        history[index].recovered = true
+                        history[index].recoveredAt = at
+                        history[index].retrying = false
+                    }
+                    cliErrorHistoryBySession[sessionId] = history
+                    try? await cache.put(history, key: "cli.errors.\(sessionId)")
+                }
             }
             if !isRead {
                 await finishPendingOperation(key: key, machineId: machineId, expectedCommandId: commandId)
