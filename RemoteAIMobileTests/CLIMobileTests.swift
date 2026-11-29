@@ -3,6 +3,39 @@ import XCTest
 
 final class CLIMobileTests: XCTestCase {
     @MainActor
+    func testOpeningCLIHistoryReconcilesRejectedSendWithoutResubmittingUnknownOnes() async throws {
+        for status in ["FAILED", "NOT_FOUND", "UNKNOWN_DELIVERY"] {
+            let cache = try SQLiteStore.inMemory()
+            let transport = CLIPersistedRejectionTransport(status: status)
+            let store = WorkspaceStore(transport: transport, cache: cache)
+            await store.start()
+            let runtime = try XCTUnwrap(store.runtimes.first { $0.id == "runtime.codex" })
+            await store.refreshRuntime(runtime)
+            let instance = try XCTUnwrap(store.instances.first { $0.id == "codex.6" })
+            await store.refreshSessions(runtime: runtime, instance: instance)
+            let command = RemoteCommand.make(machineId: store.machine.id, runtimeId: runtime.id,
+                instanceId: instance.id, sessionId: "codex6-a", action: "sendMessage", payload: ["text": .string("rejected original")])
+            let key = "pending.command.\(store.machine.id).\(command.commandId.uuidString.lowercased())"
+            try await cache.put(command, key: key)
+            let optimistic = ChatMessage(id: command.commandId.uuidString, sessionId: "codex6-a", sequence: nil,
+                role: .user, kind: .text, text: "rejected original", toolName: nil, toolStatus: nil, detail: nil, createdAt: Date())
+            try await cache.upsertMessages([optimistic])
+            await store.loadSession("codex6-a")
+            let actions = await transport.actions
+            XCTAssertTrue(actions.contains("getCommandOutcome"))
+            XCTAssertFalse(actions.contains("sendMessage"))
+            let cached = try await cache.recentMessages(sessionId: "codex6-a", limit: 100)
+            XCTAssertEqual(cached.contains { $0.id == optimistic.id }, status != "FAILED")
+            let pending = try await cache.get(RemoteCommand.self, key: key)
+            XCTAssertEqual(pending != nil, status != "FAILED")
+            if status == "FAILED" {
+                XCTAssertEqual(store.commandStates[command.commandId], .failed)
+                XCTAssertTrue(store.cliErrorHistoryBySession["codex6-a", default: []].contains { $0.code == "CAPABILITY_DENIED" })
+            }
+            await store.suspend()
+        }
+    }
+    @MainActor
     func testManagedToolLiveAndHistoryUseOneEventIdentityAndReplaceLegacyRow() async throws {
         let cache = try SQLiteStore.inMemory()
         let mock = MockTransport(historyCount: 0)
@@ -465,6 +498,28 @@ private actor CLISnapshotTransport: Transport {
             result = try JSONValue.encode([ServerSession(sessionId: "snapshot-session", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.remoteai", externalId: "native-uuid", title: "Existing", canonicalUrl: nil, status: "idle", metadata: metadata, createdAt: at, updatedAt: at, lastVisited: nil)])
         } else { result = .object(metadata) }
         return CommandResponseEnvelope(ok: true, result: result, error: nil, idempotentReplay: nil)
+    }
+}
+
+private actor CLIPersistedRejectionTransport: Transport {
+    let base = MockTransport(historyCount: 0)
+    let status: String
+    private(set) var actions: [String] = []
+    init(status: String) { self.status = status }
+    var isConnected: Bool { get async { await base.isConnected } }
+    func connect() async throws { try await base.connect() }
+    func disconnect() async { await base.disconnect() }
+    func eventStream() async -> AsyncStream<RemoteEvent> { await base.eventStream() }
+    func healthStream() async -> AsyncStream<TransportHealthEvent> { await base.healthStream() }
+    func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
+        actions.append(command.action)
+        if command.action == "getCommandOutcome" {
+            return CommandResponseEnvelope(ok: true, result: .object([
+                "status": .string(status), "outcome": .object(["ok": .bool(false),
+                    "error": .object(["code": .string("CAPABILITY_DENIED"), "message": .string("Windows upstream credentials or CLI unavailable"), "retryable": .bool(false)])])
+            ]), error: nil, idempotentReplay: nil)
+        }
+        return try await base.execute(command)
     }
 }
 

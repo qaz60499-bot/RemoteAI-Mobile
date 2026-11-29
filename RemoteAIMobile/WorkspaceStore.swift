@@ -2227,6 +2227,9 @@ final class WorkspaceStore: ObservableObject {
                 cliHistoryBefore[sessionId] = page.beforeCursor
             }
             await reconcilePendingUnknownCommands(with: authoritativeItems, sessionId: sessionId)
+            if route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode" {
+                await reconcileRejectedCLISends(persistedPending, sessionId: sessionId, generation: generation)
+            }
             for remoteUser in authoritativeItems where remoteUser.role == .user {
                 await reconcileOptimisticUserEcho(remoteUser, sessionId: sessionId)
             }
@@ -6436,6 +6439,42 @@ final class WorkspaceStore: ObservableObject {
             if !changed.isEmpty { messagesBySession[sessionId] = local }
         }
         if !changed.isEmpty { try? await cache.upsertMessages(changed) }
+    }
+
+    private func reconcileRejectedCLISends(_ pending: [RemoteCommand], sessionId: String, generation: UInt64) async {
+        let activeTransport = transport
+        let activeMachineId = machine.id
+        for command in pending where command.action == "sendMessage" && command.sessionId == sessionId {
+            guard commandStates[command.commandId] == .unknown else { continue }
+            do {
+                // Opening history is read-only, including when Windows has no receipt.
+                let query = RemoteCommand.make(machineId: activeMachineId, runtimeId: command.runtimeId,
+                    instanceId: command.instanceId, sessionId: sessionId, action: "getCommandOutcome",
+                    payload: ["targetCommandId": .string(command.commandId.uuidString)])
+                let response = try await activeTransport.execute(query)
+                guard generation == lifecycleGeneration, transport === activeTransport,
+                      machine.id == activeMachineId, !isSuspended else { return }
+                guard response.ok, let result = response.result?.objectValue,
+                      result["status"]?.stringValue == "FAILED",
+                      let outcome = try result["outcome"]?.decode(CommandResponseEnvelope.self),
+                      !outcome.ok, let rejection = outcome.error,
+                      rejection.code == "CAPABILITY_DENIED" else { continue }
+                // This rejection occurs before dispatch; preserve its error, not a
+                // phantom delivered user turn. Other uncertain failures stay pending.
+                commandStates[command.commandId] = .failed
+                try? await cache.remove(key: Self.pendingCommandKey(command.commandId, machineId: activeMachineId))
+                await removeOptimisticCommandMessage(commandId: command.commandId, sessionId: sessionId)
+                if !(cliErrorHistoryBySession[sessionId] ?? []).contains(where: {
+                    $0.code == rejection.code && $0.message.contains(rejection.message)
+                }) {
+                    await recordCLIError(from: TransportError.remote(rejection.code, rejection.message),
+                        sessionId: sessionId, action: "sendMessage", unknownDelivery: false)
+                }
+                cliReceipts[sessionId] = "已核对 Windows 回执：此前发送被拒绝，未提交给 CLI。错误记录保留。"
+            } catch {
+                // A failed receipt read never authorizes resubmission or cache deletion.
+            }
+        }
     }
 
     private func reconcilePendingUnknownCommands(with remote: [ChatMessage], sessionId: String) async {
