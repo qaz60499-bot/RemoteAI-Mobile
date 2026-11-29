@@ -3,6 +3,43 @@ import XCTest
 
 final class CLIMobileTests: XCTestCase {
     @MainActor
+    func testManagedToolLiveAndHistoryUseOneEventIdentityAndReplaceLegacyRow() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let mock = MockTransport(historyCount: 0)
+        let store = WorkspaceStore(transport: mock, cache: cache)
+        await store.start()
+        let runtime = try XCTUnwrap(store.runtimes.first { $0.id == "runtime.codex" })
+        await store.refreshRuntime(runtime)
+        let instance = try XCTUnwrap(store.instances.first { $0.id == "codex.6" })
+        await store.refreshSessions(runtime: runtime, instance: instance)
+        let at = Date(timeIntervalSince1970: 1_790_000_000)
+        let legacy = ChatMessage(id: "tool-codex6-a-call-1", sessionId: "codex6-a", sequence: nil,
+                                 role: .tool, kind: .toolEvent, text: "", toolName: "Read", toolStatus: "Running", detail: "old", createdAt: at)
+        try await cache.upsertMessages([legacy])
+        await store.loadSession("codex6-a")
+        let event = RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: 1201, machineId: "my-pc",
+                                runtimeId: "runtime.codex", instanceId: "codex.6", sessionId: "codex6-a", type: "TOOL_FINISHED",
+                                payload: ["tool": .object(["id": .string("call-1"), "name": .string("Read"), "summary": .string("actual file contents")])], createdAt: at)
+        let canonical = try XCTUnwrap(ServerMessage.cliToolEvent(event))
+        await mock.injectEvent(event, deliverLive: true)
+        for _ in 0..<100 {
+            if (try? await cache.lastSequence()) == 1201 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        await mock.appendHistoryMessage(canonical)
+        await store.loadSession("codex6-a")
+        let tools = store.messagesBySession["codex6-a", default: []].filter { $0.kind == .toolEvent }
+        XCTAssertEqual(tools.map(\.id), [canonical.messageId])
+        XCTAssertEqual(tools.first?.createdAt, at)
+        XCTAssertEqual(tools.first?.toolStatus, "Completed")
+        XCTAssertTrue(tools.first?.detail?.contains("actual file contents") == true)
+        let persisted = try await cache.recentMessages(sessionId: "codex6-a", limit: 100)
+        XCTAssertFalse(persisted.contains { $0.id == legacy.id })
+        XCTAssertEqual(persisted.filter { $0.id == canonical.messageId }.count, 1)
+        await store.suspend()
+    }
+
+    @MainActor
     func testAuthenticatedCLIStatusRecoversLateLoadedTransportErrorsOnly() async throws {
         let cache = try SQLiteStore.inMemory()
         let agent = CLIErrorRecord.make(code: "AGENT_OFFLINE", message: "offline before app launch", sessionId: nil, source: "windows-agent")

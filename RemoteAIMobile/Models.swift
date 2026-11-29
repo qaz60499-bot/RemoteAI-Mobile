@@ -785,6 +785,21 @@ extension ServerSession {
 }
 
 extension ServerMessage {
+    static func cliToolEvent(_ event: RemoteEvent) -> ServerMessage? {
+        guard let sessionId = event.sessionId,
+              ["runtime.codex", "runtime.cloudcode"].contains(event.runtimeId),
+              ["TOOL_STARTED", "TOOL_FINISHED"].contains(event.type) else { return nil }
+        var tool = event.payload["tool"]?.objectValue ?? ["name": .string(event.payload["tool"]?.stringValue ?? "Tool")]
+        guard tool["name"]?.stringValue != "reasoning" else { return nil }
+        tool["summary"] = event.payload["summary"] ?? tool["summary"] ?? .string("")
+        tool["eventType"] = .string(event.type)
+        tool["eventId"] = .string(event.eventId.uuidString.lowercased())
+        tool["eventSequence"] = .number(Double(event.sequence))
+        guard let data = try? JSONEncoder().encode(tool), let content = String(data: data, encoding: .utf8) else { return nil }
+        return ServerMessage(messageId: "cli-tool-event-\(event.eventId.uuidString.lowercased())", sessionId: sessionId,
+                             role: "tool", content: content, externalId: nil, createdAt: event.createdAt)
+    }
+
     var chatMessage: ChatMessage {
         let mappedRole = MessageRole(rawValue: role.lowercased()) ?? .system
         let isCLITool = mappedRole == .tool && messageId.hasPrefix("cli-tool-")
@@ -797,6 +812,9 @@ extension ServerMessage {
             let isError = (tool?["is_error"] as? Bool) == true
             // A historical invocation alone does not prove completion or activity.
             message.toolStatus = isError ? "Failed" : "Recorded"
+            if tool?["eventType"] as? String == "TOOL_FINISHED" {
+                message.toolStatus = isError ? "Failed" : "Completed"
+            }
         }
         message.providerMessageId = externalId
         return message

@@ -2235,6 +2235,9 @@ final class WorkspaceStore: ObservableObject {
                 await reconcileAntigravityAuthoritativeAssistantWindow(authoritativeItems, sessionId: sessionId)
             }
             try? await cache.upsertMessages(authoritativeItems)
+            if route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode" {
+                await removeLegacyCLIToolRows(replacedBy: authoritativeItems, sessionId: sessionId)
+            }
             merge(authoritativeItems, into: sessionId)
             // A user-requested Provider resync has now reconciled actual history.
             // Discard any older coalesced delta display for this exact Chat,
@@ -2765,6 +2768,9 @@ final class WorkspaceStore: ObservableObject {
                 page = Page(items: local, beforeCursor: local.first?.cursor, hasMore: local.count == 40)
             }
             try? await cache.upsertMessages(page.items)
+            if let route = routeForSession(sessionId), ["runtime.codex", "runtime.cloudcode"].contains(route.runtimeId) {
+                await removeLegacyCLIToolRows(replacedBy: page.items, sessionId: sessionId)
+            }
             merge(page.items, into: sessionId)
             if isWebRemoteRead && !page.items.isEmpty
                 && page.serverStartProven != true
@@ -3019,6 +3025,9 @@ final class WorkspaceStore: ObservableObject {
                 }
             }
 
+            if runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode" {
+                commandStates[commandId] = .unknown
+            }
             errors[sessionId] = messageCommandPersisted
                 ? "Connection dropped while sending. RemoteAI retried the same operation safely, but delivery is still unknown; Retry continues to use the same command ID."
                 : "Attachment transfer was interrupted before message delivery was attempted. Retry from the composer reuses the same operation ID."
@@ -5359,6 +5368,18 @@ final class WorkspaceStore: ObservableObject {
             // remains authoritative, while suppressing this UI-only work avoids dozens
             // of ObservableObject invalidations when reconnecting after a short gap.
             if suppressTransientPresentation { return }
+            if event.runtimeId == "runtime.codex" || event.runtimeId == "runtime.cloudcode" {
+                guard let canonical = ServerMessage.cliToolEvent(event) else { return }
+                let message = canonical.chatMessage
+                await removeLegacyCLIToolRows(replacedBy: [message], sessionId: sessionId)
+                merge([message], into: sessionId)
+                try? await cache.upsertMessages([message])
+                markLiveRunActivity(sessionId: sessionId, at: event.createdAt)
+                if event.type == "TOOL_STARTED" { setSessionState(sessionId, .busy) }
+                liveRunStatusBySession[sessionId] = event.type == "TOOL_FINISHED"
+                    ? "\(message.toolName ?? "工具") 已完成，继续处理中…" : "正在运行 \(message.toolName ?? "工具")…"
+                return
+            }
             let completed = event.type == "TOOL_FINISHED"
             let toolValue = event.payload["tool"]
             let toolObject = toolValue?.objectValue
@@ -6514,6 +6535,16 @@ final class WorkspaceStore: ObservableObject {
             "session": sessionId,
             "removedAssistantRows": String(staleIDs.count),
         ])
+    }
+
+    private func removeLegacyCLIToolRows(replacedBy incoming: [ChatMessage], sessionId: String) async {
+        for message in incoming where message.id.hasPrefix("cli-tool-event-") {
+            guard let raw = try? JSONSerialization.jsonObject(with: Data(message.text.utf8)),
+                  let tool = raw as? [String: Any], let toolId = tool["id"] as? String else { continue }
+            let legacyId = "tool-\(sessionId)-\(toolId)"
+            messagesBySession[sessionId]?.removeAll { $0.id == legacyId }
+            try? await cache.deleteMessage(id: legacyId)
+        }
     }
 
     private func merge(_ incoming: [ChatMessage], into sessionId: String, removing removedIDs: Set<String> = []) {
