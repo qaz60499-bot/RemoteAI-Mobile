@@ -29,6 +29,7 @@ final class CLIMobileTests: XCTestCase {
     func testCLIReconnectionRejectionSurvivesSuccessfulStatusRefresh() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = CLIReconnectRejectionTransport()
+        try await transport.connect()
         let store = WorkspaceStore(transport: transport, cache: cache)
         store.machine.state = .online
         let commandId = UUID()
@@ -373,7 +374,7 @@ private actor CLIReconnectRejectionTransport: Transport {
     private(set) var actions: [String] = []
     private(set) var sendIDs: [UUID] = []
     var isConnected: Bool { true }
-    func connect() async throws {}
+    func connect() async throws { try await base.connect() }
     func disconnect() async {}
     func eventStream() async -> AsyncStream<RemoteEvent> { AsyncStream { $0.finish() } }
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
