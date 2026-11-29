@@ -31,8 +31,9 @@ struct RootView: View {
     @State private var visible = false
     private var currentCLISessions: [SessionDescriptor] {
         let ids = Set(store.instances.filter { CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }.map(\.id))
-        return store.sessions.filter { ids.contains($0.instanceId) && CLISessionDirectory.section(store.cliStatus[$0.id] ?? $0.cliMetadata ?? [:]) == .current }
-            .sorted { $0.orderingDate > $1.orderingDate }
+        return CLISessionDirectory.ordered(store.sessions.filter {
+            ids.contains($0.instanceId) && CLISessionDirectory.section(store.cliStatus[$0.id] ?? $0.cliMetadata ?? [:]) == .current
+        }, category: .current)
     }
     var body: some View {
         NavigationView {
@@ -60,6 +61,13 @@ struct RootView: View {
                         }
                     }
                 }
+                Section("CLI 历史与管理") {
+                    ForEach(store.runtimes.filter { $0.kind == .cloudcode || $0.kind == .codex }) { runtime in
+                        NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
+                            Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
+                        }
+                    }
+                }
                 Section("当前电脑 CLI · \(currentCLISessions.count)") {
                     ForEach(currentCLISessions) { session in
                         if let instance = store.instances.first(where: { $0.id == session.instanceId }),
@@ -70,13 +78,6 @@ struct RootView: View {
                         }
                     }
                     if currentCLISessions.isEmpty { Text("尚未确认正在运行的 CLI。可下拉刷新或查看历史会话。").font(.footnote).foregroundColor(.secondary) }
-                }
-                Section("CLI 历史与管理") {
-                    ForEach(store.runtimes.filter { $0.kind == .cloudcode || $0.kind == .codex }) { runtime in
-                        NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
-                            Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
-                        }
-                    }
                 }
                 Section("Runtimes") {
                     ForEach(store.runtimes) { runtime in

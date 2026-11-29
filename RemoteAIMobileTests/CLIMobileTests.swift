@@ -93,6 +93,18 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(store.commandStates[commandId], .unknown)
     }
 
+    func testCurrentCLIRowsStayInPlaceWhenAnotherSessionProducesOutput() {
+        let at = Date(timeIntervalSince1970: 1_790_000_000)
+        let first = SessionDescriptor(id: "a", instanceId: "cli", title: "First", state: .idle, updatedAt: at)
+        var second = SessionDescriptor(id: "b", instanceId: "cli", title: "Second", state: .idle, updatedAt: at.addingTimeInterval(-1))
+        let initial = CLISessionDirectory.ordered([second, first], category: .current).map(\.id)
+        second.updatedAt = at.addingTimeInterval(30)
+        second.lastActivityAt = at.addingTimeInterval(60)
+        XCTAssertEqual(CLISessionDirectory.ordered([second, first], category: .current).map(\.id), initial)
+        XCTAssertEqual(CLISessionDirectory.ordered([first, second], category: .history).map(\.id), ["b", "a"])
+        XCTAssertEqual(CLISessionDirectory.ordered([second], category: .current).map(\.id), ["b"])
+    }
+
     func testCLIDirectoryKeepsSubtasksAndExitedHistoryOutOfCurrentProcesses() {
         XCTAssertTrue(CLISessionDirectory.needsLiveRefresh(["cliMobile": .bool(true), "activeProcessCount": .number(2)], managed: false))
         XCTAssertFalse(CLISessionDirectory.needsLiveRefresh(["cliMobile": .bool(true), "activeProcessCount": .number(0)], managed: false))

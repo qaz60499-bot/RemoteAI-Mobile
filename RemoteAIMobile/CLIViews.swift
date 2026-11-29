@@ -259,6 +259,13 @@ enum CLISessionSection: String, CaseIterable {
 }
 
 enum CLISessionDirectory {
+    static func ordered(_ sessions: [SessionDescriptor], category: CLISessionSection) -> [SessionDescriptor] {
+        sessions.sorted {
+            // Live output must not move a row underneath the operator's finger.
+            if category == .current || $0.orderingDate == $1.orderingDate { return $0.id < $1.id }
+            return $0.orderingDate > $1.orderingDate
+        }
+    }
     static func needsLiveRefresh(_ config: [String: JSONValue], managed: Bool) -> Bool {
         config["cliMobile"]?.boolValue == true && (managed || (config["activeProcessCount"]?.intValue ?? 1) > 0)
     }
@@ -364,13 +371,14 @@ struct CLIRuntimeView: View {
     }
     private func sessions(in category: CLISessionSection) -> [SessionDescriptor] {
         let instancesByID = Dictionary(uniqueKeysWithValues: instances.map { ($0.id, $0) })
-        return store.sessions.filter { session in
+        let rows = store.sessions.filter { session in
             guard let instance = instancesByID[session.instanceId] else { return false }
             let metadata = store.cliStatus[session.id] ?? session.cliMetadata ?? [:]
             let activeCount = instance.config["activeProcessCount"]?.intValue
             guard CLISessionDirectory.section(metadata, activeProcessCount: activeCount) == category else { return false }
             return search.isEmpty || session.title.localizedCaseInsensitiveContains(search) || (session.workingDirectory ?? "").localizedCaseInsensitiveContains(search)
-        }.sorted { $0.orderingDate > $1.orderingDate }
+        }
+        return CLISessionDirectory.ordered(rows, category: category)
     }
     @ViewBuilder private func sessionLinks(_ rows: [SessionDescriptor]) -> some View {
         ForEach(rows) { session in
