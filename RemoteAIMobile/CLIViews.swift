@@ -1116,7 +1116,10 @@ struct CLINextCallView: View {
     var body: some View {
         NavigationView {
             Form {
-                Picker("中转站", selection: $upstreamId) {
+                Picker("中转站", selection: Binding(get: { upstreamId }, set: { value in
+                    upstreamId = value
+                    model = selected?.defaultModel ?? selected?.models.first ?? ""
+                })) {
                     ForEach(instance.cliUpstreams.filter(\.credentialAvailable)) { Text("\($0.label) · \($0.host)").tag($0.id) }
                 }
                 if let selected { Picker("模型", selection: $model) { ForEach(selected.models, id: \.self) { Text($0).tag($0) } } }
@@ -1136,8 +1139,11 @@ struct CLINextCallView: View {
                     }.disabled(busy || selected == nil || model.isEmpty)
                 }
             }
-            .onAppear { upstreamId = session.cliMetadata?["upstreamId"]?.stringValue ?? ""; model = session.cliMetadata?["model"]?.stringValue ?? "" }
-            .onChange(of: upstreamId) { _ in model = selected?.defaultModel ?? selected?.models.first ?? "" }
+            .onAppear {
+                let current = store.cliStatus[session.id] ?? session.cliMetadata ?? [:]
+                upstreamId = current["upstreamId"]?.stringValue ?? ""
+                model = current["model"]?.stringValue ?? ""
+            }
         }
     }
 }
