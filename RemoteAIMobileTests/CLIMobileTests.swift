@@ -8,11 +8,13 @@ final class CLIMobileTests: XCTestCase {
             let cache = try SQLiteStore.inMemory()
             let transport = CLIPersistedRejectionTransport(status: status)
             let store = WorkspaceStore(transport: transport, cache: cache)
-            await store.start()
-            let runtime = try XCTUnwrap(store.runtimes.first { $0.id == "runtime.codex" })
-            await store.refreshRuntime(runtime)
-            let instance = try XCTUnwrap(store.instances.first { $0.id == "codex.6" })
-            await store.refreshSessions(runtime: runtime, instance: instance)
+            try await transport.connect()
+            store.machine.state = .online
+            let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+            let instance = InstanceDescriptor(id: "codex.6", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+            store.runtimes = [runtime]
+            store.instances = [instance]
+            store.sessions = [SessionDescriptor(id: "codex6-a", instanceId: instance.id, title: "Existing", state: .idle, updatedAt: Date())]
             let command = RemoteCommand.make(machineId: store.machine.id, runtimeId: runtime.id,
                 instanceId: instance.id, sessionId: "codex6-a", action: "sendMessage", payload: ["text": .string("rejected original")])
             let key = "pending.command.\(store.machine.id).\(command.commandId.uuidString.lowercased())"
