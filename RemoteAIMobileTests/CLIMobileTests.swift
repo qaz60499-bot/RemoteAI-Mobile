@@ -2,6 +2,53 @@ import XCTest
 @testable import RemoteAIMobile
 
 final class CLIMobileTests: XCTestCase {
+    @MainActor
+    func testAuthenticatedCLIStatusRecoversLateLoadedTransportErrorsOnly() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let agent = CLIErrorRecord.make(code: "AGENT_OFFLINE", message: "offline before app launch", sessionId: nil, source: "windows-agent")
+        let relay = CLIErrorRecord.make(code: "RELAY_DISCONNECTED", message: "old disconnect", sessionId: nil, source: "relay")
+        let provider = CLIErrorRecord.make(code: "HTTP_502", message: "real API failure", sessionId: "s", source: "model-api")
+        try await cache.put([agent, relay], key: "cli.global.errors")
+        try await cache.put([provider], key: "cli.errors.s")
+        let transport = CLISnapshotTransport(metadata: ["cliState": .string("recovery_pending")], at: Date())
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        await store.loadSession("s")
+        XCTAssertTrue(store.globalTransportErrors.allSatisfy { !$0.recovered })
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: "my-pc", kind: .cloudcode, name: "Claude")
+        let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+        let ok = await store.cliAction(runtime: runtime, instance: instance, sessionId: "s", action: "getSessionStatus")
+        XCTAssertTrue(ok)
+        XCTAssertTrue(store.globalTransportErrors.allSatisfy { $0.recovered && $0.recoveredAt != nil })
+        XCTAssertFalse(try XCTUnwrap(store.cliErrorHistoryBySession["s"]?.first).recovered)
+        let persisted = try await cache.get([CLIErrorRecord].self, key: "cli.global.errors")
+        XCTAssertEqual(persisted?.filter(\.recovered).count, 2)
+    }
+
+    @MainActor
+    func testCLIReconnectionRejectionSurvivesSuccessfulStatusRefresh() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = CLIReconnectRejectionTransport()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let commandId = UUID()
+        let sent = await store.send(text: "one independent task", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.remoteai", sessionId: "s", commandId: commandId)
+        XCTAssertFalse(sent)
+        let actions = await transport.actions
+        XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 2) // first dispatch failed before reaching Windows
+        XCTAssertEqual(actions.filter { $0 == "getCommandOutcome" }.count, 1)
+        let ids = await transport.sendIDs
+        XCTAssertEqual(Set(ids), Set([commandId]))
+        let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: "my-pc", kind: .cloudcode, name: "Claude")
+        let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+        _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: "s", action: "getSessionStatus")
+        let errors = try await cache.get([CLIErrorRecord].self, key: "cli.errors.s")
+        let rejection = try XCTUnwrap(errors?.first { $0.code == "CAPABILITY_DENIED" })
+        XCTAssertFalse(rejection.recovered)
+        XCTAssertTrue(rejection.message.contains("Windows upstream credentials or CLI unavailable"))
+        XCTAssertEqual(store.commandStates[commandId], .unknown)
+    }
+
     func testCLIDirectoryKeepsSubtasksAndExitedHistoryOutOfCurrentProcesses() {
         XCTAssertTrue(CLISessionDirectory.needsLiveRefresh(["cliMobile": .bool(true), "activeProcessCount": .number(2)], managed: false))
         XCTAssertFalse(CLISessionDirectory.needsLiveRefresh(["cliMobile": .bool(true), "activeProcessCount": .number(0)], managed: false))
@@ -318,6 +365,31 @@ final class CLIMobileTests: XCTestCase {
         try await cache.put([record], key: "cli.errors.s-err")
         await store.loadSession("s-err")
         XCTAssertEqual(store.cliErrorHistoryBySession["s-err"]?.count, 1)
+    }
+}
+
+private actor CLIReconnectRejectionTransport: Transport {
+    let base = MockTransport(historyCount: 0)
+    private(set) var actions: [String] = []
+    private(set) var sendIDs: [UUID] = []
+    var isConnected: Bool { true }
+    func connect() async throws {}
+    func disconnect() async {}
+    func eventStream() async -> AsyncStream<RemoteEvent> { AsyncStream { $0.finish() } }
+    func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
+        actions.append(command.action)
+        if command.action == "sendMessage" {
+            sendIDs.append(command.commandId)
+            if sendIDs.count == 1 { throw TransportError.disconnected }
+            throw TransportError.remote("CAPABILITY_DENIED", "Windows upstream credentials or CLI unavailable")
+        }
+        if command.action == "getCommandOutcome" {
+            return CommandResponseEnvelope(ok: true, result: .object(["status": .string("NOT_FOUND")]), error: nil, idempotentReplay: nil)
+        }
+        if command.action == "getSessionStatus" {
+            return CommandResponseEnvelope(ok: true, result: .object(["cliState": .string("recovery_pending")]), error: nil, idempotentReplay: nil)
+        }
+        return try await base.execute(command)
     }
 }
 

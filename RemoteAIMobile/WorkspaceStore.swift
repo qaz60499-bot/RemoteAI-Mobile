@@ -3008,6 +3008,12 @@ final class WorkspaceStore: ObservableObject {
                         continue
                     } catch {
                         DiagnosticsLog.shared.record("send_reconnect_abort", fields: Self.diagnosticFields(for: error, adding: ["session": sessionId, "commandId": commandId.uuidString, "attempt": String(attempt + 1)]), level: "WARN")
+                        if runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode" {
+                            // Keep the actual receipt/submission error after status polling
+                            // clears the transient banner. A failed reconciliation alone
+                            // does not authorize a second submission or resolve delivery.
+                            await recordCLIError(from: error, sessionId: sessionId, action: "sendMessage recovery", unknownDelivery: true)
+                        }
                         break
                     }
                 }
@@ -3671,6 +3677,11 @@ final class WorkspaceStore: ObservableObject {
             guard response.ok else { throw TransportError.remote(response.error?.code ?? "CLI_ERROR", response.error?.message ?? "Command failed") }
             if isRead, let object = response.result?.objectValue {
                 await syncCLIStatusMetadata(object, for: sessionId)
+                // Cached global errors can load after the connection's online event.
+                // This authenticated response proves transport recovery independently
+                // of the CLI/provider state; cached event replay is not such proof.
+                await markCLIErrorSourceRecovered("windows-agent")
+                await markCLIErrorSourceRecovered("relay")
             }
             if !isRead {
                 await finishPendingOperation(key: key, machineId: machineId, expectedCommandId: commandId)

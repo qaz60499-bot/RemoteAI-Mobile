@@ -1260,7 +1260,7 @@ struct CLIConversationView: View {
                     Text(isStale ? "状态已过期 · 最后更新：\(observedTime)" : "最近观测：\(observedTime)")
                         .font(.caption2).foregroundColor(isStale ? .orange : .secondary)
                 }
-                Text(session.workingDirectory ?? "工作目录未知").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+                Text(snapshot["cwd"]?.stringValue ?? session.workingDirectory ?? "工作目录未知").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
                 Text("模型：\(snapshot["effectiveModel"]?.stringValue ?? snapshot["model"]?.stringValue ?? "待确认") · \(snapshot["upstreamLabel"]?.stringValue ?? snapshot["upstreamHost"]?.stringValue ?? "Windows CLI 配置")").font(.caption2)
                 if let configuration = snapshot["configurationLabel"]?.stringValue {
                     Text("配置：\(configuration) · 额度：未知").font(.caption2).foregroundColor(.secondary)
