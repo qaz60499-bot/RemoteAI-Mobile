@@ -236,6 +236,13 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertFalse(CLIComposerPolicy.canSubmit(" \n", controllable: true, online: true, busy: false))
     }
 
+    func testIdleManagedConversationIsVisibleAndNotCountedAsALiveProcess() {
+        let meta: [String: JSONValue] = ["controlMode": .string("managed"), "cliState": .string("idle"), "processAlive": .bool(false)]
+        XCTAssertEqual(CLISessionDirectory.section(meta, managed: true), .managed)
+        XCTAssertEqual(CLISessionDirectory.section(meta), .history)
+        XCTAssertEqual(CLISessionDirectory.section(["controlMode": .string("read-only"), "pid": .number(42)], managed: true), .current)
+    }
+
     func testPreparedRecoveryIsDiscoverableWithoutClaimingLiveProcess() {
         let metadata: [String: JSONValue] = ["controlMode": .string("managed"), "cliState": .string("recovery_pending"), "processAlive": .bool(false), "pid": .null, "nativeSessionId": .string("2eebab4b-native")]
         let row = SessionDescriptor(id: "managed-uuid", instanceId: "cloudcode.remoteai", title: "Prepared", state: .idle, updatedAt: Date())

@@ -252,6 +252,7 @@ enum CLIConversationFormatter {
 }
 
 enum CLISessionSection: String, CaseIterable {
+    case managed = "托管会话 · 可发送"
     case current = "当前电脑 CLI"
     case subtask = "原生子任务"
     case related = "同进程关联会话（当前身份待确认）"
@@ -280,6 +281,7 @@ enum CLISessionDirectory {
     static func section(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil, managed: Bool = false) -> CLISessionSection {
         if managed, meta["controlMode"]?.stringValue == "managed",
            meta["cliState"]?.stringValue == "recovery_pending" { return .recovery }
+        if managed, meta["controlMode"]?.stringValue == "managed" { return .managed }
         if activeProcessCount == 0 { return .history }
         if meta["sessionScope"]?.stringValue == "history" || meta["processAlive"]?.boolValue == false || meta["cliState"]?.stringValue == "process_exited" { return .history }
         if meta["nativeRole"]?.stringValue == "subtask" || meta["sessionScope"]?.stringValue == "subtask" { return .subtask }
@@ -335,7 +337,7 @@ struct CLIRuntimeView: View {
                 let rows = sessions(in: category)
                 if !rows.isEmpty {
                     Section("\(category.rawValue) · \(rows.count)") {
-                        if category == .current || category == .recovery {
+                        if category == .current || category == .recovery || category == .managed || !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             sessionLinks(rows)
                         } else {
                             DisclosureGroup("查看\(category.rawValue)") { sessionLinks(rows) }
@@ -1229,6 +1231,7 @@ struct CLIConversationView: View {
     @State private var recoveryBusy = false
     @State private var showProcessDetails = false
     @State private var showNativeRecovery = false
+    @State private var showNewManaged = false
     @State private var showNextCall = false
     @State private var showTechnicalLogs = false
     @State private var showErrorSheet = false
@@ -1241,12 +1244,15 @@ struct CLIConversationView: View {
             || (instance.id == "codex.remoteai" && instance.runtimeId == runtime.id && runtime.kind == .codex)
     }
     private var controllable: Bool { managedRuntime && snapshot["controlMode"]?.stringValue == "managed" }
+    private var managedDestination: InstanceDescriptor? {
+        store.instances.first { $0.runtimeId == runtime.id && $0.isManagedCLI }
+    }
     private var cliState: String? { snapshot["cliState"]?.stringValue }
     private var active: Bool { CLIComposerPolicy.isActive(cliState) }
     private var online: Bool { store.machine.state == .online }
     private var queuedCount: Int64 { max(0, snapshot["queuedInstructionCount"]?.intValue ?? 0) }
     private var canSubmit: Bool {
-        CLIComposerPolicy.canSubmit(text, controllable: controllable, online: online, busy: busy || stopping)
+        CLIComposerPolicy.canSubmit(text, controllable: controllable, online: online, busy: busy || stopping || cliState == "delivery_unknown")
     }
     private var sendTitle: String {
         if let pendingSend, store.commandStates[pendingSend.id] == .unknown { return "核对发送" }
@@ -1514,10 +1520,19 @@ struct CLIConversationView: View {
                     }
                 }.padding()
             } else {
-                Label("当前会话为只读，无法发送或排队。请选择「旧进程退出后恢复」，或到 CLI 管理页「新建托管会话」。", systemImage: "lock")
-                    .font(.footnote).foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding()
-                    .accessibilityIdentifier("CLIReadOnlyNotice")
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("此桌面进程未接入手机输入。下面的操作不会向原进程发送指令。", systemImage: "lock")
+                        .foregroundColor(.secondary)
+                    Button("旧进程退出后恢复同一会话") {
+                        if snapshot["interruptedManaged"]?.boolValue == true { confirmRecovery = true } else { showNativeRecovery = true }
+                    }.disabled(!online || recoveryBusy)
+                    if managedDestination != nil {
+                        Button("新建可发送的独立会话") { showNewManaged = true }.disabled(!online)
+                    }
+                }
+                .font(.footnote)
+                .frame(maxWidth: .infinity, alignment: .leading).padding()
+                .accessibilityIdentifier("CLIReadOnlyNotice")
             }
         }
         .navigationTitle(session.title).navigationBarTitleDisplayMode(.inline)
@@ -1554,6 +1569,11 @@ struct CLIConversationView: View {
         }
         .sheet(isPresented: $showNativeRecovery) {
             CLINativeRecoveryView(runtime: runtime, instance: instance, session: session).environmentObject(store)
+        }
+        .sheet(isPresented: $showNewManaged) {
+            if let managedDestination {
+                CLICreateView(runtime: runtime, instance: managedDestination).environmentObject(store)
+            }
         }
         .sheet(isPresented: $showNextCall) { CLINextCallView(runtime: runtime, instance: instance, session: session).environmentObject(store) }
         .sheet(isPresented: $showErrorSheet) { CLIErrorHistorySheet(sessionTitle: snapshot["sessionTitle"]?.stringValue ?? session.title, errors: combinedErrors) }
