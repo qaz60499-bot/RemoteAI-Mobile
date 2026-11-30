@@ -255,10 +255,18 @@ enum CLISessionSection: String, CaseIterable {
     case current = "当前电脑 CLI"
     case subtask = "原生子任务"
     case related = "同进程关联会话（当前身份待确认）"
+    case recovery = "已准备的托管恢复会话"
     case history = "历史与待恢复会话"
 }
 
 enum CLISessionDirectory {
+    static func matches(_ search: String, session: SessionDescriptor, metadata: [String: JSONValue]) -> Bool {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty || [session.title, session.workingDirectory, session.id, session.threadId,
+                                 metadata["nativeSessionId"]?.stringValue].compactMap { $0 }
+            .contains { $0.localizedCaseInsensitiveContains(query) }
+    }
+
     static func ordered(_ sessions: [SessionDescriptor], category: CLISessionSection) -> [SessionDescriptor] {
         sessions.sorted {
             // Live output must not move a row underneath the operator's finger.
@@ -269,7 +277,9 @@ enum CLISessionDirectory {
     static func needsLiveRefresh(_ config: [String: JSONValue], managed: Bool) -> Bool {
         config["cliMobile"]?.boolValue == true && (managed || (config["activeProcessCount"]?.intValue ?? 1) > 0)
     }
-    static func section(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil) -> CLISessionSection {
+    static func section(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil, managed: Bool = false) -> CLISessionSection {
+        if managed, meta["controlMode"]?.stringValue == "managed",
+           meta["cliState"]?.stringValue == "recovery_pending" { return .recovery }
         if activeProcessCount == 0 { return .history }
         if meta["sessionScope"]?.stringValue == "history" || meta["processAlive"]?.boolValue == false || meta["cliState"]?.stringValue == "process_exited" { return .history }
         if meta["nativeRole"]?.stringValue == "subtask" || meta["sessionScope"]?.stringValue == "subtask" { return .subtask }
@@ -325,7 +335,7 @@ struct CLIRuntimeView: View {
                 let rows = sessions(in: category)
                 if !rows.isEmpty {
                     Section("\(category.rawValue) · \(rows.count)") {
-                        if category == .current {
+                        if category == .current || category == .recovery {
                             sessionLinks(rows)
                         } else {
                             DisclosureGroup("查看\(category.rawValue)") { sessionLinks(rows) }
@@ -375,8 +385,8 @@ struct CLIRuntimeView: View {
             guard let instance = instancesByID[session.instanceId] else { return false }
             let metadata = store.cliStatus[session.id] ?? session.cliMetadata ?? [:]
             let activeCount = instance.config["activeProcessCount"]?.intValue
-            guard CLISessionDirectory.section(metadata, activeProcessCount: activeCount) == category else { return false }
-            return search.isEmpty || session.title.localizedCaseInsensitiveContains(search) || (session.workingDirectory ?? "").localizedCaseInsensitiveContains(search)
+            guard CLISessionDirectory.section(metadata, activeProcessCount: activeCount, managed: instance.isManagedCLI) == category else { return false }
+            return CLISessionDirectory.matches(search, session: session, metadata: metadata)
         }
         return CLISessionDirectory.ordered(rows, category: category)
     }
@@ -1099,7 +1109,7 @@ struct CLINativeRecoveryView: View {
                         busy = true
                         Task {
                             let ok = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "recoverCLISession", payload: ["confirmOriginalStopped": .bool(true), "upstreamId": .string(upstreamId), "model": .string(model), "permissionMode": .string(allowWrites ? "workspace-write" : "read-only")])
-                            if ok { await store.refreshRuntime(runtime); dismiss() }
+                            if ok { dismiss() }
                             busy = false
                         }
                     }.disabled(busy || !originalStopped || selected == nil || model.isEmpty)
@@ -1156,6 +1166,53 @@ struct CLINextCallView: View {
     }
 }
 
+enum CLIComposerPolicy {
+    static func canSubmit(_ text: String, controllable: Bool, online: Bool, busy: Bool) -> Bool {
+        controllable && online && !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func isActive(_ state: String?) -> Bool {
+        ["initializing", "running", "calling_tool", "waiting_approval", "waiting_user"].contains(state ?? "")
+    }
+}
+
+private struct CLIComposerInput: UIViewRepresentable {
+    @Binding var text: String
+    let submit: () -> Void
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.delegate = context.coordinator
+        view.backgroundColor = .clear
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.returnKeyType = .send
+        view.accessibilityLabel = "发送到当前会话"
+        view.accessibilityIdentifier = "CLIMessageComposer"
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.input = self
+        if view.text != text, view.markedTextRange == nil { view.text = text }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(input: self) }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var input: CLIComposerInput
+        init(input: CLIComposerInput) { self.input = input }
+
+        func textViewDidChange(_ textView: UITextView) { input.text = textView.text }
+
+        func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            guard text == "\n", textView.markedTextRange == nil else { return true }
+            input.submit()
+            return false
+        }
+    }
+}
+
 struct CLIConversationView: View {
     @EnvironmentObject var store: WorkspaceStore
     let runtime: RuntimeDescriptor
@@ -1167,6 +1224,8 @@ struct CLIConversationView: View {
     @State private var confirmRecovery = false
     @State private var approval: CLIApproval?
     @State private var busy = false
+    @State private var stopping = false
+    @State private var pendingSend: (id: UUID, text: String)?
     @State private var recoveryBusy = false
     @State private var showProcessDetails = false
     @State private var showNativeRecovery = false
@@ -1183,7 +1242,16 @@ struct CLIConversationView: View {
     }
     private var controllable: Bool { managedRuntime && snapshot["controlMode"]?.stringValue == "managed" }
     private var cliState: String? { snapshot["cliState"]?.stringValue }
-    private var active: Bool { ["initializing", "running", "calling_tool", "waiting_approval", "waiting_user"].contains(cliState ?? "") }
+    private var active: Bool { CLIComposerPolicy.isActive(cliState) }
+    private var online: Bool { store.machine.state == .online }
+    private var queuedCount: Int64 { max(0, snapshot["queuedInstructionCount"]?.intValue ?? 0) }
+    private var canSubmit: Bool {
+        CLIComposerPolicy.canSubmit(text, controllable: controllable, online: online, busy: busy || stopping)
+    }
+    private var sendTitle: String {
+        if let pendingSend, store.commandStates[pendingSend.id] == .unknown { return "核对发送" }
+        return active ? "加入队列" : "发送"
+    }
     private var approvals: [CLIApproval] { (try? snapshot["pendingApprovals"]?.decode([CLIApproval].self)) ?? [] }
     private var isStale: Bool { snapshot["stale"]?.boolValue == true || store.machine.state != .online }
     private var connectionInfo: (code: String, label: String, detail: String, isOnline: Bool) {
@@ -1418,27 +1486,38 @@ struct CLIConversationView: View {
             if let receipt = store.cliReceipts[session.id] { Text(receipt).font(.caption).padding(6) }
             if let error = store.errors[session.id] { Text(CLIErrorRecord.redactSensitiveText(error)).font(.caption).foregroundColor(.red).padding(6) }
             if controllable {
-                HStack(alignment: .bottom) {
-                    TextEditor(text: $text).frame(minHeight: 44, maxHeight: 100)
-                        .overlay(alignment: .topLeading) {
-                            if text.isEmpty {
-                                Text("发送到当前会话")
-                                    .foregroundColor(.secondary)
-                                    .padding(.leading, 5)
-                                    .padding(.top, 8)
-                                    .allowsHitTesting(false)
-                                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    if active {
+                        Text("任务运行期间，新指令将在当前任务结束后执行。")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    if queuedCount > 0 {
+                        Label("排队中：\(queuedCount) 条", systemImage: "clock")
+                            .font(.caption).accessibilityIdentifier("CLIQueuedInstructions")
+                    }
+                    HStack(alignment: .bottom) {
+                        CLIComposerInput(text: $text, submit: submitInstruction).frame(height: 64)
+                            .overlay(alignment: .topLeading) {
+                                if text.isEmpty {
+                                    Text("发送到当前会话")
+                                        .foregroundColor(.secondary)
+                                        .padding(.leading, 5)
+                                        .padding(.top, 8)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
                             }
-                        }
-                        .accessibilityLabel("发送到当前会话")
-                    Button("发送") {
-                        busy = true
-                        Task {
-                            if await store.send(text: text, runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id) { text = "" }
-                            busy = false
-                        }
-                    }.frame(minWidth: 48, minHeight: 44).disabled(busy || active || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.machine.state != .online)
+                        Button(sendTitle, action: submitInstruction)
+                            .frame(minWidth: 48, minHeight: 44)
+                            .disabled(!canSubmit)
+                            .accessibilityIdentifier("CLISendInstruction")
+                    }
                 }.padding()
+            } else {
+                Label("当前会话为只读，无法发送或排队。请选择「旧进程退出后恢复」，或到 CLI 管理页「新建托管会话」。", systemImage: "lock")
+                    .font(.footnote).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding()
+                    .accessibilityIdentifier("CLIReadOnlyNotice")
             }
         }
         .navigationTitle(session.title).navigationBarTitleDisplayMode(.inline)
@@ -1446,14 +1525,19 @@ struct CLIConversationView: View {
         .toolbar {
             Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
             if controllable && !active { Button("模型与中转站") { showNextCall = true } }
-            if controllable { Button("停止", role: .destructive) { confirmStop = true }.disabled(!active || store.machine.state != .online) }
+            if controllable {
+                Button("停止", role: .destructive) { confirmStop = true }
+                    .disabled((!active && queuedCount == 0) || !online || busy || stopping)
+            }
             if controllable && !active {
                 Button("重置受控连接", role: .destructive) { confirmRecovery = true }
                     .disabled(recoveryBusy || store.machine.state != .online)
             }
         }
         .confirmationDialog("停止当前会话已授权的任务？", isPresented: $confirmStop) {
-            Button("停止此任务", role: .destructive) { Task { _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "stopGeneration"); await refresh() } }
+            Button("停止任务并清空队列", role: .destructive, action: stopTask)
+        } message: {
+            Text("这将停止当前任务，并丢弃此会话中尚未执行的排队指令。")
         }
         .confirmationDialog("重置此 RemoteAI 托管连接？", isPresented: $confirmRecovery) {
             Button("重置受控连接", role: .destructive) {
@@ -1493,6 +1577,35 @@ struct CLIConversationView: View {
             }
         }
     }
+    private func submitInstruction() {
+        guard canSubmit else { return }
+        let attempt: (id: UUID, text: String)
+        if let pendingSend, store.commandStates[pendingSend.id] == .unknown {
+            attempt = pendingSend
+        } else {
+            attempt = (UUID(), text)
+        }
+        pendingSend = attempt
+        busy = true
+        Task {
+            defer { busy = false }
+            let accepted = await store.send(text: attempt.text, runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id, commandId: attempt.id)
+            if accepted, text == attempt.text { text = "" }
+            if store.commandStates[attempt.id] != .unknown { pendingSend = nil }
+            if accepted { await refresh() }
+        }
+    }
+
+    private func stopTask() {
+        guard controllable, online, !busy, !stopping else { return }
+        stopping = true
+        Task {
+            defer { stopping = false }
+            _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "stopGeneration")
+            await refresh()
+        }
+    }
+
     private func refresh() async { _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "getSessionStatus") }
     private var staleDescription: String {
         guard let stale = snapshot["stale"]?.boolValue else { return "未提供" }

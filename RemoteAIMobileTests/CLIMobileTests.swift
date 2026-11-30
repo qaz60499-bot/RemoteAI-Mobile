@@ -204,6 +204,48 @@ final class CLIMobileTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testQueuedCLIInstructionIsAcceptedWithoutAnOptimisticTurn() async throws {
+        let transport = CLIReceiptTransport(status: "COMPLETED", queued: true)
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let command = RemoteCommand.make(machineId: store.machine.id, runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", action: "sendMessage", payload: ["text": .string("next instruction")])
+        let accepted = await store.send(text: "next instruction", runtimeId: command.runtimeId, instanceId: command.instanceId, sessionId: "s", commandId: command.commandId)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(store.commandStates[command.commandId], .queued)
+        XCTAssertTrue(store.cliReceipts["s"]?.contains("尚未执行") == true)
+        XCTAssertTrue(store.messagesBySession["s", default: []].isEmpty)
+        let cached = try await cache.recentMessages(sessionId: "s", limit: 10)
+        XCTAssertTrue(cached.isEmpty)
+        let replayed = try await transport.reconcileCLISend(command)
+        XCTAssertEqual(replayed, .queued)
+        let actions = await transport.actions
+        XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+    }
+
+    func testCLIComposerAllowsActiveSubmissionAndDisallowsReadOnlyOfflineOrEmpty() {
+        for state in ["initializing", "running", "calling_tool", "waiting_approval", "waiting_user"] {
+            XCTAssertTrue(CLIComposerPolicy.isActive(state))
+            XCTAssertTrue(CLIComposerPolicy.canSubmit("instruction", controllable: true, online: true, busy: false))
+        }
+        XCTAssertFalse(CLIComposerPolicy.isActive("recovery_pending"))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", controllable: false, online: true, busy: false))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", controllable: true, online: false, busy: false))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", controllable: true, online: true, busy: true))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit(" \n", controllable: true, online: true, busy: false))
+    }
+
+    func testPreparedRecoveryIsDiscoverableWithoutClaimingLiveProcess() {
+        let metadata: [String: JSONValue] = ["controlMode": .string("managed"), "cliState": .string("recovery_pending"), "processAlive": .bool(false), "pid": .null, "nativeSessionId": .string("2eebab4b-native")]
+        let row = SessionDescriptor(id: "managed-uuid", instanceId: "cloudcode.remoteai", title: "Prepared", state: .idle, updatedAt: Date())
+        XCTAssertEqual(CLISessionDirectory.section(metadata, activeProcessCount: 0, managed: true), .recovery)
+        XCTAssertEqual(CLISessionDirectory.section(metadata, activeProcessCount: 0), .history)
+        XCTAssertTrue(CLISessionDirectory.matches("2eebab4b-native", session: row, metadata: metadata))
+        XCTAssertTrue(CLISessionDirectory.matches("managed-uuid", session: row, metadata: metadata))
+        XCTAssertFalse(CLISessionDirectory.matches("different-uuid", session: row, metadata: metadata))
+    }
+
     func testCLIReceiptQueryFailureNeverResends() async throws {
         let transport = CLIReceiptTransport(status: "FAILED", queryError: .timeout)
         let command = RemoteCommand.make(machineId: "my-pc", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", action: "sendMessage")
@@ -530,7 +572,10 @@ private actor CLIReceiptTransport: Transport {
     let queryError: TransportError?
     private(set) var actions: [String] = []
     private(set) var submittedID: UUID?
-    init(status: String, queryError: TransportError? = nil) { self.status = status; self.queryError = queryError }
+    let queued: Bool
+    init(status: String, queryError: TransportError? = nil, queued: Bool = false) {
+        self.status = status; self.queryError = queryError; self.queued = queued
+    }
     var isConnected: Bool { true }
     func connect() async throws {}
     func disconnect() async {}
@@ -539,14 +584,18 @@ private actor CLIReceiptTransport: Transport {
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
         actions.append(command.action)
         if command.action == "getSessionStatus", let queryError { throw queryError }
+        let sendResult: JSONValue = .object(["queued": .bool(queued)])
         if command.action == "getCommandOutcome" {
             if let queryError { throw queryError }
             return CommandResponseEnvelope(ok: true, result: .object([
-                "status": .string(status), "outcome": .object(["ok": .bool(true)])
+                "status": .string(status), "outcome": .object(["ok": .bool(true), "result": sendResult])
             ]), error: nil, idempotentReplay: nil)
         }
+        if command.action == "getStatus" {
+            return CommandResponseEnvelope(ok: true, result: .object(["latestSequence": .number(0)]), error: nil, idempotentReplay: nil)
+        }
         submittedID = command.commandId
-        return CommandResponseEnvelope(ok: true, result: nil, error: nil, idempotentReplay: nil)
+        return CommandResponseEnvelope(ok: true, result: sendResult, error: nil, idempotentReplay: nil)
     }
 }
 

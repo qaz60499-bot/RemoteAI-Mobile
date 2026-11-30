@@ -44,7 +44,7 @@ enum ConnectionDiagnosticPhase: String, Codable, Equatable {
     }
 }
 enum SessionState: String, Codable { case idle = "Idle", busy = "Busy", waiting = "Waiting", sleeping = "Sleeping", error = "Error", unknown = "Unknown" }
-enum CommandState: String, Codable { case pending = "Pending", acknowledged = "Acknowledged", executing = "Executing", completed = "Completed", failed = "Failed", unknown = "Unknown" }
+enum CommandState: String, Codable { case pending = "Pending", acknowledged = "Acknowledged", executing = "Executing", queued = "Queued", completed = "Completed", failed = "Failed", unknown = "Unknown" }
 enum WebState: String, Codable { case registered = "Registered", browserClosed = "BrowserClosed", attached = "Attached", unsupported = "Unsupported" }
 enum MessageRole: String, Codable { case user, assistant, system, tool }
 enum MessageKind: String, Codable { case text, toolEvent, error }

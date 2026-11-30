@@ -330,7 +330,16 @@ extension Transport {
 
     func send(_ command: RemoteCommand) async throws -> CommandState {
         let response = try await execute(command)
-        if response.ok { return .completed }
+        return try sendState(response, command: command)
+    }
+
+    private func sendState(_ response: CommandResponseEnvelope, command: RemoteCommand) throws -> CommandState {
+        if response.ok {
+            if command.action == "sendMessage",
+               command.runtimeId == "runtime.codex" || command.runtimeId == "runtime.cloudcode",
+               response.result?.objectValue?["queued"]?.boolValue == true { return .queued }
+            return .completed
+        }
         if let error = response.error { throw TransportError.remote(error.code, error.message) }
         return .failed
     }
@@ -350,9 +359,7 @@ extension Transport {
         if ["RUNNING", "UNKNOWN", "UNKNOWN_DELIVERY"].contains(status) { return .unknown }
         guard ["COMPLETED", "FAILED"].contains(status),
               let outcome = try result["outcome"]?.decode(CommandResponseEnvelope.self) else { throw TransportError.malformedData }
-        if outcome.ok { return .completed }
-        if let error = outcome.error { throw TransportError.remote(error.code, error.message) }
-        return .failed
+        return try sendState(outcome, command: command)
     }
 
     func agentStatusSnapshot(machineId: String) async throws -> AgentStatusSnapshot {

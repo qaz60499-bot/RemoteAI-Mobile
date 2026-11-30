@@ -2822,6 +2822,12 @@ final class WorkspaceStore: ObservableObject {
 
     @discardableResult
     func send(text: String, runtimeId: String, instanceId: String, sessionId: String, attachments: [PendingAttachment] = [], model: String = "", reasoningEffort: String = "", commandId: UUID = UUID()) async -> Bool {
+        let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
+        if isCLI, commandStates[commandId] == .unknown {
+            let draft = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: text, toolName: nil, toolStatus: nil, detail: nil, createdAt: Date())
+            await retry(message: draft, runtimeId: runtimeId, instanceId: instanceId)
+            return commandStates[commandId] == .completed || commandStates[commandId] == .queued
+        }
         guard commandSendsInFlight.insert(commandId).inserted else { return false }
         defer { commandSendsInFlight.remove(commandId) }
         guard sessionSendsInFlight.insert(sessionId).inserted else {
@@ -2922,9 +2928,13 @@ final class WorkspaceStore: ObservableObject {
                     downloadURL: nil
                 )
             }
-            let optimistic = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: trimmed, toolName: nil, toolStatus: nil, detail: nil, attachments: optimisticAttachments, createdAt: Date())
-            merge([optimistic], into: sessionId)
-            try? await cache.upsertMessages([optimistic])
+            // Managed CLI instructions may be queued. Only the Windows dispatch
+            // event/history should show those instructions in the transcript.
+            if !isCLI || (instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai") {
+                let optimistic = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: trimmed, toolName: nil, toolStatus: nil, detail: nil, attachments: optimisticAttachments, createdAt: Date())
+                merge([optimistic], into: sessionId)
+                try? await cache.upsertMessages([optimistic])
+            }
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
 
             var payload: [String: JSONValue] = ["text": .string(trimmed)]
@@ -2939,16 +2949,22 @@ final class WorkspaceStore: ObservableObject {
             let finalState = try await activeTransport.send(command)
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
             commandStates[commandId] = finalState
-            // Delivery confirmation is already enough to tell the phone that this turn
-            // is active. Do not wait for a GENERATION_STARTED websocket event: that event
-            // can be lost during a ChatGPT SPA document replacement even though Send was
-            // accepted. The next authoritative final/delta will settle this state.
-            let confirmedSendAt = Date()
-            setSessionState(sessionId, .busy)
-            markLiveRunActivity(sessionId: sessionId, at: confirmedSendAt)
-            liveRunStatusBySession[sessionId] = runtimeId == "runtime.web"
-                ? "已发送，等待 ChatGPT 响应…"
-                : "已发送，等待远端响应…"
+            if finalState == .failed { throw TransportError.malformedData }
+            if finalState == .queued {
+                cliReceipts[sessionId] = "Windows 已将指令加入队列，尚未执行。"
+            } else {
+                // A confirmed immediate send can be active before its start event
+                // arrives. An enqueued instruction is not a new active turn.
+                let confirmedSendAt = Date()
+                setSessionState(sessionId, .busy)
+                markLiveRunActivity(sessionId: sessionId, at: confirmedSendAt)
+                liveRunStatusBySession[sessionId] = runtimeId == "runtime.web"
+                    ? "已发送，等待 ChatGPT 响应…"
+                    : "已发送，等待远端响应…"
+                if runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode" {
+                    cliReceipts[sessionId] = "Windows 已接收指令。"
+                }
+            }
             // A confirmed browser send is not the end of synchronization. Immediately
             // reconcile the authoritative event delta so a missed websocket user echo,
             // generation/progress event, or fast assistant final cannot leave the phone stale.
@@ -2998,11 +3014,15 @@ final class WorkspaceStore: ObservableObject {
                         else { replayedState = try await activeTransport.send(persisted) }
                         commandStates[commandId] = replayedState
                         if replayedState == .unknown { continue }
+                        if replayedState == .failed { throw TransportError.malformedData }
+                        if replayedState == .queued {
+                            cliReceipts[sessionId] = "Windows 已将指令加入队列，尚未执行。"
+                        }
                         await recoverDelta()
                         try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId))
                         try? await cache.saveDraft("", sessionId: sessionId)
                         errors[sessionId] = nil
-                        if messagesBySession[sessionId, default: []].last?.role == .user {
+                        if replayedState != .queued, messagesBySession[sessionId, default: []].last?.role == .user {
                             let recoveredSendAt = Date()
                             setSessionState(sessionId, .busy)
                             markLiveRunActivity(sessionId: sessionId, at: recoveredSendAt)
@@ -3163,6 +3183,12 @@ final class WorkspaceStore: ObservableObject {
             if finalState == .unknown {
                 errors[message.sessionId] = "原指令的回执仍待确认，已查询 Windows；请同步历史后再核对，没有重复提交。"
                 return
+            }
+            if finalState == .failed { throw TransportError.malformedData }
+            if finalState == .queued {
+                cliReceipts[message.sessionId] = "Windows 已将指令加入队列，尚未执行。"
+            } else if isCLI {
+                cliReceipts[message.sessionId] = "Windows 已接收指令。"
             }
             try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId))
             errors[message.sessionId] = nil
@@ -3715,12 +3741,37 @@ final class WorkspaceStore: ObservableObject {
                 if action == "recoverCLISession" {
                     let result = response.result?.objectValue ?? [:]
                     if result["prepared"]?.boolValue == true {
+                        let managedId = runtime.kind == .cloudcode ? "cloudcode.remoteai" : "codex.remoteai"
+                        if let recoveredId = result["sessionId"]?.stringValue,
+                           let summary = try? result["session"]?.decode(ServerSession.self),
+                           summary.descriptor.id == recoveredId, summary.descriptor.instanceId == managedId {
+                            let row = summary.descriptor
+                            sessionRevisions[managedId, default: 0] &+= 1
+                            sessions.removeAll { $0.id == row.id }
+                            sessions.append(row)
+                            sortSessionsCanonical()
+                            if let metadata = row.cliMetadata { await syncCLIStatusMetadata(metadata, for: row.id) }
+                            await persistMetadata()
+                        } else {
+                            // Legacy replies carried only the recovered ID; refresh the destination,
+                            // not the original native instance or unrelated runtimes.
+                            if !instances.contains(where: { $0.id == managedId && $0.runtimeId == runtime.id }) {
+                                await refreshRuntime(runtime)
+                            }
+                            if let managed = instances.first(where: { $0.id == managedId && $0.runtimeId == runtime.id }) {
+                                await refreshSessions(runtime: runtime, instance: managed)
+                            }
+                        }
                         cliReceipts[sessionId] = "恢复会话已准备，历史保留。请返回会话列表打开恢复会话，再明确发送新指令；尚未确认任务恢复。"
                     } else if result["connectionReset"]?.boolValue == true && result["processExitConfirmed"]?.boolValue == true {
                         cliReceipts[sessionId] = "旧受控进程退出已确认；历史与错误保留。请明确发送新指令验证恢复。"
                     } else {
                         cliReceipts[sessionId] = "Windows 已返回；恢复结果尚未确认，请刷新状态。"
                     }
+                } else if action == "stopGeneration",
+                          let cancelled = response.result?.objectValue?["cancelledInstructionCount"]?.intValue,
+                          cancelled > 0 {
+                    cliReceipts[sessionId] = "Windows 已丢弃 \(cancelled) 条排队指令；停止进度见任务状态。"
                 } else { cliReceipts[sessionId] = "Windows 已接收操作；执行进度见上方任务状态。" }
             }
             errors[sessionId] = nil
