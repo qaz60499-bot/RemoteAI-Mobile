@@ -1630,7 +1630,12 @@ struct CLIConversationView: View {
         Task {
             defer { busy = false }
             let accepted = await store.send(text: attempt.text, runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id, commandId: attempt.id)
-            if accepted, text == attempt.text { text = "" }
+            if accepted, text == attempt.text {
+                text = ""
+                // Restore transcript space on a small screen after acceptance.
+                // Keep the keyboard and draft when submission remains uncertain.
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            }
             if store.commandStates[attempt.id] != .unknown { pendingSend = nil }
             if accepted { await refresh() }
         }

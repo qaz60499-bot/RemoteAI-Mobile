@@ -63,8 +63,12 @@ final class RemoteAIMobileUITests: XCTestCase {
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.isEnabled)
         send.tap()
+        let keyboardHidden = NSPredicate(format: "exists == false")
+        expectation(for: keyboardHidden, evaluatedWith: app.keyboards.firstMatch)
+        waitForExpectations(timeout: 5)
         let reply = app.staticTexts["原 CLI 回复：native-sync-once"]
         XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        XCTAssertTrue(reply.isHittable)
         XCTAssertEqual(app.staticTexts.matching(identifier: "native-sync-once").count, 1)
         XCTAssertEqual(app.staticTexts.matching(identifier: "原 CLI 回复：native-sync-once").count, 1)
         XCTAssertEqual(composer.value as? String, "")
