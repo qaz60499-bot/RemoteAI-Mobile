@@ -6517,6 +6517,9 @@ final class WorkspaceStore: ObservableObject {
                 let response = try await activeTransport.execute(query)
                 guard generation == lifecycleGeneration, transport === activeTransport,
                       machine.id == activeMachineId, !isSuspended else { return }
+                // History and status reads can overlap. A delayed queued/unknown
+                // response must not revive a command another read already settled.
+                if commandStates[command.commandId] == .completed || commandStates[command.commandId] == .failed { continue }
                 guard response.ok, let result = response.result?.objectValue else { continue }
                 let status = result["status"]?.stringValue
                 guard status == "COMPLETED" || status == "FAILED",

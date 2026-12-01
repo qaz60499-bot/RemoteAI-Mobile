@@ -258,6 +258,34 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testDelayedQueuedReceiptCannotOverwriteConfirmedDelivery() async throws {
+        let transport = CLIReceiptTransport(status: "COMPLETED", queued: true)
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+        let id = UUID()
+        _ = await store.send(text: "once", runtimeId: runtime.id, instanceId: instance.id, sessionId: "s", commandId: id)
+        await transport.delayNextReceipt()
+        let olderRead = Task { await store.cliAction(runtime: runtime, instance: instance, sessionId: "s", action: "getSessionStatus") }
+        for _ in 0..<100 {
+            if await transport.receiptReadPaused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let paused = await transport.receiptReadPaused
+        XCTAssertTrue(paused)
+        await transport.setOutcome(cancelled: false)
+        _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: "s", action: "getSessionStatus")
+        XCTAssertEqual(store.commandStates[id], .completed)
+        await transport.releaseReceipt()
+        _ = await olderRead.value
+        XCTAssertEqual(store.commandStates[id], .completed)
+        XCTAssertFalse(store.cliReceipts["s"]?.contains("尚未执行") == true)
+        let actions = await transport.actions
+        XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+    }
+
+    @MainActor
     func testUnknownCLISendReceiptCheckNeverSubmitsAMissingReceipt() async throws {
         let transport = CLIReceiptTransport(status: "NOT_FOUND")
         let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
@@ -648,6 +676,9 @@ private actor CLIReceiptTransport: Transport {
     private(set) var submittedID: UUID?
     var queued: Bool
     var cancelled = false
+    private var delayReceipt = false
+    private var receiptContinuation: CheckedContinuation<Void, Never>?
+    private(set) var receiptReadPaused = false
     init(status: String, queryError: TransportError? = nil, queued: Bool = false, sendError: TransportError? = nil) {
         self.status = status; self.queryError = queryError; self.queued = queued; self.sendError = sendError
     }
@@ -656,6 +687,8 @@ private actor CLIReceiptTransport: Transport {
         status = cancelled ? "FAILED" : "COMPLETED"
         queued = false
     }
+    func delayNextReceipt() { delayReceipt = true }
+    func releaseReceipt() { receiptContinuation?.resume(); receiptContinuation = nil }
     var isConnected: Bool { true }
     func connect() async throws {}
     func disconnect() async {}
@@ -676,9 +709,17 @@ private actor CLIReceiptTransport: Transport {
                     ])])
                 ]), error: nil, idempotentReplay: nil)
             }
-            return CommandResponseEnvelope(ok: true, result: .object([
+            let response = CommandResponseEnvelope(ok: true, result: .object([
                 "status": .string(status), "outcome": .object(["ok": .bool(true), "result": sendResult])
             ]), error: nil, idempotentReplay: nil)
+            if delayReceipt {
+                delayReceipt = false
+                await withCheckedContinuation { continuation in
+                    receiptContinuation = continuation
+                    receiptReadPaused = true
+                }
+            }
+            return response
         }
         if command.action == "getStatus" {
             return CommandResponseEnvelope(ok: true, result: .object(["latestSequence": .number(0)]), error: nil, idempotentReplay: nil)
