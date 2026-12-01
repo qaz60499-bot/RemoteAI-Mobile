@@ -205,6 +205,37 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeQueueReceiptDoesNotInventUserEchoOrActiveTurn() async throws {
+        let transport = CLIReceiptTransport(status: "COMPLETED")
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let id = UUID()
+        let accepted = await store.send(text: "原会话继续", runtimeId: "runtime.codex", instanceId: "codex.observed-fixture", sessionId: "native", commandId: id)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(store.commandStates[id], .completed)
+        XCTAssertTrue(store.cliReceipts["native"]?.contains("原 CLI 队列") == true)
+        XCTAssertTrue(store.messagesBySession["native", default: []].isEmpty)
+        XCTAssertNil(store.liveRunStatusBySession["native"])
+        let cached = try await cache.recentMessages(sessionId: "native", limit: 10)
+        XCTAssertTrue(cached.isEmpty)
+        let pending = try await cache.values(RemoteCommand.self, keyPrefix: "pending.")
+        XCTAssertFalse(pending.contains { $0.commandId == id })
+    }
+
+    func testNativeSendCapabilityRequiresLivePrimaryCurrentCodex() {
+        let metadata: [String: JSONValue] = ["controlMode": .string("native-queue"), "processAlive": .bool(true), "sessionScope": .string("current"), "nativeRole": .string("primary")]
+        XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: metadata))
+        XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: metadata))
+        XCTAssertEqual(CLIComposerPolicy.controlLabel(metadata), "可发送 · 原进程")
+        let changes: [[String: JSONValue]] = [["processAlive": .bool(false)], ["sessionScope": .string("history")], ["nativeRole": .string("subtask")], ["controlMode": .string("read-only")]]
+        for change in changes {
+            let updated = metadata.merging(change) { _, new in new }
+            XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: updated))
+        }
+    }
+
+    @MainActor
     func testQueuedCLIInstructionIsAcceptedWithoutAnOptimisticTurn() async throws {
         let transport = CLIReceiptTransport(status: "COMPLETED", queued: true)
         let cache = try SQLiteStore.inMemory()

@@ -2823,6 +2823,7 @@ final class WorkspaceStore: ObservableObject {
     @discardableResult
     func send(text: String, runtimeId: String, instanceId: String, sessionId: String, attachments: [PendingAttachment] = [], model: String = "", reasoningEffort: String = "", commandId: UUID = UUID()) async -> Bool {
         let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
+        let nativeCLI = isCLI && instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai"
         if isCLI, commandStates[commandId] == .unknown {
             let draft = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: text, toolName: nil, toolStatus: nil, detail: nil, createdAt: Date())
             await retry(message: draft, runtimeId: runtimeId, instanceId: instanceId)
@@ -2928,9 +2929,9 @@ final class WorkspaceStore: ObservableObject {
                     downloadURL: nil
                 )
             }
-            // Managed CLI instructions may be queued. Only the Windows dispatch
-            // event/history should show those instructions in the transcript.
-            if !isCLI || (instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai") {
+            // CLI instructions may wait in the original queue. Only authoritative
+            // dispatch events/history should put them into the transcript.
+            if !isCLI {
                 let optimistic = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: trimmed, toolName: nil, toolStatus: nil, detail: nil, attachments: optimisticAttachments, createdAt: Date())
                 merge([optimistic], into: sessionId)
                 try? await cache.upsertMessages([optimistic])
@@ -2952,6 +2953,8 @@ final class WorkspaceStore: ObservableObject {
             if finalState == .failed { throw TransportError.malformedData }
             if finalState == .queued {
                 cliReceipts[sessionId] = "Windows 已将指令加入队列，尚未执行。"
+            } else if nativeCLI {
+                cliReceipts[sessionId] = "已加入原 CLI 队列；执行进度以原会话为准。"
             } else {
                 // A confirmed immediate send can be active before its start event
                 // arrives. An enqueued instruction is not a new active turn.
@@ -3022,12 +3025,14 @@ final class WorkspaceStore: ObservableObject {
                         if replayedState == .failed { throw TransportError.malformedData }
                         if replayedState == .queued {
                             cliReceipts[sessionId] = "Windows 已将指令加入队列，尚未执行。"
+                        } else if nativeCLI {
+                            cliReceipts[sessionId] = "已加入原 CLI 队列；执行进度以原会话为准。"
                         }
                         await recoverDelta()
                         if replayedState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }
                         try? await cache.saveDraft("", sessionId: sessionId)
                         errors[sessionId] = nil
-                        if replayedState != .queued, messagesBySession[sessionId, default: []].last?.role == .user {
+                        if !nativeCLI, replayedState != .queued, messagesBySession[sessionId, default: []].last?.role == .user {
                             let recoveredSendAt = Date()
                             setSessionState(sessionId, .busy)
                             markLiveRunActivity(sessionId: sessionId, at: recoveredSendAt)
@@ -3216,6 +3221,8 @@ final class WorkspaceStore: ObservableObject {
             if finalState == .failed { throw TransportError.malformedData }
             if finalState == .queued {
                 cliReceipts[message.sessionId] = "Windows 已将指令加入队列，尚未执行。"
+            } else if isCLI && instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai" {
+                cliReceipts[message.sessionId] = "已加入原 CLI 队列；执行进度以原会话为准。"
             } else if isCLI {
                 cliReceipts[message.sessionId] = "Windows 已接收指令。"
             }

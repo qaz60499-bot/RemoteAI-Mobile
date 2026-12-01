@@ -438,7 +438,7 @@ struct CLISessionRowView: View {
                 Text("PID \(pid) · \(session.threadId.map { String($0.prefix(8)) } ?? "原生身份待确认")")
                     .font(.caption2).foregroundColor(.secondary)
             }
-            Text("\(meta["controlMode"]?.stringValue == "managed" ? "可控制" : "只读") · 任务：\(CLIStateLabel.taskText(cliState)) · 同步：\(syncInfo.label)")
+            Text("\(CLIComposerPolicy.controlLabel(meta)) · 任务：\(CLIStateLabel.taskText(cliState)) · 同步：\(syncInfo.label)")
                 .font(.caption)
                 .foregroundColor(syncInfo.isWarning ? .orange : .secondary)
             if let stage = meta["progressStage"]?.stringValue, !stage.isEmpty {
@@ -1169,6 +1169,18 @@ struct CLINextCallView: View {
 }
 
 enum CLIComposerPolicy {
+    static func canSendNative(runtimeId: String, metadata: [String: JSONValue]) -> Bool {
+        runtimeId == "runtime.codex" && metadata["controlMode"]?.stringValue == "native-queue"
+            && metadata["processAlive"]?.boolValue == true && metadata["sessionScope"]?.stringValue == "current"
+            && metadata["nativeRole"]?.stringValue == "primary"
+    }
+
+    static func controlLabel(_ metadata: [String: JSONValue]) -> String {
+        if metadata["controlMode"]?.stringValue == "managed" { return "可控制" }
+        if canSendNative(runtimeId: "runtime.codex", metadata: metadata) { return "可发送 · 原进程" }
+        return "只读"
+    }
+
     static func canSubmit(_ text: String, controllable: Bool, online: Bool, busy: Bool, deliveryUnknown: Bool = false, hasPendingReceipt: Bool = false) -> Bool {
         controllable && online && !busy && (!deliveryUnknown || hasPendingReceipt)
             && (hasPendingReceipt || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1245,6 +1257,8 @@ struct CLIConversationView: View {
             || (instance.id == "codex.remoteai" && instance.runtimeId == runtime.id && runtime.kind == .codex)
     }
     private var controllable: Bool { managedRuntime && snapshot["controlMode"]?.stringValue == "managed" }
+    private var nativeSendable: Bool { CLIComposerPolicy.canSendNative(runtimeId: runtime.id, metadata: snapshot) }
+    private var sendable: Bool { controllable || nativeSendable }
     private var managedDestination: InstanceDescriptor? {
         store.instances.first { $0.runtimeId == runtime.id && $0.isManagedCLI }
     }
@@ -1253,7 +1267,7 @@ struct CLIConversationView: View {
     private var online: Bool { store.machine.state == .online }
     private var queuedCount: Int64 { max(0, snapshot["queuedInstructionCount"]?.intValue ?? 0) }
     private var canSubmit: Bool {
-        CLIComposerPolicy.canSubmit(text, controllable: controllable, online: online, busy: busy || stopping,
+        CLIComposerPolicy.canSubmit(text, controllable: sendable, online: online, busy: busy || stopping,
             deliveryUnknown: cliState == "delivery_unknown",
             hasPendingReceipt: pendingSend.map { store.commandStates[$0.id] == .unknown } ?? false)
     }
@@ -1327,10 +1341,10 @@ struct CLIConversationView: View {
                 HStack(alignment: .top) {
                     Text(snapshot["sessionTitle"]?.stringValue ?? session.title).font(.headline).lineLimit(2).textSelection(.enabled)
                     Spacer(minLength: 8)
-                    Text(controllable ? "可控制" : "只读")
+                    Text(controllable ? "可控制" : nativeSendable ? "可发送 · 原进程" : "只读")
                         .font(.caption2).padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(controllable ? Color.blue.opacity(0.15) : Color.secondary.opacity(0.15))
-                        .foregroundColor(controllable ? .blue : .secondary)
+                        .background(sendable ? Color.blue.opacity(0.15) : Color.secondary.opacity(0.15))
+                        .foregroundColor(sendable ? .blue : .secondary)
                         .cornerRadius(6)
                 }
                 Text("连接：\(connectionInfo.label)（\(connectionInfo.detail)）")
@@ -1361,7 +1375,7 @@ struct CLIConversationView: View {
                 }
                 if !controllable { Text(snapshot["controlReason"]?.stringValue ?? "现有进程未开放安全控制接口。").font(.caption).foregroundColor(.secondary) }
                 if let reason = snapshot["unknownReason"]?.stringValue { Text(reason).font(.caption).foregroundColor(.orange) }
-                if !controllable {
+                if !sendable {
                     Button(snapshot["interruptedManaged"]?.boolValue == true ? "验证旧进程退出并恢复连接" : "旧进程退出后恢复此会话") {
                         if snapshot["interruptedManaged"]?.boolValue == true { confirmRecovery = true } else { showNativeRecovery = true }
                     }.disabled(store.machine.state != .online || recoveryBusy)
@@ -1494,9 +1508,12 @@ struct CLIConversationView: View {
             }
             if let receipt = store.cliReceipts[session.id] { Text(receipt).font(.caption).padding(6) }
             if let error = store.errors[session.id] { Text(CLIErrorRecord.redactSensitiveText(error)).font(.caption).foregroundColor(.red).padding(6) }
-            if controllable {
+            if sendable {
                 VStack(alignment: .leading, spacing: 4) {
-                    if active {
+                    if nativeSendable {
+                        Text("发送到电脑上原有 CLI 的队列，执行进度与回复自动同步。")
+                            .font(.caption).foregroundColor(.secondary)
+                    } else if active {
                         Text("任务运行期间，新指令将在当前任务结束后执行。")
                             .font(.caption).foregroundColor(.secondary)
                     }
