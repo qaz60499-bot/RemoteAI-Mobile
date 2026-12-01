@@ -22,6 +22,7 @@ enum ProtocolSecurity {
     ]
 
     static let commandActions: Set<String> = [
+        "getDesktopNetwork", "switchDesktopProxyNode",
         "configureSession", "respondApproval",
         "getStatus", "getDiagnostics", "listRuntimes", "listInstances", "listSessions",
         "createSession", "resumeSession", "stopSession", "getSessionStatus",

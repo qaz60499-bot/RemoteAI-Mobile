@@ -30,7 +30,14 @@ struct CLIUpstreamActionOutcome {
 
 @MainActor
 final class WorkspaceStore: ObservableObject {
-    @Published var machine = MachineMetadata(id: "my-pc", name: "My PC", state: .connecting)
+    @Published var desktopNetwork: [String: JSONValue] = [:]
+    @Published var desktopNetworkBusy = false
+    @Published var desktopNetworkMessage: String?
+    @Published var desktopNetworkPending = false
+    var desktopNetworkContext = UUID()
+    @Published var machine = MachineMetadata(id: "my-pc", name: "My PC", state: .connecting) {
+        didSet { if machine.id != oldValue.id { resetDesktopNetworkState() } }
+    }
     @Published var runtimes: [RuntimeDescriptor] = []
     @Published var instances: [InstanceDescriptor] = []
     @Published var sessions: [SessionDescriptor] = []
@@ -3437,6 +3444,7 @@ final class WorkspaceStore: ObservableObject {
         // A successful pairing establishes a new authoritative machine identity.
         // Always clear connection-derived cache before reconnecting so an older cached
         // MachineMetadata cannot overwrite the just-paired machine during start().
+        resetDesktopNetworkState()
         try await cache.clearAll()
         visibleSessionLastRemoteHistoryRoles.removeAll()
         runtimes.removeAll()

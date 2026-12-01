@@ -10,6 +10,7 @@
     "action": {
       "type": "string",
       "enum": [
+        "getDesktopNetwork", "switchDesktopProxyNode",
         "configureSession", "respondApproval", "listCLIUpstreams", "saveCLIUpstream", "deleteCLIUpstream", "testCLIUpstream", "refreshCLIUpstreamModels", "recoverCLISession", "getStatus", "getDiagnostics", "getCommandOutcome", "listRuntimes", "listInstances", "listSessions",
         "createSession", "resumeSession", "stopSession", "getSessionStatus",
         "sendMessage", "stopGeneration", "loadRecentMessages", "loadMessagesBefore", "readMessageAttachmentChunk",

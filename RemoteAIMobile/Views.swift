@@ -28,6 +28,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingPair = false
     @State private var showingDiagnostics = false
+    @State private var showingComputerRecovery = false
     @State private var visible = false
     private var currentCLISessions: [SessionDescriptor] {
         let ids = Set(store.instances.filter { CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }.map(\.id))
@@ -60,6 +61,9 @@ struct RootView: View {
                             Text(error).font(.footnote).foregroundColor(.secondary)
                         }
                     }
+                }
+                Section {
+                    Button("电脑网络与故障处理") { showingComputerRecovery = true }
                 }
                 Section("CLI 历史与管理") {
                     ForEach(store.runtimes.filter { $0.kind == .cloudcode || $0.kind == .codex }) { runtime in
@@ -114,6 +118,7 @@ struct RootView: View {
             }
             .sheet(isPresented: $showingPair) { PairingView().environmentObject(store) }
             .sheet(isPresented: $showingDiagnostics) { DiagnosticsView().environmentObject(store) }
+            .sheet(isPresented: $showingComputerRecovery) { ComputerRecoveryView().environmentObject(store) }
         }.navigationViewStyle(.stack)
     }
     private func refreshCLIDirectory() async {
@@ -175,6 +180,8 @@ struct DiagnosticsView: View {
     @State private var exportItem: DiagnosticExportItem?
     @State private var exportError: String?
     @State private var webAnomalyFilter: WebAnomalyDisplayStatus = .all
+    @State private var recoverySession: SessionDescriptor?
+    @State private var showComputerRecovery = false
 
     private func anomalyStatus(for sessionId: String) -> WebAnomalyDisplayStatus? {
         WebAnomalyDisplayStatus.classify(
@@ -232,6 +239,11 @@ struct DiagnosticsView: View {
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        Button("电脑网络与代理节点") { showComputerRecovery = true }
+                        Text("CLI 故障处理").font(.headline)
+                        ForEach(store.sessions.filter { $0.instanceId != "web.chatgpt" && ($0.cliMetadata != nil || store.cliStatus[$0.id] != nil) }.prefix(40)) { session in
+                            Button(session.title) { recoverySession = session }
+                        }
                         Text("网页运行异常").font(.headline)
                         Picker("异常筛选", selection: $webAnomalyFilter) {
                             ForEach(WebAnomalyDisplayStatus.allCases, id: \.self) { category in
@@ -271,6 +283,7 @@ struct DiagnosticsView: View {
                                     Text(note).font(.caption2).foregroundColor(.secondary).lineLimit(3)
                                 }
                                 HStack(spacing: 16) {
+                                    Button("处理此会话") { recoverySession = session }
                                     Button("检测网页状态") { Task { await store.recoverWebChat(session.id, operation: "inspect") } }
                                     Button("重新同步消息") { Task { await store.recoverWebChat(session.id, operation: "resync") } }
                                 }.font(.caption).disabled(store.machine.state != .online)
@@ -293,6 +306,8 @@ struct DiagnosticsView: View {
                 }
             }
             .navigationTitle("诊断日志")
+            .sheet(isPresented: $showComputerRecovery) { ComputerRecoveryView().environmentObject(store) }
+            .sheet(item: $recoverySession) { session in ComputerRecoveryView(session: session).environmentObject(store) }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
@@ -1336,6 +1351,7 @@ struct ChatView: View {
     @State private var showFilePicker = false
     @State private var attachmentError: String?
     @State private var showingWebReloadConfirmation = false
+    @State private var showingComputerRecovery = false
     @State private var sending = false
     @State private var sendTask: Task<Void, Never>?
     @State private var composerCommandId: UUID?
@@ -1804,6 +1820,7 @@ struct ChatView: View {
                     Menu {
                         Button("重新同步消息") { Task { await store.recoverWebChat(session.id, operation: "resync") } }
                         Button("检测网页运行状态") { Task { await store.recoverWebChat(session.id, operation: "inspect") } }
+                        Button("电脑网络与故障处理") { showingComputerRecovery = true }
                         Button("重新连接当前 Chat") { Task { await store.recoverWebChat(session.id, operation: "rebind") } }
                         Button("重开原 Chat 网页") { Task { await store.reopenClosedWebConversation(sessionId: session.id) } }
                         Button("刷新当前网页…", role: .destructive) { showingWebReloadConfirmation = true }
@@ -1815,6 +1832,7 @@ struct ChatView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingComputerRecovery) { ComputerRecoveryView(session: session).environmentObject(store) }
         .confirmationDialog("刷新当前 ChatGPT 网页", isPresented: $showingWebReloadConfirmation, titleVisibility: .visible) {
             Button("刷新当前网页", role: .destructive) {
                 Task { await store.recoverWebChat(session.id, operation: "reload") }

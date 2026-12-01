@@ -1243,6 +1243,7 @@ struct CLIConversationView: View {
     @State private var pendingSend: (id: UUID, text: String)?
     @State private var recoveryBusy = false
     @State private var showProcessDetails = false
+    @State private var showComputerRecovery = false
     @State private var showNativeRecovery = false
     @State private var showNewManaged = false
     @State private var showNextCall = false
@@ -1559,6 +1560,7 @@ struct CLIConversationView: View {
         .searchable(text: $search, prompt: "搜索当前输出")
         .toolbar {
             Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
+            Button("处理故障") { showComputerRecovery = true }
             if controllable && !active { Button("模型与中转站") { showNextCall = true } }
             if controllable {
                 Button("停止", role: .destructive) { confirmStop = true }
@@ -1590,6 +1592,7 @@ struct CLIConversationView: View {
         .sheet(isPresented: $showNativeRecovery) {
             CLINativeRecoveryView(runtime: runtime, instance: instance, session: session).environmentObject(store)
         }
+        .sheet(isPresented: $showComputerRecovery) { ComputerRecoveryView(session: session).environmentObject(store) }
         .sheet(isPresented: $showNewManaged) {
             if let managedDestination {
                 CLICreateView(runtime: runtime, instance: managedDestination).environmentObject(store)
