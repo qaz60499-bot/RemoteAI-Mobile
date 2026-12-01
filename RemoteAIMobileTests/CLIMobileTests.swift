@@ -224,6 +224,53 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
     }
 
+    @MainActor
+    func testQueuedCLIReceiptSettlesFromStatusWithoutResendingOrInventingHistory() async throws {
+        for cancelled in [false, true] {
+            let transport = CLIReceiptTransport(status: "COMPLETED", queued: true)
+            let cache = try SQLiteStore.inMemory()
+            let store = WorkspaceStore(transport: transport, cache: cache)
+            store.machine.state = .online
+            let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+            let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+            let id = UUID()
+            let accepted = await store.send(text: "queued instruction", runtimeId: runtime.id, instanceId: instance.id, sessionId: "s", commandId: id)
+            XCTAssertTrue(accepted)
+            let retained = try await cache.values(RemoteCommand.self, keyPrefix: "pending.")
+            XCTAssertTrue(retained.contains { $0.commandId == id })
+            await transport.setOutcome(cancelled: cancelled)
+            _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: "s", action: "getSessionStatus")
+            XCTAssertEqual(store.commandStates[id], cancelled ? .failed : .completed)
+            XCTAssertFalse(store.cliReceipts["s"]?.contains("尚未执行") == true)
+            let remaining = try await cache.values(RemoteCommand.self, keyPrefix: "pending.")
+            XCTAssertFalse(remaining.contains { $0.commandId == id })
+            XCTAssertTrue(store.messagesBySession["s", default: []].isEmpty)
+            let actions = await transport.actions
+            XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+            XCTAssertTrue(actions.contains("getCommandOutcome"))
+        }
+    }
+
+    func testUnknownDeliveryAllowsReceiptCheckButBlocksNewInstruction() {
+        XCTAssertTrue(CLIComposerPolicy.canSubmit("", controllable: true, online: true, busy: false, deliveryUnknown: true, hasPendingReceipt: true))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("new instruction", controllable: true, online: true, busy: false, deliveryUnknown: true))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("original", controllable: true, online: false, busy: false, deliveryUnknown: true, hasPendingReceipt: true))
+    }
+
+    @MainActor
+    func testUnknownCLISendReceiptCheckNeverSubmitsAMissingReceipt() async throws {
+        let transport = CLIReceiptTransport(status: "NOT_FOUND")
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let id = UUID()
+        store.commandStates[id] = .unknown
+        let accepted = await store.send(text: "original", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(store.commandStates[id], .unknown)
+        let actions = await transport.actions
+        XCTAssertEqual(actions, ["getCommandOutcome"])
+    }
+
     func testCLIComposerAllowsActiveSubmissionAndDisallowsReadOnlyOfflineOrEmpty() {
         for state in ["initializing", "running", "calling_tool", "waiting_approval", "waiting_user"] {
             XCTAssertTrue(CLIComposerPolicy.isActive(state))
@@ -575,13 +622,19 @@ private actor CLIPersistedRejectionTransport: Transport {
 }
 
 private actor CLIReceiptTransport: Transport {
-    let status: String
+    var status: String
     let queryError: TransportError?
     private(set) var actions: [String] = []
     private(set) var submittedID: UUID?
-    let queued: Bool
+    var queued: Bool
+    var cancelled = false
     init(status: String, queryError: TransportError? = nil, queued: Bool = false) {
         self.status = status; self.queryError = queryError; self.queued = queued
+    }
+    func setOutcome(cancelled: Bool) {
+        self.cancelled = cancelled
+        status = cancelled ? "FAILED" : "COMPLETED"
+        queued = false
     }
     var isConnected: Bool { true }
     func connect() async throws {}
@@ -594,6 +647,14 @@ private actor CLIReceiptTransport: Transport {
         let sendResult: JSONValue = .object(["queued": .bool(queued)])
         if command.action == "getCommandOutcome" {
             if let queryError { throw queryError }
+            if cancelled {
+                return CommandResponseEnvelope(ok: true, result: .object([
+                    "status": .string("FAILED"), "outcome": .object(["ok": .bool(false), "error": .object([
+                        "code": .string("CAPABILITY_DENIED"), "message": .string("Queued instruction cancelled before dispatch"),
+                        "details": .object(["reason": .string("cli_queue_cancelled")])
+                    ])])
+                ]), error: nil, idempotentReplay: nil)
+            }
             return CommandResponseEnvelope(ok: true, result: .object([
                 "status": .string(status), "outcome": .object(["ok": .bool(true), "result": sendResult])
             ]), error: nil, idempotentReplay: nil)

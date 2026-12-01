@@ -2228,7 +2228,7 @@ final class WorkspaceStore: ObservableObject {
             }
             await reconcilePendingUnknownCommands(with: authoritativeItems, sessionId: sessionId)
             if route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode" {
-                await reconcileRejectedCLISends(persistedPending, sessionId: sessionId, generation: generation)
+                await reconcilePendingCLISends(persistedPending, sessionId: sessionId, generation: generation)
             }
             for remoteUser in authoritativeItems where remoteUser.role == .user {
                 await reconcileOptimisticUserEcho(remoteUser, sessionId: sessionId)
@@ -2970,7 +2970,7 @@ final class WorkspaceStore: ObservableObject {
             // generation/progress event, or fast assistant final cannot leave the phone stale.
             await recoverDelta()
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
-            try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId))
+            if finalState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }
             try? await cache.saveDraft("", sessionId: sessionId)
             if generation == lifecycleGeneration, !isSuspended { errors[sessionId] = nil }
             DiagnosticsLog.shared.record("send_ok", fields: ["runtime": runtimeId, "instance": instanceId, "session": sessionId, "commandId": commandId.uuidString, "state": finalState.rawValue, "durationMs": Self.durationMilliseconds(since: sendStartedAt)])
@@ -3019,7 +3019,7 @@ final class WorkspaceStore: ObservableObject {
                             cliReceipts[sessionId] = "Windows 已将指令加入队列，尚未执行。"
                         }
                         await recoverDelta()
-                        try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId))
+                        if replayedState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }
                         try? await cache.saveDraft("", sessionId: sessionId)
                         errors[sessionId] = nil
                         if replayedState != .queued, messagesBySession[sessionId, default: []].last?.role == .user {
@@ -3176,7 +3176,7 @@ final class WorkspaceStore: ObservableObject {
             commandStates[commandId] = .executing
             let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
             let finalState: CommandState
-            if isCLI { finalState = try await activeTransport.reconcileCLISend(command) }
+            if isCLI { finalState = try await activeTransport.reconcileCLISend(command, allowSubmissionIfMissing: false) }
             else { finalState = try await activeTransport.send(command) }
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return }
             commandStates[commandId] = finalState
@@ -3190,7 +3190,7 @@ final class WorkspaceStore: ObservableObject {
             } else if isCLI {
                 cliReceipts[message.sessionId] = "Windows 已接收指令。"
             }
-            try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId))
+            if finalState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }
             errors[message.sessionId] = nil
             // A replayed command response proves the side effect result, but the replay
             // itself may not re-emit the original MESSAGE_ADDED event. Re-read the
@@ -3715,6 +3715,8 @@ final class WorkspaceStore: ObservableObject {
             guard response.ok else { throw TransportError.remote(response.error?.code ?? "CLI_ERROR", response.error?.message ?? "Command failed") }
             if isRead, let object = response.result?.objectValue {
                 await syncCLIStatusMetadata(object, for: sessionId)
+                let pending = (try? await cache.values(RemoteCommand.self, keyPrefix: Self.pendingCommandPrefix(machineId: machineId))) ?? []
+                await reconcilePendingCLISends(pending, sessionId: sessionId, generation: generation)
                 // Cached global errors can load after the connection's online event.
                 // This authenticated response proves transport recovery independently
                 // of the CLI/provider state; cached event replay is not such proof.
@@ -6492,11 +6494,12 @@ final class WorkspaceStore: ObservableObject {
         if !changed.isEmpty { try? await cache.upsertMessages(changed) }
     }
 
-    private func reconcileRejectedCLISends(_ pending: [RemoteCommand], sessionId: String, generation: UInt64) async {
+    private func reconcilePendingCLISends(_ pending: [RemoteCommand], sessionId: String, generation: UInt64) async {
         let activeTransport = transport
         let activeMachineId = machine.id
         for command in pending where command.action == "sendMessage" && command.sessionId == sessionId {
-            guard commandStates[command.commandId] == .unknown else { continue }
+            guard command.runtimeId == "runtime.codex" || command.runtimeId == "runtime.cloudcode",
+                  commandStates[command.commandId] == nil || commandStates[command.commandId] == .unknown || commandStates[command.commandId] == .queued else { continue }
             do {
                 // Opening history is read-only, including when Windows has no receipt.
                 let query = RemoteCommand.make(machineId: activeMachineId, runtimeId: command.runtimeId,
@@ -6505,10 +6508,21 @@ final class WorkspaceStore: ObservableObject {
                 let response = try await activeTransport.execute(query)
                 guard generation == lifecycleGeneration, transport === activeTransport,
                       machine.id == activeMachineId, !isSuspended else { return }
-                guard response.ok, let result = response.result?.objectValue,
-                      result["status"]?.stringValue == "FAILED",
-                      let outcome = try result["outcome"]?.decode(CommandResponseEnvelope.self),
-                      !outcome.ok, let rejection = outcome.error,
+                guard response.ok, let result = response.result?.objectValue else { continue }
+                let status = result["status"]?.stringValue
+                guard status == "COMPLETED" || status == "FAILED",
+                      let outcome = try result["outcome"]?.decode(CommandResponseEnvelope.self) else {
+                    commandStates[command.commandId] = .unknown
+                    continue
+                }
+                if status == "COMPLETED", outcome.ok {
+                    let queued = outcome.result?.objectValue?["queued"]?.boolValue == true
+                    commandStates[command.commandId] = queued ? .queued : .completed
+                    if !queued { try? await cache.remove(key: Self.pendingCommandKey(command.commandId, machineId: activeMachineId)) }
+                    cliReceipts[sessionId] = queued ? "Windows 已将指令加入队列，尚未执行。" : "已核对 Windows 回执：指令已发送至 CLI。"
+                    continue
+                }
+                guard !outcome.ok, let rejection = outcome.error,
                       rejection.code == "CAPABILITY_DENIED" else { continue }
                 // This rejection occurs before dispatch; preserve its error, not a
                 // phantom delivered user turn. Other uncertain failures stay pending.
@@ -6534,6 +6548,9 @@ final class WorkspaceStore: ObservableObject {
         for id in unknownIds {
             guard let command = try? await cache.get(RemoteCommand.self, key: Self.pendingCommandKey(id, machineId: machine.id)),
                   command.sessionId == sessionId else { continue }
+            // A CLI user echo is recorded before the native submission receipt.
+            // Only the Windows command outcome can settle its delivery state.
+            if command.runtimeId == "runtime.codex" || command.runtimeId == "runtime.cloudcode" { continue }
             let text = command.payload["text"]?.stringValue ?? ""
             let delivered = remote.contains { message in
                 guard message.role == .user else { return false }

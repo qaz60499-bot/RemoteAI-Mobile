@@ -89,6 +89,27 @@ final class ProtocolSecurityTests: XCTestCase {
         }
     }
 
+    func testCLIDeliveryErrorsSurviveStrictCommandResponseValidation() throws {
+        for code in ["CLI_SEND_DELIVERY_UNKNOWN", "CLI_RECEIPT_UNKNOWN", "CLI_IDENTITY_MISMATCH", "CLI_APPROVAL_UNCONFIRMED", "CLI_RECOVERY_UNCONFIRMED"] {
+            let object: [String: Any] = [
+                "kind": "commandResponse", "commandId": UUID().uuidString,
+                "response": ["ok": false, "error": ["code": code, "message": "CLI receipt", "retryable": false, "details": [:]]]
+            ]
+            let decoded = try ProtocolSecurity.decodeDecryptedPayload(json(object), expectedMachineId: "my-pc")
+            XCTAssertEqual(decoded.response?.error?.code, code)
+        }
+    }
+
+    func testIdentifiersMatchWindowsProtocolAlphabet() {
+        let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:@/+-")
+        for byte in 32...126 {
+            let text = String(UnicodeScalar(byte)!)
+            XCTAssertEqual(ProtocolSecurity.isValidIdentifier(text), allowed.contains(Character(text)), "ASCII \(byte)")
+        }
+        XCTAssertFalse(ProtocolSecurity.isValidIdentifier("会话"))
+        XCTAssertFalse(ProtocolSecurity.isValidIdentifier(String(repeating: "a", count: 161)))
+    }
+
     func testWebTabCommandsPassOutboundProtocolValidation() throws {
         // Regression: these three actions are in protocol-v1.json and Transport,
         // but were missing from the iOS outbound allowlist. This caused an

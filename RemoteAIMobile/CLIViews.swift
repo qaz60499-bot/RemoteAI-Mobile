@@ -1169,8 +1169,9 @@ struct CLINextCallView: View {
 }
 
 enum CLIComposerPolicy {
-    static func canSubmit(_ text: String, controllable: Bool, online: Bool, busy: Bool) -> Bool {
-        controllable && online && !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    static func canSubmit(_ text: String, controllable: Bool, online: Bool, busy: Bool, deliveryUnknown: Bool = false, hasPendingReceipt: Bool = false) -> Bool {
+        controllable && online && !busy && (!deliveryUnknown || hasPendingReceipt)
+            && (hasPendingReceipt || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     static func isActive(_ state: String?) -> Bool {
@@ -1252,7 +1253,9 @@ struct CLIConversationView: View {
     private var online: Bool { store.machine.state == .online }
     private var queuedCount: Int64 { max(0, snapshot["queuedInstructionCount"]?.intValue ?? 0) }
     private var canSubmit: Bool {
-        CLIComposerPolicy.canSubmit(text, controllable: controllable, online: online, busy: busy || stopping || cliState == "delivery_unknown")
+        CLIComposerPolicy.canSubmit(text, controllable: controllable, online: online, busy: busy || stopping,
+            deliveryUnknown: cliState == "delivery_unknown",
+            hasPendingReceipt: pendingSend.map { store.commandStates[$0.id] == .unknown } ?? false)
     }
     private var sendTitle: String {
         if let pendingSend, store.commandStates[pendingSend.id] == .unknown { return "核对发送" }

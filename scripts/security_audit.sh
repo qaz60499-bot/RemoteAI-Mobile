@@ -18,7 +18,7 @@ else
 fi
 
 "$PYTHON" -m json.tool contracts/protocol-v1.json >/dev/null
-EXPECTED_CONTRACT_SHA="98867526dd8173f4bca3e7d7bf2ea34f9c82f220f93e4132e6a9ecc01464a2ab"
+EXPECTED_CONTRACT_SHA="03f1e6c7410258e5ba37bdcc6db679b06f5188b97a9d4f59f42492134caa001b"
 ACTUAL_CONTRACT_SHA="$("$PYTHON" -c 'import hashlib; print(hashlib.sha256(open("contracts/protocol-v1.json","rb").read()).hexdigest())')"
 [[ "$ACTUAL_CONTRACT_SHA" == "$EXPECTED_CONTRACT_SHA" ]] || fail "protocol-v1.json hash drifted: $ACTUAL_CONTRACT_SHA"
 

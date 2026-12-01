@@ -52,7 +52,8 @@ enum ProtocolSecurity {
         "INVALID_COMMAND", "UNAUTHORIZED_DEVICE", "UNKNOWN_RUNTIME", "UNKNOWN_INSTANCE", "UNKNOWN_SESSION",
         "CAPABILITY_DENIED", "ALREADY_EXECUTED", "BROWSER_NOT_CONNECTED", "BROWSER_BINDING_MISSING",
         "WEB_SELECTOR_FAILED", "WEB_SEND_NOT_ACCEPTED", "WEB_SEND_DELIVERY_UNKNOWN", "PROVIDER_RATE_LIMITED", "PROVIDER_UNAVAILABLE", "SESSION_UNAVAILABLE", "PAGINATION_CURSOR_INVALID",
-        "CONFLICT", "UNSUPPORTED_OPERATION", "TRANSPORT_OFFLINE", "INTERNAL_ERROR"
+        "CONFLICT", "UNSUPPORTED_OPERATION", "TRANSPORT_OFFLINE", "INTERNAL_ERROR",
+        "CLI_SEND_DELIVERY_UNKNOWN", "CLI_RECEIPT_UNKNOWN", "CLI_IDENTITY_MISMATCH", "CLI_APPROVAL_UNCONFIRMED", "CLI_RECOVERY_UNCONFIRMED"
     ]
     private static let deltaAllowedKeys: Set<String> = ["cursor", "events", "nextCursor", "hasMore"]
     private static let deltaRequiredKeys: Set<String> = ["events", "nextCursor", "hasMore"]
@@ -62,7 +63,7 @@ enum ProtocolSecurity {
         guard !bytes.isEmpty, bytes.count <= maxIdentifierBytes else { return false }
         return bytes.allSatisfy { byte in
             switch byte {
-            case 45, 46, 48...57, 58, 65...90, 95, 97...122: return true // - . 0-9 : A-Z _ a-z
+            case 43, 45, 46, 47, 48...57, 58, 64, 65...90, 95, 97...122: return true // + - . / 0-9 : @ A-Z _ a-z
             default: return false
             }
         }
