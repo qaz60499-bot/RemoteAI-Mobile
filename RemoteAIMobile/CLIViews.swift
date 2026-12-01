@@ -1629,7 +1629,12 @@ struct CLIConversationView: View {
         }
     }
 
-    private func refresh() async { _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "getSessionStatus") }
+    private func refresh() async {
+        _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "getSessionStatus")
+        if let command = await store.pendingCLIReceipt(runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id), !busy {
+            pendingSend = (command.commandId, command.payload["text"]?.stringValue ?? "")
+        }
+    }
     private var staleDescription: String {
         guard let stale = snapshot["stale"]?.boolValue else { return "未提供" }
         return stale ? "已过期" : "当前观测"

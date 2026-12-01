@@ -351,9 +351,96 @@ final class CLIMobileTests: XCTestCase {
         let transport = CLIReceiptTransport(status: "FAILED", queryError: .timeout)
         let command = RemoteCommand.make(machineId: "my-pc", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", action: "sendMessage")
         do { _ = try await transport.reconcileCLISend(command); XCTFail("Expected timeout") }
-        catch { XCTAssertEqual(error as? TransportError, .timeout) }
+        catch {
+            guard case .remote("CLI_RECEIPT_UNKNOWN", _) = error as? TransportError else { return XCTFail("A read failure cannot reject the original send") }
+        }
         let actions = await transport.actions
         XCTAssertEqual(actions, ["getCommandOutcome"])
+    }
+
+    @MainActor
+    func testFailedReceiptReadsKeepOriginalPayloadAndNeverResubmit() async throws {
+        for failure in [TransportError.timeout, .malformedData, .remote("CAPABILITY_DENIED", "Receipt query denied")] {
+            let transport = CLIReceiptTransport(status: "UNKNOWN_DELIVERY", queryError: failure,
+                sendError: .remote("CLI_SEND_DELIVERY_UNKNOWN", "No native receipt"))
+            let cache = try SQLiteStore.inMemory()
+            let store = WorkspaceStore(transport: transport, cache: cache)
+            store.machine.state = .online
+            let id = UUID()
+            _ = await store.send(text: "once", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+            for _ in 0..<2 {
+                _ = await store.send(text: "once", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+                XCTAssertEqual(store.commandStates[id], .unknown)
+                let pending = try await cache.values(RemoteCommand.self, keyPrefix: "pending.")
+                XCTAssertEqual(pending.first?.commandId, id)
+                XCTAssertEqual(pending.first?.payload["text"]?.stringValue, "once")
+            }
+            let actions = await transport.actions
+            XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+            XCTAssertEqual(actions.filter { $0 == "getCommandOutcome" }.count, 2)
+        }
+    }
+
+    @MainActor
+    func testReopenedCLIRecoversExactUnknownReceiptWithoutAnOptimisticBubble() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = CLIReceiptTransport(status: "UNKNOWN_DELIVERY", sendError: .remote("CLI_SEND_DELIVERY_UNKNOWN", "No receipt"))
+        let original = WorkspaceStore(transport: transport, cache: cache)
+        original.machine.state = .online
+        let id = UUID()
+        _ = await original.send(text: "original prompt", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+        let reopened = WorkspaceStore(transport: transport, cache: cache)
+        reopened.machine.state = .online
+        let wrongRoute = await reopened.pendingCLIReceipt(runtimeId: "runtime.cloudcode", instanceId: "cloudcode.remoteai", sessionId: "s")
+        XCTAssertNil(wrongRoute)
+        let pending = await reopened.pendingCLIReceipt(runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s")
+        XCTAssertEqual(pending?.commandId, id)
+        XCTAssertEqual(pending?.payload["text"]?.stringValue, "original prompt")
+        XCTAssertEqual(reopened.commandStates[id], .unknown)
+        XCTAssertTrue(reopened.messagesBySession["s", default: []].isEmpty)
+        _ = await reopened.send(text: "original prompt", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+        let actions = await transport.actions
+        XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+        XCTAssertEqual(actions.last, "getCommandOutcome")
+    }
+
+    @MainActor
+    func testCancellationAndMalformedReplyAfterCLISubmissionKeepUnknownReceipt() async throws {
+        for cancelled in [false, true] {
+            let transport = CLIReceiptTransport(status: "UNKNOWN_DELIVERY", sendError: cancelled ? nil : .malformedData, cancelSend: cancelled)
+            let cache = try SQLiteStore.inMemory()
+            let store = WorkspaceStore(transport: transport, cache: cache)
+            store.machine.state = .online
+            let id = UUID()
+            let accepted = await store.send(text: "once", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+            XCTAssertFalse(accepted)
+            XCTAssertEqual(store.commandStates[id], .unknown)
+            let pending = try await cache.values(RemoteCommand.self, keyPrefix: "pending.")
+            XCTAssertEqual(pending.first?.commandId, id)
+            _ = await store.send(text: "once", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+            let actions = await transport.actions
+            XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+            XCTAssertEqual(actions.last, "getCommandOutcome")
+        }
+    }
+
+    func testMalformedAndRejectedReceiptEnvelopesDoNotRejectTheOriginalSend() async throws {
+        let command = RemoteCommand.make(machineId: "my-pc", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", action: "sendMessage")
+        for response in [
+            CommandResponseEnvelope(ok: false, result: nil, error: RemoteErrorPayload(code: "CAPABILITY_DENIED", message: "Read denied", retryable: false, details: nil), idempotentReplay: nil),
+            CommandResponseEnvelope(ok: true, result: .object([:]), error: nil, idempotentReplay: nil),
+            CommandResponseEnvelope(ok: true, result: .object(["status": .string("COMPLETED"), "outcome": .string("invalid")]), error: nil, idempotentReplay: nil),
+            CommandResponseEnvelope(ok: true, result: .object(["status": .string("FAILED"), "outcome": .object(["ok": .bool(true)])]), error: nil, idempotentReplay: nil),
+            CommandResponseEnvelope(ok: true, result: .object(["status": .string("FAILED"), "outcome": .object(["ok": .bool(false)])]), error: nil, idempotentReplay: nil)
+        ] {
+            let transport = CLIReceiptTransport(status: "UNKNOWN_DELIVERY", receiptResponse: response)
+            do { _ = try await transport.reconcileCLISend(command); XCTFail("Expected unknown receipt") }
+            catch {
+                guard case .remote("CLI_RECEIPT_UNKNOWN", _) = error as? TransportError else { return XCTFail("Only a valid original outcome can reject the send") }
+            }
+            let actions = await transport.actions
+            XCTAssertEqual(actions, ["getCommandOutcome"])
+        }
     }
     func testLargeCLIToolPagesCrossRelayLimitWithoutLosingHistory() async throws {
         let mock = MockTransport(historyCount: 0)
@@ -672,6 +759,8 @@ private actor CLIReceiptTransport: Transport {
     var status: String
     let queryError: TransportError?
     let sendError: TransportError?
+    let cancelSend: Bool
+    let receiptResponse: CommandResponseEnvelope?
     private(set) var actions: [String] = []
     private(set) var submittedID: UUID?
     var queued: Bool
@@ -679,8 +768,9 @@ private actor CLIReceiptTransport: Transport {
     private var delayReceipt = false
     private var receiptContinuation: CheckedContinuation<Void, Never>?
     private(set) var receiptReadPaused = false
-    init(status: String, queryError: TransportError? = nil, queued: Bool = false, sendError: TransportError? = nil) {
+    init(status: String, queryError: TransportError? = nil, queued: Bool = false, sendError: TransportError? = nil, cancelSend: Bool = false, receiptResponse: CommandResponseEnvelope? = nil) {
         self.status = status; self.queryError = queryError; self.queued = queued; self.sendError = sendError
+        self.cancelSend = cancelSend; self.receiptResponse = receiptResponse
     }
     func setOutcome(cancelled: Bool) {
         self.cancelled = cancelled
@@ -696,11 +786,13 @@ private actor CLIReceiptTransport: Transport {
     func healthStream() async -> AsyncStream<TransportHealthEvent> { AsyncStream { $0.finish() } }
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
         actions.append(command.action)
+        if command.action == "sendMessage", cancelSend { throw CancellationError() }
         if command.action == "sendMessage", let sendError { throw sendError }
         if command.action == "getSessionStatus", let queryError { throw queryError }
         let sendResult: JSONValue = .object(["queued": .bool(queued)])
         if command.action == "getCommandOutcome" {
             if let queryError { throw queryError }
+            if let receiptResponse { return receiptResponse }
             if cancelled {
                 return CommandResponseEnvelope(ok: true, result: .object([
                     "status": .string("FAILED"), "outcome": .object(["ok": .bool(false), "error": .object([

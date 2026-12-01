@@ -2978,6 +2978,11 @@ final class WorkspaceStore: ObservableObject {
         } catch is CancellationError {
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
             attachmentTransferBySession.removeValue(forKey: sessionId)
+            if isCLI, messageCommandPersisted {
+                commandStates[commandId] = .unknown
+                cliReceipts[sessionId] = "发送等待已取消，原指令回执仍待确认；核对不会重复发送。"
+                return false
+            }
             commandStates[commandId] = .failed
             try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId))
             await removeOptimisticCommandMessage(commandId: commandId, sessionId: sessionId)
@@ -3057,7 +3062,7 @@ final class WorkspaceStore: ObservableObject {
             DiagnosticsLog.shared.record("send_unknown_delivery", fields: Self.diagnosticFields(for: error, adding: ["runtime": runtimeId, "instance": instanceId, "session": sessionId, "commandId": commandId.uuidString, "persisted": String(messageCommandPersisted)]), level: "WARN")
             return false
         } catch let error as TransportError {
-            if isCLI, isUnknownDelivery(error) {
+            if isCLI, isUnknownDelivery(error) || error == .malformedData {
                 guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
                 attachmentTransferBySession.removeValue(forKey: sessionId)
                 commandStates[commandId] = .unknown
@@ -3156,6 +3161,21 @@ final class WorkspaceStore: ObservableObject {
             DiagnosticsLog.shared.record("send_failed", fields: Self.diagnosticFields(for: error, adding: ["runtime": runtimeId, "instance": instanceId, "session": sessionId, "commandId": commandId.uuidString]), level: "ERROR")
             return false
         }
+    }
+
+    func pendingCLIReceipt(runtimeId: String, instanceId: String, sessionId: String) async -> RemoteCommand? {
+        let activeMachineId = machine.id
+        let generation = lifecycleGeneration
+        let commands = (try? await cache.values(RemoteCommand.self, keyPrefix: Self.pendingCommandPrefix(machineId: activeMachineId))) ?? []
+        guard generation == lifecycleGeneration, machine.id == activeMachineId, !isSuspended else { return nil }
+        let command = commands.filter {
+            $0.action == "sendMessage" && $0.machineId == activeMachineId && $0.runtimeId == runtimeId
+                && $0.instanceId == instanceId && $0.sessionId == sessionId
+                && (runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode")
+                && (commandStates[$0.commandId] == nil || commandStates[$0.commandId] == .unknown)
+        }.sorted { $0.createdAt < $1.createdAt }.first
+        if let command { commandStates[command.commandId] = .unknown }
+        return command
     }
 
     func retry(message: ChatMessage, runtimeId: String, instanceId: String, model: String = "") async {
@@ -3540,7 +3560,7 @@ final class WorkspaceStore: ObservableObject {
         guard let transportError = error as? TransportError else { return false }
         if transportError == .disconnected || transportError == .timeout { return true }
         if case .remote(let code, _) = transportError {
-            return code == "WEB_SEND_DELIVERY_UNKNOWN" || code == "CREATE_SESSION_RESULT_UNVERIFIED" || code == "CLI_SEND_DELIVERY_UNKNOWN"
+            return code == "WEB_SEND_DELIVERY_UNKNOWN" || code == "CREATE_SESSION_RESULT_UNVERIFIED" || code == "CLI_SEND_DELIVERY_UNKNOWN" || code == "CLI_RECEIPT_UNKNOWN"
         }
         return false
     }

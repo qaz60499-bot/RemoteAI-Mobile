@@ -350,15 +350,22 @@ extension Transport {
         let query = RemoteCommand.make(machineId: command.machineId, runtimeId: command.runtimeId,
             instanceId: command.instanceId, sessionId: command.sessionId, action: "getCommandOutcome",
             payload: ["targetCommandId": .string(command.commandId.uuidString)])
-        let response = try await execute(query)
+        let response: CommandResponseEnvelope
+        do { response = try await execute(query) }
+        catch { throw TransportError.remote("CLI_RECEIPT_UNKNOWN", "无法核对原指令回执：\(error.localizedDescription)") }
         guard response.ok else {
-            throw TransportError.remote(response.error?.code ?? "CLI_RECEIPT_UNKNOWN", response.error?.message ?? "无法核对发送回执")
+            throw TransportError.remote("CLI_RECEIPT_UNKNOWN", response.error?.message ?? "无法核对发送回执")
         }
-        guard let result = response.result?.objectValue, let status = result["status"]?.stringValue else { throw TransportError.malformedData }
+        guard let result = response.result?.objectValue, let status = result["status"]?.stringValue else {
+            throw TransportError.remote("CLI_RECEIPT_UNKNOWN", "Windows 未返回可核对的发送回执")
+        }
         if status == "NOT_FOUND" { return allowSubmissionIfMissing ? try await send(command) : .unknown }
         if ["RUNNING", "UNKNOWN", "UNKNOWN_DELIVERY"].contains(status) { return .unknown }
         guard ["COMPLETED", "FAILED"].contains(status),
-              let outcome = try result["outcome"]?.decode(CommandResponseEnvelope.self) else { throw TransportError.malformedData }
+              let outcome = try? result["outcome"]?.decode(CommandResponseEnvelope.self),
+              (status == "COMPLETED" && outcome.ok) || (status == "FAILED" && !outcome.ok && outcome.error != nil) else {
+            throw TransportError.remote("CLI_RECEIPT_UNKNOWN", "Windows 未返回完整的发送回执")
+        }
         return try sendState(outcome, command: command)
     }
 
