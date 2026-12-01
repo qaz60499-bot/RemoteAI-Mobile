@@ -74,7 +74,8 @@ actor MockTransport: Transport {
         ] + (1...11).map {
             ServerInstance(instanceId: "codex.\($0)", runtimeId: "runtime.codex", label: "Codex\($0)", kind: "codex-cli", config: [:], status: "ready", updatedAt: now)
         } + (cliMobile ? [
-            ServerInstance(instanceId: "codex.remoteai", runtimeId: "runtime.codex", label: "Codex · RemoteAI", kind: "remoteai-managed-cli", config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")], status: "ready", updatedAt: now)
+            ServerInstance(instanceId: "codex.remoteai", runtimeId: "runtime.codex", label: "Codex · RemoteAI", kind: "remoteai-managed-cli", config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")], status: "ready", updatedAt: now),
+            ServerInstance(instanceId: "codex.observed-fixture", runtimeId: "runtime.codex", label: "Codex · Windows", kind: "observed-cli", config: ["cliMobile": .bool(true), "activeProcessCount": .number(1)], status: "limited", updatedAt: now)
         ] : [])
         webProjects = [
             WebProjectDescriptor(projectAlias: "g-p-remoteai", projectId: nil, displayName: "RemoteAI", canonicalUrl: "https://chatgpt.com/g/g-p-remoteai/project", lastSeenAt: now, lastOpenedAt: now),
@@ -90,6 +91,15 @@ actor MockTransport: Transport {
             ServerSession(sessionId: "excel-permission", runtimeId: "runtime.web", instanceId: "excel", externalId: nil, title: "权限测试", canonicalUrl: nil, status: "idle", metadata: [:], createdAt: now, updatedAt: now, lastVisited: now),
             ServerSession(sessionId: "codex6-a", runtimeId: "runtime.codex", instanceId: "codex.6", externalId: nil, title: "Session A", canonicalUrl: nil, status: "idle", metadata: [:], createdAt: now, updatedAt: now, lastVisited: now)
         ]
+        if cliMobile {
+            sessions.append(ServerSession(sessionId: "native-cli", runtimeId: "runtime.codex", instanceId: "codex.observed-fixture", externalId: "11111111-1111-4111-8111-111111111111", title: "原进程同步验收", canonicalUrl: nil, status: "idle", metadata: [
+                "cliMobile": .bool(true), "controlMode": .string("native-queue"), "sessionScope": .string("current"),
+                "nativeRole": .string("primary"), "processAlive": .bool(true), "cliState": .string("completed"),
+                "pid": .number(1234), "cwd": .string("D:\\CLI-Test"), "stale": .bool(false),
+                "lastObservedAt": .string(RemoteAIDate.string(now)), "controlReason": .string("消息直接加入原 CLI 队列。")
+            ], createdAt: now, updatedAt: now, lastVisited: now))
+            history["native-cli"] = [ServerMessage(messageId: "cli-native-existing", sessionId: "native-cli", role: "assistant", content: "原 CLI 历史已同步", externalId: nil, createdAt: now)]
+        }
 
         var messages: [ServerMessage] = []
         if historyCount > 0 {
@@ -602,6 +612,11 @@ actor MockTransport: Transport {
         case "sendMessage":
             let text = command.payload["text"]?.stringValue ?? ""
             let sessionId = command.sessionId ?? ""
+            if sessionId == "native-cli" {
+                Task { await self.simulateNativeQueueResponse(for: command) }
+                response = success(["accepted": .bool(true), "delivery": .string("native-queue-accepted"), "nativeQueueItemId": .string(UUID().uuidString.lowercased()), "providerSessionId": .string("11111111-1111-4111-8111-111111111111")])
+                break
+            }
             let user = ServerMessage(messageId: command.commandId.uuidString, sessionId: sessionId, role: "user", content: text, externalId: nil, createdAt: Date())
             history[sessionId, default: []].append(user)
             if scenario != .deltaOnlySend { Task { await self.simulateResponse(for: command, user: user) } }
@@ -641,6 +656,13 @@ actor MockTransport: Transport {
         case "getSessionStatus":
             let sessionId = command.sessionId ?? ""
             let stored = sessions.first(where: { $0.sessionId == sessionId })
+            if sessionId == "native-cli" {
+                var snapshot = stored?.metadata ?? [:]
+                snapshot["sessionId"] = .string(sessionId)
+                snapshot["lastObservedAt"] = .string(RemoteAIDate.string(Date()))
+                response = success(snapshot)
+                break
+            }
             let last = history[sessionId, default: []].last
             let active = last?.role == "user"
             var metadata = stored?.metadata ?? [:]
@@ -695,6 +717,20 @@ actor MockTransport: Transport {
             throw TransportError.disconnected
         }
         return response
+    }
+
+    private func simulateNativeQueueResponse(for command: RemoteCommand) async {
+        guard let sessionId = command.sessionId else { return }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        let user = ServerMessage(messageId: "cli-native-user-\(command.commandId.uuidString)", sessionId: sessionId, role: "user", content: command.payload["text"]?.stringValue ?? "", externalId: nil, createdAt: Date())
+        history[sessionId, default: []].append(user)
+        await emit(runtimeId: command.runtimeId, instanceId: command.instanceId, sessionId: sessionId, type: "MESSAGE_ADDED", payload: (try? JSONValue.encode(user).objectValue) ?? [:])
+        await emit(runtimeId: command.runtimeId, instanceId: command.instanceId, sessionId: sessionId, type: "CLI_STATUS", payload: ["cliState": .string("running"), "progressStage": .string("执行中")])
+        try? await Task.sleep(nanoseconds: 750_000_000)
+        let reply = ServerMessage(messageId: "cli-native-reply-\(command.commandId.uuidString)", sessionId: sessionId, role: "assistant", content: "原 CLI 回复：\(user.content)", externalId: nil, createdAt: Date())
+        history[sessionId, default: []].append(reply)
+        await emit(runtimeId: command.runtimeId, instanceId: command.instanceId, sessionId: sessionId, type: "MESSAGE_ADDED", payload: (try? JSONValue.encode(reply).objectValue) ?? [:])
+        await emit(runtimeId: command.runtimeId, instanceId: command.instanceId, sessionId: sessionId, type: "CLI_STATUS", payload: ["cliState": .string("completed"), "progressStage": .string("已完成")])
     }
 
     private func simulateResponse(for command: RemoteCommand, user: ServerMessage) async {

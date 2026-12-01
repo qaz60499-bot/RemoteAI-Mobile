@@ -203,6 +203,7 @@ jobs:
             python3 scripts/run_candidate_ui_tests.py \
               --udid '${{ steps.simulator.outputs.udid }}' \
               --only testCLICreateAndUpstreamButtonsOpenDistinctSheets \
+              --only testNativeCLISendReplyAndReopenHistoryWithoutDuplicates \
               | tee build/ui-tests.log
           elif [[ '${{ inputs.gate }}' == 'sync' ]]; then
             # Targeted regression gate for metadata/Project/Chat sync candidates.

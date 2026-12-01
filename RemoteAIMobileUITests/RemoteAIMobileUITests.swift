@@ -44,6 +44,42 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertFalse(app.textFields["会话名称"].exists)
     }
 
+    func testNativeCLISendReplyAndReopenHistoryWithoutDuplicates() throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launch()
+        let runtime = app.staticTexts["Codex CLI"]
+        XCTAssertTrue(runtime.waitForExistence(timeout: 5))
+        runtime.tap()
+        let row = app.buttons.containing(.staticText, identifier: "原进程同步验收").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        let composer = app.textViews["CLIMessageComposer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["原 CLI 历史已同步"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["可发送 · 原进程"].exists)
+        composer.tap()
+        composer.typeText("native-sync-once")
+        let send = app.buttons["CLISendInstruction"]
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        let reply = app.staticTexts["原 CLI 回复：native-sync-once"]
+        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts.matching(identifier: "native-sync-once").count, 1)
+        XCTAssertEqual(app.staticTexts.matching(identifier: "原 CLI 回复：native-sync-once").count, 1)
+        XCTAssertEqual(composer.value as? String, "")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Native CLI send and synchronized reply"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts.matching(identifier: "native-sync-once").count, 1)
+        XCTAssertEqual(app.staticTexts.matching(identifier: "原 CLI 回复：native-sync-once").count, 1)
+    }
+
     func testOpenWebChatByTappingStatusAreaOfExistingChromeTab() throws {
         let app = makeMockApp()
         app.launch()
