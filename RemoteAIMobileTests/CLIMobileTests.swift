@@ -271,6 +271,25 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(actions, ["getCommandOutcome"])
     }
 
+    @MainActor
+    func testUnknownCLIDeliveryRetainsOriginalCommandForReadOnlyReconciliation() async throws {
+        let transport = CLIReceiptTransport(status: "UNKNOWN_DELIVERY", sendError: .remote("CLI_SEND_DELIVERY_UNKNOWN", "Native receipt timed out"))
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let id = UUID()
+        let accepted = await store.send(text: "once", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(store.commandStates[id], .unknown)
+        let retained = try await cache.values(RemoteCommand.self, keyPrefix: "pending.")
+        XCTAssertTrue(retained.contains { $0.commandId == id })
+        _ = await store.send(text: "once", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+        XCTAssertEqual(store.commandStates[id], .unknown)
+        let actions = await transport.actions
+        XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+        XCTAssertEqual(actions.last, "getCommandOutcome")
+    }
+
     func testCLIComposerAllowsActiveSubmissionAndDisallowsReadOnlyOfflineOrEmpty() {
         for state in ["initializing", "running", "calling_tool", "waiting_approval", "waiting_user"] {
             XCTAssertTrue(CLIComposerPolicy.isActive(state))
@@ -624,12 +643,13 @@ private actor CLIPersistedRejectionTransport: Transport {
 private actor CLIReceiptTransport: Transport {
     var status: String
     let queryError: TransportError?
+    let sendError: TransportError?
     private(set) var actions: [String] = []
     private(set) var submittedID: UUID?
     var queued: Bool
     var cancelled = false
-    init(status: String, queryError: TransportError? = nil, queued: Bool = false) {
-        self.status = status; self.queryError = queryError; self.queued = queued
+    init(status: String, queryError: TransportError? = nil, queued: Bool = false, sendError: TransportError? = nil) {
+        self.status = status; self.queryError = queryError; self.queued = queued; self.sendError = sendError
     }
     func setOutcome(cancelled: Bool) {
         self.cancelled = cancelled
@@ -643,6 +663,7 @@ private actor CLIReceiptTransport: Transport {
     func healthStream() async -> AsyncStream<TransportHealthEvent> { AsyncStream { $0.finish() } }
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
         actions.append(command.action)
+        if command.action == "sendMessage", let sendError { throw sendError }
         if command.action == "getSessionStatus", let queryError { throw queryError }
         let sendResult: JSONValue = .object(["queued": .bool(queued)])
         if command.action == "getCommandOutcome" {

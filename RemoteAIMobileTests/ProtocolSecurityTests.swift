@@ -157,7 +157,7 @@ final class ProtocolSecurityTests: XCTestCase {
             _ = try ProtocolSecurity.decodeCommand(json(object))
         }
         run("illegal ID character") {
-            var object = validCommandObject(); object["machineId"] = "pc/../bad"
+            var object = validCommandObject(); object["machineId"] = "pc\\..\\bad"
             _ = try ProtocolSecurity.decodeCommand(json(object))
         }
         run("malformed JSON") {
@@ -266,7 +266,7 @@ final class ProtocolSecurityTests: XCTestCase {
             )
         }
         run("corrupted pagination cursor") {
-            try ProtocolSecurity.validateCursor(MessageCursor(createdAt: Date(), messageId: "bad/cursor"))
+            try ProtocolSecurity.validateCursor(MessageCursor(createdAt: Date(), messageId: "bad?cursor"))
         }
         run("relay URL embeds credentials") {
             try RemoteAIConfig.validateSecureRelay(URL(string: "https://user:pass@relay.example.com")!)

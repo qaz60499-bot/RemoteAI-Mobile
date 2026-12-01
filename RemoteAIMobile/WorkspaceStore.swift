@@ -3057,6 +3057,15 @@ final class WorkspaceStore: ObservableObject {
             DiagnosticsLog.shared.record("send_unknown_delivery", fields: Self.diagnosticFields(for: error, adding: ["runtime": runtimeId, "instance": instanceId, "session": sessionId, "commandId": commandId.uuidString, "persisted": String(messageCommandPersisted)]), level: "WARN")
             return false
         } catch let error as TransportError {
+            if isCLI, isUnknownDelivery(error) {
+                guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
+                attachmentTransferBySession.removeValue(forKey: sessionId)
+                commandStates[commandId] = .unknown
+                errors[sessionId] = error.localizedDescription
+                cliReceipts[sessionId] = "原指令的投递回执待确认；已保留编号，核对不会重复发送。"
+                await recordCLIError(from: error, sessionId: sessionId, action: "sendMessage", unknownDelivery: true)
+                return false
+            }
             if Self.isUnknownWebSendOutcome(error, runtimeId: runtimeId) {
                 guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
                 attachmentTransferBySession.removeValue(forKey: sessionId)
@@ -6513,6 +6522,7 @@ final class WorkspaceStore: ObservableObject {
                 guard status == "COMPLETED" || status == "FAILED",
                       let outcome = try result["outcome"]?.decode(CommandResponseEnvelope.self) else {
                     commandStates[command.commandId] = .unknown
+                    cliReceipts[sessionId] = "原指令的投递回执待确认；核对不会重复发送。"
                     continue
                 }
                 if status == "COMPLETED", outcome.ok {
