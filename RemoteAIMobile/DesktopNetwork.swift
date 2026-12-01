@@ -46,7 +46,15 @@ extension WorkspaceStore {
         desktopNetworkBusy = true
         defer { if desktopNetworkContext == context { desktopNetworkBusy = false } }
         let expectedMachine = machine.id
-        let pending = try? await cache.get(RemoteCommand.self, key: desktopNetworkPendingKey)
+        let pending: RemoteCommand?
+        do { pending = try await cache.get(RemoteCommand.self, key: desktopNetworkPendingKey) }
+        catch {
+            guard desktopNetworkContext == context else { return }
+            desktopNetworkPending = true
+            desktopNetwork = [:]
+            desktopNetworkMessage = "无法读取上次操作记录，暂不允许新切换；请先恢复本机存储。"
+            return
+        }
         guard desktopNetworkContext == context, transport === activeTransport else { return }
         desktopNetworkPending = pending != nil
         guard machine.state == .online else {
@@ -76,7 +84,14 @@ extension WorkspaceStore {
         let expectedMachine = machine.id
         let key = desktopNetworkPendingKey
         // Durable operation identity precedes dispatch, including app termination during reconnect.
-        let previous = try? await cache.get(RemoteCommand.self, key: key)
+        let previous: RemoteCommand?
+        do { previous = try await cache.get(RemoteCommand.self, key: key) }
+        catch {
+            guard desktopNetworkContext == context else { return }
+            desktopNetworkPending = true
+            desktopNetworkMessage = "无法核实上次操作记录，未发送新切换。"
+            return
+        }
         guard desktopNetworkContext == context, transport === activeTransport else { return }
         if previous != nil {
             desktopNetworkPending = true
@@ -86,7 +101,10 @@ extension WorkspaceStore {
         let command = RemoteCommand.make(machineId: expectedMachine, runtimeId: "runtime.system", instanceId: "agent",
             action: "switchDesktopProxyNode", payload: ["nodeId": .string(nodeId), "expectedRevision": .string(revision), "confirmed": .bool(true)])
         do { try await cache.put(command, key: key) }
-        catch { desktopNetworkMessage = "无法保存操作编号，未发送切换。"; return }
+        catch {
+            guard desktopNetworkContext == context else { return }
+            desktopNetworkMessage = "无法保存操作编号，未发送切换。"; return
+        }
         guard desktopNetworkContext == context, transport === activeTransport, machine.state == .online else { return }
         desktopNetworkPending = true
         do {
@@ -123,7 +141,15 @@ extension WorkspaceStore {
         defer { if desktopNetworkContext == context { desktopNetworkBusy = false } }
         let expectedMachine = machine.id
         let key = desktopNetworkPendingKey
-        guard let pending = try? await cache.get(RemoteCommand.self, key: key) else {
+        let stored: RemoteCommand?
+        do { stored = try await cache.get(RemoteCommand.self, key: key) }
+        catch {
+            guard desktopNetworkContext == context else { return }
+            desktopNetworkPending = true
+            desktopNetworkMessage = "无法读取待核对记录，未删除记录或重复切换。"
+            return
+        }
+        guard let pending = stored else {
             guard desktopNetworkContext == context else { return }
             desktopNetworkPending = false
             return

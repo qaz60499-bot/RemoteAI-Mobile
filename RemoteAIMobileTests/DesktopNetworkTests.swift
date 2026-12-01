@@ -3,6 +3,28 @@ import XCTest
 
 final class DesktopNetworkTests: XCTestCase {
     @MainActor
+    func testUnreadablePendingRecordCannotBeOverwrittenByANewSwitch() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = DesktopNetworkTransport()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        await store.refreshDesktopNetwork()
+        let key = "desktop.network.pending.\(store.machine.id)"
+        try await cache.put("unreadable-original-command", key: key)
+        await store.switchDesktopNode("two")
+        XCTAssertTrue(store.desktopNetworkPending)
+        await store.reconcileDesktopNodeSwitch()
+        XCTAssertTrue(store.desktopNetworkPending)
+        await store.refreshDesktopNetwork()
+        XCTAssertTrue(store.desktopNetworkPending)
+        XCTAssertTrue(store.desktopNetwork.isEmpty)
+        let saved = try await cache.get(String.self, key: key)
+        XCTAssertEqual(saved, "unreadable-original-command")
+        let switches = await transport.commands.filter { $0.action == "switchDesktopProxyNode" }
+        XCTAssertTrue(switches.isEmpty)
+    }
+
+    @MainActor
     func testLostSwitchReceiptSurvivesReopenWithoutResending() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = DesktopNetworkTransport()
