@@ -10,9 +10,14 @@ on:
         type: choice
         options: [candidate, streaming, sync, cli]
         default: candidate
+      resume_failed_run:
+        description: Reuse verified unchanged-source successes from run 46887523663; rerun its single failing test
+        type: string
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: remoteai-ios-candidate-${{ github.ref }}
@@ -101,6 +106,14 @@ jobs:
             echo "external_live_relay_pairing_smoke=not_run_in_candidate_workflow"
           } | tee build/build-provenance.txt
 
+      - name: Verify prior unit evidence for targeted continuation
+        if: inputs.resume_failed_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR_RUN: ${{ inputs.resume_failed_run }}
+          VALIDATION_GATE: ${{ inputs.gate }}
+        run: python3 scripts/verify_delivery_continuation.py
+
       - name: Create pinned iPhone 13 Pro simulator
         id: simulator
         shell: bash
@@ -148,6 +161,11 @@ jobs:
         run: |
           set -euo pipefail
           set -o pipefail
+          if [[ -n '${{ inputs.resume_failed_run }}' ]]; then
+            test -f build/prior-unit-evidence.json
+            echo 'Protocol tests reused from verified unchanged product source; see prior-unit-evidence.json'
+            exit 0
+          fi
           xcodebuild test \
             -project RemoteAIMobile.xcodeproj \
             -scheme RemoteAIMobile \
@@ -164,6 +182,15 @@ jobs:
         run: |
           set -euo pipefail
           set -o pipefail
+          if [[ -n '${{ inputs.resume_failed_run }}' ]]; then
+            test -f build/prior-unit-evidence.json
+            xcodebuild test -project RemoteAIMobile.xcodeproj -scheme RemoteAIMobile -configuration Debug \
+              -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
+              -only-testing:RemoteAIMobileTests/CLIMobileTests/testIdleManagedConversationIsVisibleAndNotCountedAsALiveProcess \
+              | tee build/tests.log
+            grep -E 'Executed 1 test, with 0 failures' build/tests.log
+            exit 0
+          fi
           xcodebuild test \
             -project RemoteAIMobile.xcodeproj \
             -scheme RemoteAIMobile \

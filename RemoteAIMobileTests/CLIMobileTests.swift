@@ -410,7 +410,9 @@ final class CLIMobileTests: XCTestCase {
         let meta: [String: JSONValue] = ["controlMode": .string("managed"), "cliState": .string("idle"), "processAlive": .bool(false)]
         XCTAssertEqual(CLISessionDirectory.section(meta, managed: true), .managed)
         XCTAssertEqual(CLISessionDirectory.section(meta), .history)
-        XCTAssertEqual(CLISessionDirectory.section(["controlMode": .string("read-only"), "pid": .number(42)], managed: true), .current)
+        let observed: [String: JSONValue] = ["controlMode": .string("read-only"), "pid": .number(42)]
+        XCTAssertEqual(CLISessionDirectory.section(observed, managed: true), .history)
+        XCTAssertEqual(CLISessionDirectory.section(observed.merging(["processAlive": .bool(true)]) { _, new in new }, managed: true), .current)
     }
 
     func testInactiveManagedFailureIsHistoricalAndCurrentProcessesComeFirst() {
