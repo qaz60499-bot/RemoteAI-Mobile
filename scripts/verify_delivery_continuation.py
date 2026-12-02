@@ -15,15 +15,15 @@ COMMIT = "b07c74d3a96de3f2644f6bb2a00f189209b9dd32"
 REPO = "qaz60499-bot/RemoteAI-Mobile"
 assert os.environ["PRIOR_RUN"] == RUN and os.environ["VALIDATION_GATE"] == "candidate"
 assert os.environ["GITHUB_REPOSITORY"] == REPO
-changed = subprocess.check_output(["git", "diff", "--name-only", COMMIT, "HEAD"], text=True).splitlines()
+changed = subprocess.check_output(["git", "diff", "--name-only", COMMIT, "HEAD"], text=True, encoding="utf-8").splitlines()
 assert set(changed) == {
     ".github/workflows/build-candidate-ipa.yml",
     "scripts/verify_delivery_continuation.py",
     "RemoteAIMobileTests/CLIMobileTests.swift",
 }, changed
 # All product sources, dependencies, Xcode configuration and other tests are identical.
-old = subprocess.check_output(["git", "show", COMMIT + ":RemoteAIMobileTests/CLIMobileTests.swift"], text=True)
-new = Path("RemoteAIMobileTests/CLIMobileTests.swift").read_text()
+old = subprocess.check_output(["git", "show", COMMIT + ":RemoteAIMobileTests/CLIMobileTests.swift"], text=True, encoding="utf-8")
+new = Path("RemoteAIMobileTests/CLIMobileTests.swift").read_text(encoding="utf-8")
 before = '        XCTAssertEqual(CLISessionDirectory.section(["controlMode": .string("read-only"), "pid": .number(42)], managed: true), .current)'
 after = '''        let observed: [String: JSONValue] = ["controlMode": .string("read-only"), "pid": .number(42)]
         XCTAssertEqual(CLISessionDirectory.section(observed, managed: true), .history)
