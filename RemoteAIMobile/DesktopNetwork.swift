@@ -275,12 +275,13 @@ struct ComputerRecoveryView: View {
                                 inspecting = true
                                 Task { await store.inspectCLIFromRecovery(session); inspecting = false }
                             }.disabled(inspecting)
+                            let historical = CLISessionDirectory.isInactiveFailure(CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id]))
                             ForEach(errors.prefix(8)) { error in
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("\(error.code) · \(error.sourceDisplayName)\(error.recovered ? " · 已恢复" : "")").font(.caption.weight(.semibold))
+                                    Text("\(historical ? "历史错误 · " : "")\(error.code) · \(error.sourceDisplayName)\(error.recovered ? " · 已恢复" : "")").font(.caption.weight(.semibold))
                                     Text(error.message).font(.caption).textSelection(.enabled)
                                     if let progress = error.retryProgress { Text(progress).font(.caption) }
-                                    Text(ComputerIssueGuidance.text(code: error.code, source: error.source)).font(.caption).foregroundColor(.secondary)
+                                    if !historical { Text(ComputerIssueGuidance.text(code: error.code, source: error.source)).font(.caption).foregroundColor(.secondary) }
                                 }
                             }
                             Text("切换默认节点后，先检测会话并同步消息。空闲托管会话可在详情里重置受控连接。外部会话只同步原 CLI 已记录的状态，终端独有的提示请在电脑查看。原生队列仅支持发送，停止、审批、登录和手动重连请使用原终端。")

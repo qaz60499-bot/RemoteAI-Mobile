@@ -368,6 +368,16 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(CLISessionDirectory.section(["controlMode": .string("read-only"), "pid": .number(42)], managed: true), .current)
     }
 
+    func testInactiveManagedFailureIsHistoricalAndCurrentProcessesComeFirst() {
+        let stopped: [String: JSONValue] = ["controlMode": .string("managed"), "cliState": .string("failed"), "processAlive": .bool(false), "pid": .null]
+        XCTAssertEqual(CLISessionDirectory.section(stopped, managed: true), .history)
+        XCTAssertEqual(CLISessionSection.allCases.first, .current)
+        let live = stopped.merging(["processAlive": .bool(true), "pid": .number(42)]) { _, new in new }
+        XCTAssertEqual(CLISessionDirectory.section(live, managed: true), .managed)
+        XCTAssertEqual(CLISessionDirectory.latestMetadata(live, cached: stopped), live)
+        XCTAssertEqual(CLIStateLabel.syncDimension(cliState: "failed", stale: false, machineOnline: true, automaticRetry: true, synchronizing: false).code, "Synced")
+    }
+
     func testPreparedRecoveryIsDiscoverableWithoutClaimingLiveProcess() {
         let metadata: [String: JSONValue] = ["controlMode": .string("managed"), "cliState": .string("recovery_pending"), "processAlive": .bool(false), "pid": .null, "nativeSessionId": .string("2eebab4b-native")]
         let row = SessionDescriptor(id: "managed-uuid", instanceId: "cloudcode.remoteai", title: "Prepared", state: .idle, updatedAt: Date())

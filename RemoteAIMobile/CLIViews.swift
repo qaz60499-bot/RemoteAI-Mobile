@@ -166,8 +166,8 @@ enum CLIStateLabel {
         if cliState == "delivery_unknown" { code = "Delivery Unknown" }
         else if cliState == "rate_limited" { code = "Rate Limited" }
         else if cliState == "recovery_pending" { code = "Recovery Pending" }
-        else if automaticRetry { code = "Retrying" }
         else if stale || !machineOnline { code = "Stale" }
+        else if automaticRetry && !["failed", "completed", "cancelled", "process_exited"].contains(cliState ?? "") { code = "Retrying" }
         else if synchronizing { code = "Synchronizing" }
         else { code = "Synced" }
         let warn = ["Delivery Unknown", "Rate Limited", "Recovery Pending", "Retrying", "Stale"].contains(code)
@@ -252,8 +252,8 @@ enum CLIConversationFormatter {
 }
 
 enum CLISessionSection: String, CaseIterable {
-    case managed = "托管会话 · 可发送"
     case current = "当前电脑 CLI"
+    case managed = "托管会话 · 可发送"
     case subtask = "原生子任务"
     case related = "同进程关联会话（当前身份待确认）"
     case recovery = "已准备的托管恢复会话"
@@ -261,6 +261,18 @@ enum CLISessionSection: String, CaseIterable {
 }
 
 enum CLISessionDirectory {
+    static func latestMetadata(_ directory: [String: JSONValue], cached: [String: JSONValue]?) -> [String: JSONValue] {
+        guard let cached, !directory.isEmpty else { return cached ?? directory }
+        let listedAt = directory["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse) ?? .distantPast
+        let cachedAt = cached["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse) ?? .distantPast
+        return listedAt >= cachedAt ? directory : cached
+    }
+
+    static func isInactiveFailure(_ meta: [String: JSONValue]) -> Bool {
+        meta["controlMode"]?.stringValue == "managed" && meta["processAlive"]?.boolValue == false &&
+            meta["pid"]?.intValue == nil && meta["cliState"]?.stringValue == "failed"
+    }
+
     static func matches(_ search: String, session: SessionDescriptor, metadata: [String: JSONValue]) -> Bool {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return query.isEmpty || [session.title, session.workingDirectory, session.id, session.threadId,
@@ -281,6 +293,7 @@ enum CLISessionDirectory {
     static func section(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil, managed: Bool = false) -> CLISessionSection {
         if managed, meta["controlMode"]?.stringValue == "managed",
            meta["cliState"]?.stringValue == "recovery_pending" { return .recovery }
+        if managed, isInactiveFailure(meta) { return .history }
         if managed, meta["controlMode"]?.stringValue == "managed" { return .managed }
         if activeProcessCount == 0 { return .history }
         if meta["sessionScope"]?.stringValue == "history" || meta["processAlive"]?.boolValue == false || meta["cliState"]?.stringValue == "process_exited" { return .history }
@@ -385,7 +398,7 @@ struct CLIRuntimeView: View {
         let instancesByID = Dictionary(uniqueKeysWithValues: instances.map { ($0.id, $0) })
         let rows = store.sessions.filter { session in
             guard let instance = instancesByID[session.instanceId] else { return false }
-            let metadata = store.cliStatus[session.id] ?? session.cliMetadata ?? [:]
+            let metadata = CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
             let activeCount = instance.config["activeProcessCount"]?.intValue
             guard CLISessionDirectory.section(metadata, activeProcessCount: activeCount, managed: instance.isManagedCLI) == category else { return false }
             return CLISessionDirectory.matches(search, session: session, metadata: metadata)
@@ -408,11 +421,7 @@ struct CLISessionRowView: View {
     @ObservedObject var store: WorkspaceStore
 
     private var meta: [String: JSONValue] {
-        let directory = session.cliMetadata ?? [:]
-        guard let cached = store.cliStatus[session.id] else { return directory }
-        let directoryTime = directory["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse) ?? .distantPast
-        let cachedTime = cached["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse) ?? .distantPast
-        return directoryTime > cachedTime ? directory : cached
+        CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
     }
     private var cliState: String? { meta["cliState"]?.stringValue }
     private var stale: Bool { meta["stale"]?.boolValue == true || store.machine.state != .online }
@@ -434,7 +443,7 @@ struct CLISessionRowView: View {
             HStack {
                 Text(session.title).lineLimit(2)
                 Spacer()
-                if unrecoveredErrorCount > 0 {
+                if unrecoveredErrorCount > 0 && !CLISessionDirectory.isInactiveFailure(meta) {
                     Text("异常 \(unrecoveredErrorCount)")
                         .font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Color.red.opacity(0.15)).foregroundColor(.red).cornerRadius(6)
@@ -442,8 +451,9 @@ struct CLISessionRowView: View {
             }
             if let raw = meta["providerError"]?.objectValue {
                 let error = CLIErrorRecord.fromJSON(raw, fallbackSessionId: session.id)
-                Text([error.code, error.retryProgress, error.recovered ? "已恢复" : nil].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption).foregroundColor(error.recovered ? .secondary : .orange)
+                let historical = CLISessionDirectory.isInactiveFailure(meta)
+                Text([historical ? "历史错误" : nil, error.code, error.retryProgress, error.recovered ? "已恢复" : nil].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundColor(error.recovered || historical ? .secondary : .orange)
             }
             if let pid = meta["pid"]?.intValue {
                 Text("PID \(pid) · \(session.threadId.map { String($0.prefix(8)) } ?? "原生身份待确认")")
