@@ -299,7 +299,10 @@ enum CLISessionDirectory {
         if meta["sessionScope"]?.stringValue == "history" || meta["processAlive"]?.boolValue == false || meta["cliState"]?.stringValue == "process_exited" { return .history }
         if meta["nativeRole"]?.stringValue == "subtask" || meta["sessionScope"]?.stringValue == "subtask" { return .subtask }
         if meta["sessionScope"]?.stringValue == "related" { return .related }
-        if meta["pid"]?.intValue != nil && meta["stale"]?.boolValue != true { return .current }
+        // Only a verified live handle may occupy the current-process section.
+        // A leftover pid from a closed process (or a row that never carried
+        // processAlive) belongs to history and must not shadow a running CLI.
+        if meta["processAlive"]?.boolValue == true, meta["pid"]?.intValue != nil, meta["stale"]?.boolValue != true { return .current }
         return .history
     }
 }
@@ -501,6 +504,75 @@ private enum CLIRuntimeSheet: Identifiable {
     }
 }
 
+// Catalogs are intentionally absent from instance discovery. Each editing sheet
+// loads the authoritative choices before it enables an operation.
+private struct CLIUpstreamPicker: View {
+    @EnvironmentObject var store: WorkspaceStore
+    let runtime: RuntimeDescriptor
+    let instance: InstanceDescriptor
+    @Binding var upstreamId: String
+    @Binding var model: String
+    @Binding var valid: Bool
+    @State private var catalog: [CLIUpstream] = []
+    @State private var loading = true
+    @State private var errorMessage: String?
+    private var selected: CLIUpstream? { catalog.first { $0.id == upstreamId && $0.credentialAvailable } }
+    private var revision: Int {
+        store.instances.first(where: { $0.id == instance.id })?.cliUpstreamRevision ?? instance.cliUpstreamRevision
+    }
+    var body: some View {
+        Group {
+            if loading { ProgressView("正在读取电脑模型配置") }
+            if let errorMessage {
+                Text(errorMessage).font(.caption).foregroundColor(.red)
+                Button("重新读取配置") { Task { await load() } }.disabled(loading)
+            }
+            Picker("中转站", selection: Binding(get: { upstreamId }, set: { value in
+                upstreamId = value
+                model = selected?.defaultModel ?? selected?.models.first ?? ""
+                validate()
+            })) {
+                Text("请选择").tag("")
+                ForEach(catalog.filter(\.credentialAvailable)) { Text("\($0.label) · \($0.host)").tag($0.id) }
+            }.disabled(loading)
+            if let selected {
+                Picker("模型", selection: $model) {
+                    Text("请选择").tag("")
+                    ForEach(selected.models, id: \.self) { Text($0).tag($0) }
+                }.disabled(loading)
+                if let detail = selected.healthDetail, !detail.isEmpty {
+                    Text(detail).font(.caption2).foregroundColor(.secondary)
+                }
+            }
+            if !loading && errorMessage == nil && !catalog.contains(where: \.credentialAvailable) {
+                Text(catalog.first?.availabilityReason ?? "没有可复用的模型配置，请在中转站管理中查看或添加。")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+        }
+        .task(id: revision) { await load() }
+        .onChange(of: model) { _ in validate() }
+    }
+    private func validate() {
+        valid = !loading && errorMessage == nil && selected?.models.contains(model) == true
+    }
+    @MainActor private func load() async {
+        valid = false
+        loading = true
+        errorMessage = nil
+        let outcome = await store.cliUpstreamAction(runtime: runtime, instance: instance, action: "listCLIUpstreams")
+        guard !Task.isCancelled else { return }
+        let value = outcome.result?.objectValue?["upstreams"] ?? outcome.result
+        if outcome.succeeded, let values = try? value?.decode([CLIUpstream].self) {
+            catalog = values
+        } else {
+            catalog = []
+            errorMessage = outcome.errorMessage ?? "读取模型配置失败。"
+        }
+        loading = false
+        validate()
+    }
+}
+
 struct CLICreateView: View {
     @EnvironmentObject var store: WorkspaceStore
     @Environment(\.dismiss) var dismiss
@@ -512,7 +584,7 @@ struct CLICreateView: View {
     @State private var busy = false
     @State private var projectPath = ""
     @State private var allowProjectWrites = false
-    private var selected: CLIUpstream? { instance.cliUpstreams.first { $0.id == upstreamId } }
+    @State private var selectionValid = false
     var body: some View {
         NavigationView {
             Form {
@@ -536,26 +608,7 @@ struct CLICreateView: View {
                     Text("授权仅作用于所选项目；工具审批仍保留。Windows 会检查项目是否在已授权范围内。").font(.caption)
                 }
                 Section("模型 API 中转站") {
-                    Picker("使用电脑现有配置", selection: $upstreamId) {
-                        Text("请选择").tag("")
-                        ForEach(instance.cliUpstreams.filter(\.credentialAvailable)) { item in Text("\(item.label) · \(item.host)").tag(item.id) }
-                    }
-                    if let selected {
-                        Text("凭据保留在 Windows（\(selected.keyHint ?? "受保护")） · \(selected.health == "unknown" ? "连接尚未验证" : selected.health)").font(.caption)
-                        if let detail = selected.healthDetail, !detail.isEmpty {
-                            Text(detail).font(.caption2).foregroundColor(.secondary)
-                        }
-                        Picker("模型", selection: $model) { ForEach(selected.models, id: \.self) { Text($0).tag($0) } }
-                    }
-                    let unavailable = instance.cliUpstreams.filter { !$0.credentialAvailable }
-                    if !instance.cliUpstreams.contains(where: \.credentialAvailable) {
-                        Text(unavailable.first?.availabilityReason
-                             ?? "此 Windows 配置没有可复用于新会话的凭据。请在 Windows 添加可复用的模型 API 凭据后重试。")
-                            .font(.caption).foregroundColor(.secondary)
-                    } else if !unavailable.isEmpty {
-                        Text("另有 \(unavailable.count) 个已停用或不可用配置，可在“管理模型 API 中转站”中查看原因。")
-                            .font(.caption2).foregroundColor(.secondary)
-                    }
+                    CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid)
                     Text("仅用于此会话的新调用。Cloudflare RemoteAI Relay 负责加密传输，与这里的模型 API 中转站独立。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
@@ -571,11 +624,10 @@ struct CLICreateView: View {
                             if await store.createSession(runtime: runtime, instance: instance, title: title, model: model, codexProjectPath: projectPath, upstreamId: upstreamId, cliPermissionMode: allowProjectWrites ? "workspace-write" : "read-only") { dismiss() }
                             busy = false
                         }
-                    }.disabled(busy || selected == nil || model.isEmpty)
+                    }.disabled(busy || !selectionValid)
                 }
             }
-            .onChange(of: upstreamId) { _ in model = selected?.defaultModel ?? selected?.models.first ?? "" }
-            .onAppear { upstreamId = instance.cliUpstreams.first(where: \.credentialAvailable)?.id ?? ""; model = selected?.defaultModel ?? selected?.models.first ?? ""; projectPath = instance.config["projectPath"]?.stringValue ?? "" }
+            .onAppear { projectPath = instance.config["projectPath"]?.stringValue ?? "" }
         }
     }
 }
@@ -1102,43 +1154,53 @@ struct CLINativeRecoveryView: View {
     @State private var originalStopped = false
     @State private var allowWrites = false
     @State private var busy = false
+    @State private var selectionValid = false
     private var managed: InstanceDescriptor? { store.instances.first { $0.runtimeId == runtime.id && $0.isManagedCLI } }
-    private var upstreams: [CLIUpstream] { managed?.cliUpstreams.filter(\.credentialAvailable) ?? [] }
-    private var selected: CLIUpstream? { upstreams.first { $0.id == upstreamId } }
+    private var meta: [String: JSONValue] { CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id]) }
+    private var liveOriginal: Bool {
+        meta["processAlive"]?.boolValue == true && meta["controlMode"]?.stringValue != "managed" && runtime.kind == .cloudcode
+    }
     var body: some View {
         NavigationView {
             Form {
                 Section("原会话") {
                     Text(session.title)
                     Text(session.workingDirectory ?? "项目目录未知").font(.caption)
-                    Toggle("我已在电脑端结束原任务", isOn: $originalStopped)
-                    Text("Windows 会再次验证原进程、会话身份和项目占用。历史导入独立的受控会话，随后使用 CLI 原生恢复接口；不会自动重发旧指令。").font(.caption)
+                    if liveOriginal {
+                        Label("原桌面进程仍在运行。派生会话会沿用同一 native 历史重新打开一份，电脑上的原会话、进程和终端不会被停止或改写。", systemImage: "arrow.triangle.branch")
+                            .font(.caption)
+                    } else {
+                        Toggle("我已在电脑端结束原任务", isOn: $originalStopped)
+                        Text("Windows 会再次验证原进程、会话身份和项目占用。历史导入独立的受控会话，随后使用 CLI 原生恢复接口；不会自动重发旧指令。").font(.caption)
+                    }
                 }
                 Section("恢复配置") {
-                    Picker("中转站", selection: $upstreamId) {
-                        Text("请选择").tag("")
-                        ForEach(upstreams) { Text("\($0.label) · \($0.host)").tag($0.id) }
+                    if let managed {
+                        CLIUpstreamPicker(runtime: runtime, instance: managed, upstreamId: $upstreamId, model: $model, valid: $selectionValid)
+                    } else {
+                        Text("正在读取电脑可用实例…").font(.caption)
                     }
-                    if let selected { Picker("模型", selection: $model) { ForEach(selected.models, id: \.self) { Text($0).tag($0) } } }
                     Toggle("授权此项目文件修改与测试", isOn: $allowWrites)
                 }
                 if let error = store.errors[session.id] { Text(error).foregroundColor(.red) }
             }
-            .navigationTitle("恢复桌面会话")
+            .navigationTitle(liveOriginal ? "创建独立会话副本" : "恢复桌面会话")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(busy ? "验证中…" : "准备恢复") {
+                    Button(busy ? "验证中…" : (liveOriginal ? "创建可发送副本" : "准备恢复")) {
                         busy = true
                         Task {
-                            let ok = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "recoverCLISession", payload: ["confirmOriginalStopped": .bool(true), "upstreamId": .string(upstreamId), "model": .string(model), "permissionMode": .string(allowWrites ? "workspace-write" : "read-only")])
+                            var payload: [String: JSONValue] = ["upstreamId": .string(upstreamId), "model": .string(model),
+                                "permissionMode": .string(allowWrites ? "workspace-write" : "read-only")]
+                            if liveOriginal { payload["deriveLive"] = .bool(true) } else { payload["confirmOriginalStopped"] = .bool(true) }
+                            let ok = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "recoverCLISession", payload: payload)
                             if ok { dismiss() }
                             busy = false
                         }
-                    }.disabled(busy || !originalStopped || selected == nil || model.isEmpty)
+                    }.disabled(busy || (!liveOriginal && !originalStopped) || !selectionValid)
                 }
             }
-            .onChange(of: upstreamId) { _ in model = selected?.defaultModel ?? selected?.models.first ?? "" }
             .task { await store.refreshRuntime(runtime) }
         }
     }
@@ -1153,17 +1215,11 @@ struct CLINextCallView: View {
     @State private var upstreamId = ""
     @State private var model = ""
     @State private var busy = false
-    private var selected: CLIUpstream? { instance.cliUpstreams.first { $0.id == upstreamId } }
+    @State private var selectionValid = false
     var body: some View {
         NavigationView {
             Form {
-                Picker("中转站", selection: Binding(get: { upstreamId }, set: { value in
-                    upstreamId = value
-                    model = selected?.defaultModel ?? selected?.models.first ?? ""
-                })) {
-                    ForEach(instance.cliUpstreams.filter(\.credentialAvailable)) { Text("\($0.label) · \($0.host)").tag($0.id) }
-                }
-                if let selected { Picker("模型", selection: $model) { ForEach(selected.models, id: \.self) { Text($0).tag($0) } } }
+                CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid)
                 Text("设置用于此会话的下一次调用。切换中转站或 Claude 模型前，请先在会话菜单重置已停止的连接。历史与错误会保留，成功调用后才能确认配置可用。").font(.caption)
                 if let error = store.errors[session.id] { Text(error).foregroundColor(.red) }
             }
@@ -1177,7 +1233,7 @@ struct CLINextCallView: View {
                             if await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "configureSession", payload: ["upstreamId": .string(upstreamId), "model": .string(model)]) { dismiss() }
                             busy = false
                         }
-                    }.disabled(busy || selected == nil || model.isEmpty)
+                    }.disabled(busy || !selectionValid)
                 }
             }
             .onAppear {
@@ -1281,6 +1337,9 @@ struct CLIConversationView: View {
     private var controllable: Bool { managedRuntime && snapshot["controlMode"]?.stringValue == "managed" }
     private var nativeSendable: Bool { CLIComposerPolicy.canSendNative(runtimeId: runtime.id, metadata: snapshot) }
     private var sendable: Bool { controllable || nativeSendable }
+    private var liveOriginal: Bool {
+        snapshot["processAlive"]?.boolValue == true && snapshot["controlMode"]?.stringValue == "read-only" && runtime.kind == .cloudcode
+    }
     private var managedDestination: InstanceDescriptor? {
         store.instances.first { $0.runtimeId == runtime.id && $0.isManagedCLI }
     }
@@ -1571,13 +1630,21 @@ struct CLIConversationView: View {
                 }.padding()
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("此桌面进程未接入手机输入。下面的操作不会向原进程发送指令。", systemImage: "lock")
+                    Label(liveOriginal ? "此桌面进程的原会话仍在运行；可直接派生一份可发送的副本，不会停止或改写电脑上的原会话。" : "此桌面进程未接入手机输入。下面的操作不会向原进程发送指令。", systemImage: "lock")
                         .foregroundColor(.secondary)
-                    Button("旧进程退出后恢复同一会话") {
-                        if snapshot["interruptedManaged"]?.boolValue == true { confirmRecovery = true } else { showNativeRecovery = true }
-                    }.disabled(!online || recoveryBusy)
+                    if liveOriginal {
+                        Button("创建可发送的独立副本") { showNativeRecovery = true }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!online || recoveryBusy)
+                            .accessibilityIdentifier("CLIDeriveLiveSession")
+                    }
+                    if !liveOriginal {
+                        Button("旧进程退出后恢复同一会话") {
+                            if snapshot["interruptedManaged"]?.boolValue == true { confirmRecovery = true } else { showNativeRecovery = true }
+                        }.disabled(!online || recoveryBusy)
+                    }
                     if managedDestination != nil {
-                        Button("新建可发送的独立会话") { showNewManaged = true }.disabled(!online)
+                        Button(liveOriginal ? "新建独立可发送会话" : "新建可发送的独立会话") { showNewManaged = true }.disabled(!online)
                     }
                 }
                 .font(.footnote)

@@ -4114,7 +4114,19 @@ final class WorkspaceStore: ObservableObject {
                 return lhs.runtimeId < rhs.runtimeId
             }
             let currentRows = instances.filter { $0.runtimeId == runtime.id }
-            let remoteRows = rows.sorted(by: orderInstances)
+            let remoteRows = rows.map { row -> InstanceDescriptor in
+                var merged = row
+                // Sparse discovery must not erase a catalog loaded on demand.
+                // A changed or missing revision invalidates the cached catalog.
+                if row.config["cliMobile"]?.boolValue == true,
+                   row.config["upstreamCatalog"] == nil,
+                   let revision = row.config["upstreamCatalogRevision"],
+                   let previous = currentRows.first(where: { $0.id == row.id }),
+                   previous.config["upstreamCatalogRevision"] == revision {
+                    merged.config["upstreamCatalog"] = previous.config["upstreamCatalog"]
+                }
+                return merged
+            }.sorted(by: orderInstances)
             if currentRows != remoteRows {
                 var merged = instances.filter { $0.runtimeId != runtime.id }
                 merged.append(contentsOf: remoteRows)

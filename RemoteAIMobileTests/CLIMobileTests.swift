@@ -3,6 +3,51 @@ import XCTest
 
 final class CLIMobileTests: XCTestCase {
     @MainActor
+    func testSparseInstanceRefreshPreservesLoadedCatalogOnlyAtSameRevision() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = CLISparseCatalogTransport()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        store.runtimes = [runtime]
+        await store.refreshRuntime(runtime)
+        let instance = try XCTUnwrap(store.instances.first)
+        XCTAssertNil(instance.config["upstreamCatalog"])
+        let loaded = await store.cliUpstreamAction(runtime: runtime, instance: instance, action: "listCLIUpstreams")
+        XCTAssertTrue(loaded.succeeded)
+        XCTAssertEqual(store.instances.first?.cliUpstreams.first?.models, ["existing-model"])
+        await store.refreshRuntime(runtime)
+        XCTAssertEqual(store.instances.first?.cliUpstreams.first?.id, "existing-station")
+        await transport.setRevision(2)
+        await store.refreshRuntime(runtime)
+        XCTAssertNil(store.instances.first?.config["upstreamCatalog"])
+        let reloaded = await store.cliUpstreamAction(runtime: runtime, instance: instance, action: "listCLIUpstreams")
+        XCTAssertTrue(reloaded.succeeded)
+        XCTAssertEqual(store.instances.first?.cliUpstreams.first?.models, ["updated-model"])
+        let actions = await transport.actions
+        XCTAssertEqual(actions.filter { $0 == "listCLIUpstreams" }.count, 2)
+        XCTAssertFalse(actions.contains("configureSession"))
+        await store.suspend()
+    }
+
+    @MainActor
+    func testSparseRefreshTreatsEmptyCatalogAsAuthoritative() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = CLISparseCatalogTransport()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        await store.refreshRuntime(runtime)
+        let instance = try XCTUnwrap(store.instances.first)
+        _ = await store.cliUpstreamAction(runtime: runtime, instance: instance, action: "listCLIUpstreams")
+        await transport.useEmptyCatalog()
+        await store.refreshRuntime(runtime)
+        XCTAssertEqual(store.instances.first?.config["upstreamCatalog"], .array([]))
+        XCTAssertEqual(store.instances.first?.cliUpstreams.count, 0)
+        await store.suspend()
+    }
+
+    @MainActor
     func testOpeningCLIHistoryReconcilesRejectedSendWithoutResubmittingUnknownOnes() async throws {
         for status in ["FAILED", "NOT_FOUND", "UNKNOWN_DELIVERY"] {
             let cache = try SQLiteStore.inMemory()
@@ -752,6 +797,34 @@ private actor CLIReconnectRejectionTransport: Transport {
             return CommandResponseEnvelope(ok: true, result: .object(["cliState": .string("recovery_pending")]), error: nil, idempotentReplay: nil)
         }
         return try await base.execute(command)
+    }
+}
+
+private actor CLISparseCatalogTransport: Transport {
+    private var revision = 1
+    private var emptyCatalog = false
+    private(set) var actions: [String] = []
+    func setRevision(_ value: Int) { revision = value }
+    func useEmptyCatalog() { emptyCatalog = true }
+    var isConnected: Bool { true }
+    func connect() async throws {}
+    func disconnect() async {}
+    func eventStream() async -> AsyncStream<RemoteEvent> { AsyncStream { $0.finish() } }
+    func healthStream() async -> AsyncStream<TransportHealthEvent> { AsyncStream { $0.finish() } }
+    func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
+        actions.append(command.action)
+        let result: JSONValue
+        if command.action == "listInstances" {
+            var config: [String: JSONValue] = ["cliMobile": .bool(true), "upstreamCatalogRevision": .number(Double(revision))]
+            if emptyCatalog { config["upstreamCatalog"] = .array([]) }
+            result = try JSONValue.encode([ServerInstance(instanceId: "codex.remoteai", runtimeId: "runtime.codex",
+                label: "Codex", kind: "remoteai-managed-cli", config: config, status: "ready", updatedAt: Date())])
+        } else if command.action == "listCLIUpstreams" {
+            result = .array([.object(["id": .string("existing-station"), "label": .string("Existing"),
+                "host": .string("example.invalid"), "models": .array([.string(revision == 1 ? "existing-model" : "updated-model")]),
+                "credentialAvailable": .bool(true), "health": .string("unknown")])])
+        } else { throw TransportError.remote("UNEXPECTED_ACTION", command.action) }
+        return CommandResponseEnvelope(ok: true, result: result, error: nil, idempotentReplay: nil)
     }
 }
 
