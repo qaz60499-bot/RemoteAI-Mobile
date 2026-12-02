@@ -407,7 +407,13 @@ struct CLISessionRowView: View {
     let session: SessionDescriptor
     @ObservedObject var store: WorkspaceStore
 
-    private var meta: [String: JSONValue] { store.cliStatus[session.id] ?? session.cliMetadata ?? [:] }
+    private var meta: [String: JSONValue] {
+        let directory = session.cliMetadata ?? [:]
+        guard let cached = store.cliStatus[session.id] else { return directory }
+        let directoryTime = directory["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse) ?? .distantPast
+        let cachedTime = cached["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse) ?? .distantPast
+        return directoryTime > cachedTime ? directory : cached
+    }
     private var cliState: String? { meta["cliState"]?.stringValue }
     private var stale: Bool { meta["stale"]?.boolValue == true || store.machine.state != .online }
     private var syncInfo: (code: String, label: String, isWarning: Bool) {
@@ -433,6 +439,11 @@ struct CLISessionRowView: View {
                         .font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Color.red.opacity(0.15)).foregroundColor(.red).cornerRadius(6)
                 }
+            }
+            if let raw = meta["providerError"]?.objectValue {
+                let error = CLIErrorRecord.fromJSON(raw, fallbackSessionId: session.id)
+                Text([error.code, error.retryProgress, error.recovered ? "已恢复" : nil].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundColor(error.recovered ? .secondary : .orange)
             }
             if let pid = meta["pid"]?.intValue {
                 Text("PID \(pid) · \(session.threadId.map { String($0.prefix(8)) } ?? "原生身份待确认")")
@@ -1297,6 +1308,11 @@ struct CLIConversationView: View {
     }
     private var combinedErrors: [CLIErrorRecord] {
         var rows = store.cliErrorHistoryBySession[session.id] ?? []
+        func merge(_ record: CLIErrorRecord) {
+            if let index = rows.firstIndex(where: { $0.id == record.id }) {
+                if record.recovered || !rows[index].recovered { rows[index] = record }
+            } else { rows.append(record) }
+        }
         if let rawHistory = snapshot["errorHistory"]?.arrayValue {
             let fallbackModel = snapshot["effectiveModel"]?.stringValue ?? snapshot["model"]?.stringValue
             let fallbackHost = snapshot["upstreamHost"]?.stringValue
@@ -1304,7 +1320,7 @@ struct CLIConversationView: View {
             for item in rawHistory {
                 guard let obj = item.objectValue else { continue }
                 let rec = CLIErrorRecord.fromJSON(obj, fallbackSessionId: session.id, fallbackModel: fallbackModel, fallbackHost: fallbackHost, fallbackLabel: fallbackLabel)
-                if !rows.contains(where: { $0.id == rec.id }) { rows.append(rec) }
+                merge(rec)
             }
         }
         if let errObj = snapshot["providerError"]?.objectValue {
@@ -1315,7 +1331,7 @@ struct CLIConversationView: View {
                 fallbackHost: snapshot["upstreamHost"]?.stringValue,
                 fallbackLabel: snapshot["upstreamLabel"]?.stringValue
             )
-            if !rows.contains(where: { $0.id == rec.id }) { rows.append(rec) }
+            merge(rec)
         }
         for globalErr in store.globalTransportErrors {
             if !rows.contains(where: { $0.id == globalErr.id }) { rows.append(globalErr) }
@@ -1700,7 +1716,7 @@ struct CLIErrorCard: View {
                 if error.recovered {
                     Text("已恢复").font(.caption2).foregroundColor(.green)
                 } else if error.retrying {
-                    Text("正在重试").font(.caption2).foregroundColor(.orange)
+                    Text(error.retryProgress ?? "正在重试").font(.caption2).foregroundColor(.orange)
                 } else if error.needsManualAction {
                     Text("需人工处理").font(.caption2).foregroundColor(.red)
                 }

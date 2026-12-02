@@ -2,6 +2,14 @@ import XCTest
 @testable import RemoteAIMobile
 
 final class DesktopNetworkTests: XCTestCase {
+    func testErrorProgressSurvivesCacheRoundTrip() throws {
+        let record = CLIErrorRecord.fromJSON(["code": .string("HTTP_503"), "retryKind": .string("reconnect"),
+            "retryAttempt": .number(1), "maxRetries": .number(5), "retrying": .bool(true)], fallbackSessionId: "fixture")
+        let cached = try JSONDecoder().decode(CLIErrorRecord.self, from: JSONEncoder().encode(record))
+        XCTAssertEqual(cached.retryProgress, "重连 1/5")
+        XCTAssertTrue(cached.retrying)
+        XCTAssertFalse(cached.recovered)
+    }
     @MainActor
     func testUnreadablePendingRecordCannotBeOverwrittenByANewSwitch() async throws {
         let cache = try SQLiteStore.inMemory()

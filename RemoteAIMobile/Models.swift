@@ -852,6 +852,13 @@ struct CLIErrorRecord: Codable, Identifiable, Hashable {
     let upstreamLabel: String?
     let source: String
     let retryAfterSeconds: Int?
+    var retryAttempt: Int? = nil
+    var maxRetries: Int? = nil
+    var retryKind: String? = nil
+    var retryProgress: String? {
+        guard let retryAttempt, let maxRetries else { return nil }
+        return "\(retryKind == "reconnect" ? "重连" : "重试") \(retryAttempt)/\(maxRetries)"
+    }
     var retrying: Bool
     var recovered: Bool
     var recoveredAt: String?
@@ -929,7 +936,7 @@ struct CLIErrorRecord: Codable, Identifiable, Hashable {
         let parsedDate = RemoteAIDate.parse(atStr)
         let source = object["source"]?.stringValue ?? (code.hasPrefix("HTTP_") ? "model-api" : (code.hasPrefix("AGENT_") ? "windows-agent" : "cli"))
         let retrySec = object["retryAfterSeconds"]?.intValue.map { Int($0) }
-        return make(
+        var record = make(
             code: code,
             message: msg,
             at: parsedDate,
@@ -945,6 +952,10 @@ struct CLIErrorRecord: Codable, Identifiable, Hashable {
             recoveredAt: object["recoveredAt"]?.stringValue,
             needsManualAction: object["needsManualAction"]?.boolValue == true
         )
+        record.retryAttempt = object["retryAttempt"]?.intValue.map { Int($0) }
+        record.maxRetries = object["maxRetries"]?.intValue.map { Int($0) }
+        record.retryKind = object["retryKind"]?.stringValue
+        return record
     }
 }
 

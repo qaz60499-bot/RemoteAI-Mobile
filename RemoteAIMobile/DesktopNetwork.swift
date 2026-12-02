@@ -7,6 +7,9 @@ enum ComputerIssueGuidance {
         if code.contains("429") || code.contains("RATE_LIMIT") {
             return "服务端限流：等待后检测会话状态；换代理节点不能保证解除账号或模型额度限制。"
         }
+        if code.contains("503") {
+            return "上游服务暂时不可用。等待 CLI 当前重试结束，检测会话并同步消息。"
+        }
         if code.contains("401") || code.contains("403") || code.contains("LOGIN") || code.contains("AUTH") {
             return "登录或权限问题：先检测原网页/会话。登录、验证码和原终端授权需要在相应界面完成。"
         }
@@ -239,10 +242,13 @@ struct ComputerRecoveryView: View {
         guard let session else { return [] }
         var rows = store.cliErrorHistoryBySession[session.id] ?? []
         let metadata = store.cliStatus[session.id] ?? session.cliMetadata ?? [:]
-        for item in metadata["errorHistory"]?.arrayValue ?? [] {
+        let current = metadata["providerError"].map { [$0] } ?? []
+        for item in (metadata["errorHistory"]?.arrayValue ?? []) + current {
             guard let object = item.objectValue else { continue }
             let error = CLIErrorRecord.fromJSON(object, fallbackSessionId: session.id)
-            if !rows.contains(where: { $0.id == error.id }) { rows.append(error) }
+            if let index = rows.firstIndex(where: { $0.id == error.id }) {
+                if error.recovered || !rows[index].recovered { rows[index] = error }
+            } else { rows.append(error) }
         }
         return rows.sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
     }
@@ -273,10 +279,11 @@ struct ComputerRecoveryView: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("\(error.code) · \(error.sourceDisplayName)\(error.recovered ? " · 已恢复" : "")").font(.caption.weight(.semibold))
                                     Text(error.message).font(.caption).textSelection(.enabled)
+                                    if let progress = error.retryProgress { Text(progress).font(.caption) }
                                     Text(ComputerIssueGuidance.text(code: error.code, source: error.source)).font(.caption).foregroundColor(.secondary)
                                 }
                             }
-                            Text("原生 CLI 的停止、权限审批和登录仍由电脑原终端处理；此处可诊断、同步并管理电脑代理节点。")
+                            Text("切换默认节点后，先检测会话并同步消息。空闲托管会话可在详情里重置受控连接。外部会话只同步原 CLI 已记录的状态，终端独有的提示请在电脑查看。原生队列仅支持发送，停止、审批、登录和手动重连请使用原终端。")
                                 .font(.caption).foregroundColor(.secondary)
                         }
                     }.disabled(store.machine.state != .online)
@@ -284,6 +291,9 @@ struct ComputerRecoveryView: View {
                 Section("电脑网络与代理") {
                     Text(store.machine.state == .online ? "电脑已连接" : "电脑离线，无法接收切换指令")
                     if let name = store.desktopNetwork["currentNodeName"]?.stringValue { Text("当前节点：\(name)") }
+                    if let matched = store.desktopNetwork["coreOutboundMatches"]?.boolValue {
+                        Text(matched ? "核心出站与当前节点一致" : "核心出站与当前节点不一致").font(.caption)
+                    }
                     if let at = store.desktopNetwork["observedAt"]?.stringValue { Text("检测时间：\(at)").font(.caption2).foregroundColor(.secondary) }
                     Button(store.desktopNetworkBusy ? "正在处理…" : "检测网络与读取节点") { Task { await store.refreshDesktopNetwork() } }
                         .disabled(store.desktopNetworkBusy)
@@ -328,7 +338,12 @@ struct ComputerRecoveryView: View {
                 Button("确认当前状态") { Task { await store.acknowledgeDesktopNodeState() } }
                 Button("取消", role: .cancel) {}
             } message: { Text("当前节点：\(store.desktopNetwork["currentNodeName"]?.stringValue ?? "未知")。仅在电脑确认上次操作结束且节点未再次变化时解除待核对，不会再次切换。") }
-            .task { await store.refreshDesktopNetwork() }
+            .task(id: store.machine.state) {
+                await store.refreshDesktopNetwork()
+                if store.machine.state == .online && store.desktopNetworkPending {
+                    await store.reconcileDesktopNodeSwitch()
+                }
+            }
         }.navigationViewStyle(.stack)
     }
 }
