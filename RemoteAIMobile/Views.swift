@@ -33,7 +33,7 @@ struct RootView: View {
     private var currentCLISessions: [SessionDescriptor] {
         let ids = Set(store.instances.filter { CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }.map(\.id))
         return CLISessionDirectory.ordered(store.sessions.filter {
-            ids.contains($0.instanceId) && CLISessionDirectory.section(store.cliStatus[$0.id] ?? $0.cliMetadata ?? [:]) == .current
+            ids.contains($0.instanceId) && CLISessionDirectory.section(CLISessionDirectory.latestMetadata($0.cliMetadata ?? [:], cached: store.cliStatus[$0.id])) == .current
         }, category: .current)
     }
     var body: some View {

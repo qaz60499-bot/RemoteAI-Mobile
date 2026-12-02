@@ -1348,7 +1348,10 @@ struct CLIConversationView: View {
         }
         return rows.sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
     }
-    private var activeErrors: [CLIErrorRecord] { combinedErrors.filter { !$0.recovered } }
+    private var activeErrors: [CLIErrorRecord] {
+        let metadata = CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
+        return CLISessionDirectory.isInactiveFailure(metadata) ? [] : combinedErrors.filter { !$0.recovered }
+    }
     private var rawMessages: [ChatMessage] {
         let rows = store.messagesBySession[session.id] ?? []
         let canonicalTools = Set(rows.filter { $0.id.hasPrefix("cli-tool-") }.map { "tool-\(session.id)-\($0.id)" })
