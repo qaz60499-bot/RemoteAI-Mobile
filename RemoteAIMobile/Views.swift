@@ -27,9 +27,10 @@ struct RootView: View {
     @EnvironmentObject var store: WorkspaceStore
     @Environment(\.scenePhase) private var scenePhase
     @State private var visible = false
+    @State private var displayedSessionId: String?
     @State private var showingPair = false
     @State private var showingCreate = false
-    private var focused: SessionDescriptor? { store.sessions.first { $0.id == store.focusedCLISessionId } }
+    private var focused: SessionDescriptor? { store.sessions.first { $0.id == displayedSessionId } }
     private var cloud: RuntimeDescriptor? { store.runtimes.first { $0.kind == .cloudcode } }
     private var managed: InstanceDescriptor? { store.instances.first { $0.id == "cloudcode.remoteai" } }
     var body: some View {
@@ -63,8 +64,14 @@ struct RootView: View {
                         .accessibilityIdentifier("CLIWorkspaceMore")
                 }
             }
-            .onAppear { visible = true }
+            .onAppear { visible = true; displayedSessionId = store.focusedCLISessionId }
             .onDisappear { visible = false }
+            .onChange(of: store.focusedCLISessionId) { id in
+                // A conversation opened through More remembers the next home
+                // focus without replacing the root of its active navigation.
+                // Replacing that root cancels the destination's history task.
+                if visible { displayedSessionId = id }
+            }
             .task(id: "\(visible && scenePhase == .active && store.machine.state == .online)-\(cloud?.id ?? "")") {
                 guard visible && scenePhase == .active && store.machine.state == .online else { return }
                 await store.refreshCLIWorkbench()
