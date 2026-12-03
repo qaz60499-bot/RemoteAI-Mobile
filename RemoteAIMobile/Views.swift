@@ -65,7 +65,7 @@ struct RootView: View {
             }
             .onAppear { visible = true }
             .onDisappear { visible = false }
-            .task(id: visible && scenePhase == .active && store.machine.state == .online) {
+            .task(id: "\(visible && scenePhase == .active && store.machine.state == .online)-\(cloud?.id ?? "")") {
                 guard visible && scenePhase == .active && store.machine.state == .online else { return }
                 await store.refreshCLIWorkbench()
             }
