@@ -26,116 +26,86 @@ private extension View {
 struct RootView: View {
     @EnvironmentObject var store: WorkspaceStore
     @Environment(\.scenePhase) private var scenePhase
-    @State private var showingPair = false
-    @State private var showingDiagnostics = false
-    @State private var showingComputerRecovery = false
     @State private var visible = false
-    private var currentCLISessions: [SessionDescriptor] {
-        let ids = Set(store.instances.filter { CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }.map(\.id))
-        return CLISessionDirectory.ordered(store.sessions.filter {
-            ids.contains($0.instanceId) && CLISessionDirectory.section(CLISessionDirectory.latestMetadata($0.cliMetadata ?? [:], cached: store.cliStatus[$0.id])) == .current
-        }, category: .current)
-    }
+    @State private var showingPair = false
+    @State private var showingCreate = false
+    private var focused: SessionDescriptor? { store.sessions.first { $0.id == store.focusedCLISessionId } }
+    private var cloud: RuntimeDescriptor? { store.runtimes.first { $0.kind == .cloudcode } }
+    private var managed: InstanceDescriptor? { store.instances.first { $0.id == "cloudcode.remoteai" } }
     var body: some View {
         NavigationView {
-            List {
-                Section {
-                    HStack(spacing: 12) {
-                        Image(systemName: "desktopcomputer").font(.title2)
-                        VStack(alignment: .leading, spacing: 3) {
+            Group {
+                if let session = focused,
+                   let instance = store.instances.first(where: { $0.id == session.instanceId }),
+                   let runtime = store.runtimes.first(where: { $0.id == instance.runtimeId }) {
+                    CLIConversationView(runtime: runtime, instance: instance, session: session).id(session.id)
+                } else {
+                    List {
+                        Section("CloudCode 工作台") {
                             Text(store.machine.name).font(.headline)
                             StatusLabel(text: store.displayedMachineState.rawValue, active: store.displayedMachineState == .online)
-                            if !store.deferringTransientConnectionPresentation && store.connectionPhase != .online {
-                                Text(store.connectionPhase.displayName).font(.caption2).foregroundColor(.secondary)
+                            Text("专注一个会话，接收进度、处理问题、发送调整指令。")
+                            if store.isPaired {
+                                Button("新建 CloudCode 会话") { showingCreate = true }
+                                    .disabled(managed == nil || store.machine.state != .online)
+                                Text("也可从“更多”选择已有会话。历史与其他工具按需打开。")
+                                    .font(.caption).foregroundColor(.secondary)
+                            } else {
+                                Button("配对 Windows") { showingPair = true }
                             }
                         }
-                        Spacer()
-                    }.padding(.vertical, 8)
-                }
-                if !store.isPaired {
-                    Section {
-                        Button { showingPair = true } label: {
-                            Label("Pair with Windows to load real Projects", systemImage: "qrcode.viewfinder")
-                        }
-                        if let error = store.errors["connection"] {
-                            Text(error).font(.footnote).foregroundColor(.secondary)
-                        }
-                    }
-                }
-                Section {
-                    Button("电脑网络与故障处理") { showingComputerRecovery = true }
-                }
-                Section("CLI 历史与管理") {
-                    ForEach(store.runtimes.filter { $0.kind == .cloudcode || $0.kind == .codex }) { runtime in
-                        NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
-                            Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
-                        }
-                    }
-                }
-                Section("当前电脑 CLI · \(currentCLISessions.count)") {
-                    ForEach(currentCLISessions) { session in
-                        if let instance = store.instances.first(where: { $0.id == session.instanceId }),
-                           let runtime = store.runtimes.first(where: { $0.id == instance.runtimeId }) {
-                            NavigationLink(destination: CLIConversationView(runtime: runtime, instance: instance, session: session)) {
-                                CLISessionRowView(session: session, store: store)
-                            }
-                        }
-                    }
-                    if currentCLISessions.isEmpty { Text("尚未确认正在运行的 CLI。可下拉刷新或查看历史会话。").font(.footnote).foregroundColor(.secondary) }
-                }
-                Section("Runtimes") {
-                    ForEach(store.runtimes) { runtime in
-                        NavigationLink(destination: runtimeDestination(runtime)) {
-                            Label(runtime.name, systemImage: runtimeIcon(runtime.kind)).padding(.vertical, 5)
-                        }
-                    }
-                }
-                if store.machine.state == .offline && !store.deferringTransientConnectionPresentation && store.isPaired {
-                    Section {
-                        Label("Cached workspaces remain available while the PC is offline.", systemImage: "wifi.slash").font(.footnote).foregroundColor(.secondary)
-                        if let error = store.errors["connection"] { Text(error).font(.footnote).foregroundColor(.secondary) }
-                    }
+                    }.navigationTitle("CloudCode")
                 }
             }
-            .listStyle(.insetGrouped)
-            .remoteAITopBreathingRoom()
-            .navigationTitle("Remote AI")
-            .refreshable { await refreshCLIDirectory() }
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    NavigationLink(destination: CLIWorkspaceMoreView()) { Label("更多", systemImage: "square.grid.2x2") }
+                        .accessibilityIdentifier("CLIWorkspaceMore")
+                }
+            }
             .onAppear { visible = true }
             .onDisappear { visible = false }
             .task(id: visible && scenePhase == .active && store.machine.state == .online) {
                 guard visible && scenePhase == .active && store.machine.state == .online else { return }
-                while !Task.isCancelled {
-                    await refreshCLIDirectory()
-                    do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
-                }
+                await store.refreshCLIWorkbench()
             }
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button { showingDiagnostics = true } label: { Image(systemName: "doc.text.magnifyingglass") }.accessibilityLabel("Diagnostics Log")
-                    Button { showingPair = true } label: { Image(systemName: store.isPaired ? "checkmark.shield" : "qrcode.viewfinder") }.accessibilityLabel("Pair Device")
-                }
-            }
+            .refreshable { await store.refreshCLIWorkbench() }
             .sheet(isPresented: $showingPair) { PairingView().environmentObject(store) }
-            .sheet(isPresented: $showingDiagnostics) { DiagnosticsView().environmentObject(store) }
-            .sheet(isPresented: $showingComputerRecovery) { ComputerRecoveryView().environmentObject(store) }
+            .sheet(isPresented: $showingCreate) {
+                if let cloud, let managed { CLICreateView(runtime: cloud, instance: managed).environmentObject(store) }
+            }
         }.navigationViewStyle(.stack)
     }
-    private func refreshCLIDirectory() async {
-        for runtime in store.runtimes.filter({ $0.kind == .codex || $0.kind == .cloudcode }) {
-            guard !Task.isCancelled else { return }
-            await store.refreshRuntime(runtime)
-            for instance in store.instances.filter({ $0.runtimeId == runtime.id && CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }) {
-                guard !Task.isCancelled else { return }
-                await store.refreshSessions(runtime: runtime, instance: instance)
+}
+
+struct CLIWorkspaceMoreView: View {
+    @EnvironmentObject var store: WorkspaceStore
+    @State private var showingPair = false
+    @State private var showingDiagnostics = false
+    @State private var showingComputerRecovery = false
+    var body: some View {
+        List {
+            Section("会话与中转站") {
+                ForEach(store.runtimes.filter { $0.kind == .cloudcode || $0.kind == .codex }) { runtime in
+                    NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
+                        Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
+                    }
+                }
+            }
+            Section("按需工具") {
+                Button("电脑网络与故障处理") { showingComputerRecovery = true }
+                ForEach(store.runtimes.filter { $0.kind != .cloudcode }) { runtime in
+                    NavigationLink(destination: RuntimeView(runtime: runtime)) { Text(runtime.name) }
+                }
+                Button("诊断记录") { showingDiagnostics = true }
+                Button("配对设置") { showingPair = true }
             }
         }
+        .navigationTitle("更多")
+        .sheet(isPresented: $showingPair) { PairingView().environmentObject(store) }
+        .sheet(isPresented: $showingDiagnostics) { DiagnosticsView().environmentObject(store) }
+        .sheet(isPresented: $showingComputerRecovery) { ComputerRecoveryView().environmentObject(store) }
     }
-    @ViewBuilder private func runtimeDestination(_ runtime: RuntimeDescriptor) -> some View {
-        if runtime.kind == .cloudcode { CLIRuntimeView(runtime: runtime) }
-        else { RuntimeView(runtime: runtime) }
-    }
-    private func runtimeIcon(_ kind: RuntimeKind) -> String { switch kind { case .web: return "globe"; case .codex, .cloudcode: return "terminal"; case .antigravity: return "sparkles" } }
 }
 
 private struct DiagnosticExportItem: Identifiable {

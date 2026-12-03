@@ -10,6 +10,31 @@ struct CLIModelDetail: Codable, Identifiable, Hashable {
     let hidden: Bool?
 }
 
+struct CLIAccount: Codable, Identifiable, Hashable {
+    let slot: Int
+    let fingerprint: String
+    let label: String
+    let models: [String]
+    var id: String { fingerprint }
+}
+
+enum CLIWorkbenchPolicy {
+    static func focus(_ sessions: [SessionDescriptor], preferred: String?, instanceIDs: Set<String>) -> SessionDescriptor? {
+        let candidates = sessions.filter { instanceIDs.contains($0.instanceId) && $0.cliMetadata?["sessionScope"]?.stringValue != "history"
+            && ($0.cliMetadata?["controlMode"]?.stringValue == "managed" || $0.cliMetadata?["processAlive"]?.boolValue == true) }
+        if let preferred, let exact = candidates.first(where: { $0.id == preferred }) { return exact }
+        return candidates.sorted {
+            let left = $0.cliMetadata?["processAlive"]?.boolValue == true
+            let right = $1.cliMetadata?["processAlive"]?.boolValue == true
+            return left != right ? left : $0.updatedAt > $1.updatedAt
+        }.first
+    }
+    static func needsStatusSync(lastObservedAt: Date?, now: Date = Date()) -> Bool {
+        guard let lastObservedAt else { return true }
+        return now.timeIntervalSince(lastObservedAt) >= 90
+    }
+}
+
 struct CLIUpstream: Codable, Identifiable, Hashable {
     let id: String
     let label: String
@@ -42,6 +67,8 @@ struct CLIUpstream: Codable, Identifiable, Hashable {
     var canRefreshModels: Bool? = nil
     var canManageModels: Bool? = nil
     var canToggleEnabled: Bool? = nil
+    var accounts: [CLIAccount]? = nil
+    var relayState: String? = nil
 
     var isEnabled: Bool { enabled ?? true }
     var canEdit: Bool { source == "remoteai" && editable == true }
@@ -370,10 +397,7 @@ struct CLIRuntimeView: View {
         .onDisappear { visible = false }
         .task(id: visible && scenePhase == .active && store.machine.state == .online) {
             guard visible && scenePhase == .active && store.machine.state == .online else { return }
-            while !Task.isCancelled {
-                await refresh()
-                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
-            }
+            await refresh()
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -513,6 +537,7 @@ private struct CLIUpstreamPicker: View {
     @Binding var upstreamId: String
     @Binding var model: String
     @Binding var valid: Bool
+    @Binding var account: CLIAccount?
     @State private var catalog: [CLIUpstream] = []
     @State private var loading = true
     @State private var errorMessage: String?
@@ -540,6 +565,16 @@ private struct CLIUpstreamPicker: View {
                     Text("请选择").tag("")
                     ForEach(selected.models, id: \.self) { Text($0).tag($0) }
                 }.disabled(loading)
+                if let accounts = selected.accounts, !accounts.isEmpty {
+                    Picker("账号", selection: Binding(get: { account?.fingerprint ?? "" }, set: { fingerprint in
+                        account = accounts.first { $0.fingerprint == fingerprint }
+                        validate()
+                    })) {
+                        Text("请选择").tag("")
+                        ForEach(accounts.filter { $0.models.contains(model) }) { Text($0.label).tag($0.fingerprint) }
+                    }
+                }
+                if selected.relayState == "on-demand" { Text("发送首条指令时由电脑启动此中转站。账户密钥保留在电脑。").font(.caption) }
                 if let detail = selected.healthDetail, !detail.isEmpty {
                     Text(detail).font(.caption2).foregroundColor(.secondary)
                 }
@@ -553,7 +588,11 @@ private struct CLIUpstreamPicker: View {
         .onChange(of: model) { _ in validate() }
     }
     private func validate() {
+        let eligible = selected?.accounts?.filter { $0.models.contains(model) } ?? []
+        if let current = account, !eligible.contains(current) { account = nil }
+        if account == nil, eligible.count == 1 { account = eligible.first }
         valid = !loading && errorMessage == nil && selected?.models.contains(model) == true
+            && (selected?.accounts?.isEmpty != false || account != nil)
     }
     @MainActor private func load() async {
         valid = false
@@ -585,6 +624,7 @@ struct CLICreateView: View {
     @State private var projectPath = ""
     @State private var allowProjectWrites = false
     @State private var selectionValid = false
+    @State private var account: CLIAccount?
     var body: some View {
         NavigationView {
             Form {
@@ -608,7 +648,7 @@ struct CLICreateView: View {
                     Text("授权仅作用于所选项目；工具审批仍保留。Windows 会检查项目是否在已授权范围内。").font(.caption)
                 }
                 Section("模型 API 中转站") {
-                    CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid)
+                    CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid, account: $account)
                     Text("仅用于此会话的新调用。Cloudflare RemoteAI Relay 负责加密传输，与这里的模型 API 中转站独立。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
@@ -621,7 +661,7 @@ struct CLICreateView: View {
                     Button(busy ? "创建中…" : "创建") {
                         busy = true
                         Task {
-                            if await store.createSession(runtime: runtime, instance: instance, title: title, model: model, codexProjectPath: projectPath, upstreamId: upstreamId, cliPermissionMode: allowProjectWrites ? "workspace-write" : "read-only") { dismiss() }
+                            if await store.createSession(runtime: runtime, instance: instance, title: title, model: model, codexProjectPath: projectPath, upstreamId: upstreamId, cliPermissionMode: allowProjectWrites ? "workspace-write" : "read-only", cliAccountSlot: account?.slot, cliAccountFingerprint: account?.fingerprint) { dismiss() }
                             busy = false
                         }
                     }.disabled(busy || !selectionValid)
@@ -1155,6 +1195,7 @@ struct CLINativeRecoveryView: View {
     @State private var allowWrites = false
     @State private var busy = false
     @State private var selectionValid = false
+    @State private var account: CLIAccount?
     private var managed: InstanceDescriptor? { store.instances.first { $0.runtimeId == runtime.id && $0.isManagedCLI } }
     private var meta: [String: JSONValue] { CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id]) }
     private var liveOriginal: Bool {
@@ -1176,7 +1217,7 @@ struct CLINativeRecoveryView: View {
                 }
                 Section("恢复配置") {
                     if let managed {
-                        CLIUpstreamPicker(runtime: runtime, instance: managed, upstreamId: $upstreamId, model: $model, valid: $selectionValid)
+                        CLIUpstreamPicker(runtime: runtime, instance: managed, upstreamId: $upstreamId, model: $model, valid: $selectionValid, account: $account)
                     } else {
                         Text("正在读取电脑可用实例…").font(.caption)
                     }
@@ -1193,6 +1234,10 @@ struct CLINativeRecoveryView: View {
                         Task {
                             var payload: [String: JSONValue] = ["upstreamId": .string(upstreamId), "model": .string(model),
                                 "permissionMode": .string(allowWrites ? "workspace-write" : "read-only")]
+                            if let account {
+                                payload["accountSlot"] = .number(Double(account.slot))
+                                payload["accountFingerprint"] = .string(account.fingerprint)
+                            }
                             if liveOriginal { payload["deriveLive"] = .bool(true) } else { payload["confirmOriginalStopped"] = .bool(true) }
                             let ok = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "recoverCLISession", payload: payload)
                             if ok { dismiss() }
@@ -1216,11 +1261,20 @@ struct CLINextCallView: View {
     @State private var model = ""
     @State private var busy = false
     @State private var selectionValid = false
+    @State private var account: CLIAccount?
+    private var configurationPayload: [String: JSONValue] {
+        var payload: [String: JSONValue] = ["upstreamId": .string(upstreamId), "model": .string(model), "resetConnection": .bool(true)]
+        if let account {
+            payload["accountSlot"] = .number(Double(account.slot))
+            payload["accountFingerprint"] = .string(account.fingerprint)
+        }
+        return payload
+    }
     var body: some View {
         NavigationView {
             Form {
-                CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid)
-                Text("设置用于此会话的下一次调用。切换中转站或 Claude 模型前，请先在会话菜单重置已停止的连接。历史与错误会保留，成功调用后才能确认配置可用。").font(.caption)
+                CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid, account: $account)
+                Text("应用后会重置当前已停止的托管连接，下一条指令使用所选中转站、账号与模型。保留历史和错误，不会自动重发失败指令。").font(.caption)
                 if let error = store.errors[session.id] { Text(error).foregroundColor(.red) }
             }
             .navigationTitle("下一次调用")
@@ -1230,7 +1284,7 @@ struct CLINextCallView: View {
                     Button(busy ? "保存中…" : "应用") {
                         busy = true
                         Task {
-                            if await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "configureSession", payload: ["upstreamId": .string(upstreamId), "model": .string(model)]) { dismiss() }
+                            if await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "configureSession", payload: configurationPayload) { dismiss() }
                             busy = false
                         }
                     }.disabled(busy || !selectionValid)
@@ -1307,6 +1361,9 @@ private struct CLIComposerInput: UIViewRepresentable {
 
 struct CLIConversationView: View {
     @EnvironmentObject var store: WorkspaceStore
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var visible = false
+    @State private var visibleMessageLimit = 80
     let runtime: RuntimeDescriptor
     let instance: InstanceDescriptor
     let session: SessionDescriptor
@@ -1412,7 +1469,8 @@ struct CLIConversationView: View {
         return CLISessionDirectory.isInactiveFailure(metadata) ? [] : combinedErrors.filter { !$0.recovered }
     }
     private var rawMessages: [ChatMessage] {
-        let rows = store.messagesBySession[session.id] ?? []
+        let allRows = store.messagesBySession[session.id] ?? []
+        let rows = search.isEmpty ? Array(allRows.suffix(visibleMessageLimit)) : allRows
         let canonicalTools = Set(rows.filter { $0.id.hasPrefix("cli-tool-") }.map { "tool-\(session.id)-\($0.id)" })
         return rows.filter { !canonicalTools.contains($0.id) }.map { row in
             if row.role == .tool, row.id.hasPrefix("cli-tool-"), row.kind != .toolEvent {
@@ -1481,6 +1539,10 @@ struct CLIConversationView: View {
                 if let latestActive = activeErrors.first {
                     CLIErrorCard(error: latestActive, compact: true)
                         .onTapGesture { showErrorSheet = true }
+                    if controllable && !active {
+                        Button("选择中转站与模型") { showNextCall = true }
+                            .accessibilityIdentifier("CLIRecoverUpstream")
+                    }
                 }
                 DisclosureGroup("进程详细信息", isExpanded: $showProcessDetails) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -1505,8 +1567,12 @@ struct CLIConversationView: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 8)
             ScrollViewReader { proxy in
             List {
-                if store.hasMoreBySession[session.id] != false {
-                    Button("加载更早记录") { followsLatest = false; Task { await store.loadOlder(session.id) } }
+                if rawMessages.count < (store.messagesBySession[session.id]?.count ?? 0) || store.hasMoreBySession[session.id] != false {
+                    Button("加载更早记录") {
+                        followsLatest = false
+                        visibleMessageLimit += 80
+                        if visibleMessageLimit > (store.messagesBySession[session.id]?.count ?? 0) { Task { await store.loadOlder(session.id) } }
+                    }
                 }
                 ForEach(displayEntries) { entry in
                     switch entry {
@@ -1656,15 +1722,17 @@ struct CLIConversationView: View {
         .searchable(text: $search, prompt: "搜索当前输出")
         .toolbar {
             Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
-            Button("处理故障") { showComputerRecovery = true }
-            if controllable && !active { Button("模型与中转站") { showNextCall = true } }
-            if controllable {
-                Button("停止", role: .destructive) { confirmStop = true }
-                    .disabled((!active && queuedCount == 0) || !online || busy || stopping)
-            }
-            if controllable && !active {
-                Button("重置受控连接", role: .destructive) { confirmRecovery = true }
-                    .disabled(recoveryBusy || store.machine.state != .online)
+            Menu("会话") {
+                Button("处理故障") { showComputerRecovery = true }
+                if controllable && !active { Button("模型与中转站") { showNextCall = true } }
+                if controllable {
+                    Button("停止", role: .destructive) { confirmStop = true }
+                        .disabled((!active && queuedCount == 0) || !online || busy || stopping)
+                }
+                if controllable && !active {
+                    Button("重置受控连接", role: .destructive) { confirmRecovery = true }
+                        .disabled(recoveryBusy || !online)
+                }
             }
         }
         .confirmationDialog("停止当前会话已授权的任务？", isPresented: $confirmStop) {
@@ -1700,19 +1768,18 @@ struct CLIConversationView: View {
             Button("取消", role: .cancel) { approval = nil }
             Button("允许一次") { if let item = approval { Task { await respond(item, decision: "allow") } }; approval = nil }
         } message: { Text(approval?.summary ?? "") }
-        .onChange(of: store.machine.state) { newState in
-            if newState == .online {
-                Task {
-                    await refresh()
-                    await store.loadSession(session.id, preferCache: false)
-                }
-            }
-        }
-        .task {
+        .onAppear { visible = true; store.focusCLISession(session.id) }
+        .onDisappear { visible = false }
+        .task(id: visible && scenePhase == .active && online) {
+            guard visible && scenePhase == .active else { return }
             await store.loadSession(session.id)
+            guard online else { return }
+            await refresh()
             while !Task.isCancelled {
-                await refresh()
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
+                guard visible && scenePhase == .active && online else { return }
+                let observed = snapshot["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse)
+                if CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: observed) { await refresh() }
             }
         }
     }

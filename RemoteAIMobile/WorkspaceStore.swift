@@ -41,6 +41,7 @@ final class WorkspaceStore: ObservableObject {
     @Published var runtimes: [RuntimeDescriptor] = []
     @Published var instances: [InstanceDescriptor] = []
     @Published var sessions: [SessionDescriptor] = []
+    @Published var focusedCLISessionId: String?
     @Published private(set) var codexSessionLimits: [String: Int] = [:]
     @Published private(set) var codexSessionsMayHaveMore: [String: Bool] = [:]
     @Published var messagesBySession: [String: [ChatMessage]] = [:]
@@ -2059,6 +2060,49 @@ final class WorkspaceStore: ObservableObject {
         await refreshSessions(runtime: runtime, instance: instance)
     }
 
+    func focusCLISession(_ id: String) {
+        focusedCLISessionId = id
+        UserDefaults.standard.set(id, forKey: "remoteai.focusedCLI.\(machine.id)")
+    }
+
+    func refreshCLIWorkbench() async {
+        guard machine.state == .online else { return }
+        let generation = lifecycleGeneration
+        let remembered = UserDefaults.standard.string(forKey: "remoteai.focusedCLI.\(machine.id)")
+        if let id = remembered, let session = sessions.first(where: { $0.id == id }),
+           let instance = instances.first(where: { $0.id == session.instanceId }),
+           let runtime = runtimes.first(where: { $0.id == instance.runtimeId }),
+           runtime.kind == .cloudcode || runtime.kind == .codex {
+            focusCLISession(id)
+            _ = await cliAction(runtime: runtime, instance: instance, sessionId: id, action: "getSessionStatus")
+            return
+        }
+        guard let runtime = runtimes.first(where: { $0.kind == .cloudcode }) else { return }
+        await refreshRuntime(runtime)
+        for instance in instances.filter({ $0.runtimeId == runtime.id && CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }) {
+            guard !Task.isCancelled, generation == lifecycleGeneration else { return }
+            let revision = sessionRevisions[instance.id, default: 0]
+            do {
+                let rows = try await transport.listSessions(machineId: machine.id, runtimeId: runtime.id, instanceId: instance.id, limit: 1, liveOnly: true)
+                guard generation == lifecycleGeneration, revision == sessionRevisions[instance.id, default: 0], !isSuspended else { return }
+                for row in rows {
+                    guard row.instanceId == instance.id else { continue }
+                    var row = row
+                    if let current = cliStatus[row.id], Self.cliObservationDate(current) > Self.cliObservationDate(row.cliMetadata ?? [:]) {
+                        row.cliMetadata = current
+                    }
+                    sessions.removeAll { $0.id == row.id }
+                    sessions.append(row)
+                    if let metadata = row.cliMetadata { await syncCLIStatusMetadata(metadata, for: row.id) }
+                }
+            } catch { errors["runtime.\(runtime.id)"] = error.localizedDescription }
+        }
+        if let chosen = CLIWorkbenchPolicy.focus(sessions, preferred: remembered, instanceIDs: Set(instances.filter { $0.runtimeId == runtime.id }.map(\.id))) {
+            focusCLISession(chosen.id)
+        }
+        await persistMetadata()
+    }
+
     func refreshSessions(runtime: RuntimeDescriptor, instance: InstanceDescriptor) async {
         guard sessionRefreshes.insert(instance.id).inserted else { return }
         defer { sessionRefreshes.remove(instance.id) }
@@ -3339,7 +3383,9 @@ final class WorkspaceStore: ObservableObject {
         projectAlias: String? = nil,
         codexProjectPath: String? = nil,
         upstreamId: String? = nil,
-        cliPermissionMode: String? = nil
+        cliPermissionMode: String? = nil,
+        cliAccountSlot: Int? = nil,
+        cliAccountFingerprint: String? = nil
     ) async -> Bool {
         guard creatingSessions.insert(instance.id).inserted else { return false }
         defer { creatingSessions.remove(instance.id) }
@@ -3349,6 +3395,10 @@ final class WorkspaceStore: ObservableObject {
             "title": .string(effectiveTitle)
         ]
         if let upstreamId { payload["upstreamId"] = .string(upstreamId) }
+        if let cliAccountSlot, let cliAccountFingerprint {
+            payload["accountSlot"] = .number(Double(cliAccountSlot))
+            payload["accountFingerprint"] = .string(cliAccountFingerprint)
+        }
         if instance.isManagedCLI {
             if let cliPermissionMode { payload["permissionMode"] = .string(cliPermissionMode) }
             if let codexProjectPath, !codexProjectPath.isEmpty { payload["projectPath"] = .string(codexProjectPath) }
@@ -3385,6 +3435,7 @@ final class WorkspaceStore: ObservableObject {
                 sessionRevisions[instance.id, default: 0] &+= 1
                 sessions.removeAll { $0.id == created.id }
                 sessions.insert(created, at: 0)
+                if instance.isManagedCLI { focusCLISession(created.id) }
                 errors[instance.id] = nil
                 await persistMetadata()
                 return true

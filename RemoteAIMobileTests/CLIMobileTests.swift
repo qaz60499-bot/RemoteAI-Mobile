@@ -2,6 +2,49 @@ import XCTest
 @testable import RemoteAIMobile
 
 final class CLIMobileTests: XCTestCase {
+    func testWorkbenchSelectsOneCurrentCloudSessionAndNeverDefaultsToHistory() {
+        let now = Date()
+        var rows = (0..<846).map { index in
+            SessionDescriptor(id: "old-\(index)", instanceId: "cloudcode.remoteai", title: "old", state: .idle, updatedAt: now, cliMetadata: ["sessionScope": .string("history")])
+        }
+        rows.append(SessionDescriptor(id: "current", instanceId: "cloudcode.remoteai", title: "current", state: .idle, updatedAt: now.addingTimeInterval(-100), cliMetadata: ["controlMode": .string("managed")]))
+        rows.append(SessionDescriptor(id: "other", instanceId: "codex.remoteai", title: "other", state: .idle, updatedAt: now, cliMetadata: ["controlMode": .string("managed")]))
+        XCTAssertEqual(CLIWorkbenchPolicy.focus(rows, preferred: "old-2", instanceIDs: ["cloudcode.remoteai"])?.id, "current")
+        XCTAssertNil(CLIWorkbenchPolicy.focus(Array(rows.prefix(846)), preferred: nil, instanceIDs: ["cloudcode.remoteai"]))
+    }
+
+    func testFreshPushSuppressesStatusPollAndQuietGapRequiresLightStatusOnly() {
+        let now = Date()
+        XCTAssertFalse(CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: now.addingTimeInterval(-30), now: now))
+        XCTAssertTrue(CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: now.addingTimeInterval(-100), now: now))
+        XCTAssertTrue(CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: nil, now: now))
+    }
+
+    @MainActor
+    func testWorkbenchBootstrapBoundsHistoryAndRememberedFocusNeedsNoDirectoryReload() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = WorkbenchProbeTransport()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        let key = "remoteai.focusedCLI.\(store.machine.id)"
+        UserDefaults.standard.removeObject(forKey: key)
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        store.machine.state = .online
+        store.runtimes = [RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id, kind: .cloudcode, name: "Cloud Code")]
+        await store.refreshCLIWorkbench()
+        XCTAssertEqual(store.focusedCLISessionId, "cloud-workbench")
+        XCTAssertEqual(store.sessions.count, 1)
+        let lists = await transport.commands.filter { $0.action == "listSessions" }
+        XCTAssertEqual(lists.count, 1)
+        XCTAssertEqual(lists.first?.payload["limit"]?.intValue, 1)
+        XCTAssertEqual(lists.first?.payload["liveOnly"]?.boolValue, true)
+        await store.refreshCLIWorkbench()
+        let after = await transport.commands
+        XCTAssertEqual(after.filter { $0.action == "listSessions" }.count, 1)
+        XCTAssertTrue(after.contains { $0.action == "getSessionStatus" && $0.sessionId == "cloud-workbench" })
+        XCTAssertFalse(after.contains { ["sendMessage", "createSession", "listCLIUpstreams"].contains($0.action) })
+        await store.suspend()
+    }
+
     @MainActor
     func testSparseInstanceRefreshPreservesLoadedCatalogOnlyAtSameRevision() async throws {
         let cache = try SQLiteStore.inMemory()
@@ -934,6 +977,20 @@ private actor CLIReceiptTransport: Transport {
         }
         submittedID = command.commandId
         return CommandResponseEnvelope(ok: true, result: sendResult, error: nil, idempotentReplay: nil)
+    }
+}
+
+private actor WorkbenchProbeTransport: Transport {
+    let base = MockTransport(historyCount: 0, cliMobile: true)
+    private(set) var commands: [RemoteCommand] = []
+    var isConnected: Bool { true }
+    func connect() async throws { try await base.connect() }
+    func disconnect() async { await base.disconnect() }
+    func eventStream() async -> AsyncStream<RemoteEvent> { await base.eventStream() }
+    func healthStream() async -> AsyncStream<TransportHealthEvent> { await base.healthStream() }
+    func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
+        commands.append(command)
+        return try await base.execute(command)
     }
 }
 

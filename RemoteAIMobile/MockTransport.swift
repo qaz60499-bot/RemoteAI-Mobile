@@ -66,7 +66,7 @@ actor MockTransport: Transport {
         runtimes = [
             ServerRuntime(runtimeId: "runtime.web", kind: "Web", label: "Web", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now),
             ServerRuntime(runtimeId: "runtime.codex", kind: "Codex", label: "Codex", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now)
-        ]
+        ] + (cliMobile ? [ServerRuntime(runtimeId: "runtime.cloudcode", kind: "CloudCode", label: "Cloud Code", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now)] : [])
         instances = [
             ServerInstance(instanceId: "web.chatgpt", runtimeId: "runtime.web", label: "ChatGPT", kind: "chatgpt-web", config: [:], status: "ready", updatedAt: now),
             ServerInstance(instanceId: "photo", runtimeId: "runtime.web", label: "Photo SaaS", kind: "cached-project", config: [:], status: "ready", updatedAt: now),
@@ -74,6 +74,7 @@ actor MockTransport: Transport {
         ] + (1...11).map {
             ServerInstance(instanceId: "codex.\($0)", runtimeId: "runtime.codex", label: "Codex\($0)", kind: "codex-cli", config: [:], status: "ready", updatedAt: now)
         } + (cliMobile ? [
+            ServerInstance(instanceId: "cloudcode.remoteai", runtimeId: "runtime.cloudcode", label: "CloudCode", kind: "remoteai-managed-cli", config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")], status: "ready", updatedAt: now),
             ServerInstance(instanceId: "codex.remoteai", runtimeId: "runtime.codex", label: "Codex · RemoteAI", kind: "remoteai-managed-cli", config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")], status: "ready", updatedAt: now),
             ServerInstance(instanceId: "codex.observed-fixture", runtimeId: "runtime.codex", label: "Codex · Windows", kind: "observed-cli", config: ["cliMobile": .bool(true), "activeProcessCount": .number(1)], status: "limited", updatedAt: now)
         ] : [])
@@ -92,6 +93,14 @@ actor MockTransport: Transport {
             ServerSession(sessionId: "codex6-a", runtimeId: "runtime.codex", instanceId: "codex.6", externalId: nil, title: "Session A", canonicalUrl: nil, status: "idle", metadata: [:], createdAt: now, updatedAt: now, lastVisited: now)
         ]
         if cliMobile {
+            sessions.append(ServerSession(sessionId: "cloud-workbench", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.remoteai", externalId: nil, title: "CloudCode 当前任务", canonicalUrl: nil, status: "idle", metadata: [
+                "cliMobile": .bool(true), "controlMode": .string("managed"), "cliState": .string("completed"),
+                "processAlive": .bool(true), "lastObservedAt": .string(RemoteAIDate.string(now)), "cwd": .string("D:\\CLI-Test")
+            ], createdAt: now, updatedAt: now, lastVisited: now))
+            history["cloud-workbench"] = [ServerMessage(messageId: "cloud-progress", sessionId: "cloud-workbench", role: "assistant", content: "当前任务进度已同步", externalId: nil, createdAt: now)]
+            for index in 0..<846 {
+                sessions.append(ServerSession(sessionId: "cloud-history-\(index)", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.remoteai", externalId: nil, title: "历史任务 \(index)", canonicalUrl: nil, status: "idle", metadata: ["cliMobile": .bool(true), "controlMode": .string("read-only"), "sessionScope": .string("history")], createdAt: now, updatedAt: now, lastVisited: now))
+            }
             sessions.append(ServerSession(sessionId: "native-cli", runtimeId: "runtime.codex", instanceId: "codex.observed-fixture", externalId: "11111111-1111-4111-8111-111111111111", title: "原进程同步验收", canonicalUrl: nil, status: "idle", metadata: [
                 "cliMobile": .bool(true), "controlMode": .string("native-queue"), "sessionScope": .string("current"),
                 "nativeRole": .string("primary"), "processAlive": .bool(true), "cliState": .string("completed"),
@@ -410,7 +419,12 @@ actor MockTransport: Transport {
         case "listInstances":
             response = try success(instances.filter { $0.runtimeId == command.runtimeId })
         case "listSessions":
-            response = try success(sessions.filter { $0.instanceId == command.instanceId })
+            var rows = sessions.filter { $0.instanceId == command.instanceId }
+            if command.payload["liveOnly"]?.boolValue == true {
+                rows = rows.filter { $0.metadata["sessionScope"]?.stringValue != "history" && ($0.metadata["controlMode"]?.stringValue == "managed" || $0.metadata["processAlive"]?.boolValue == true) }
+            }
+            if let limit = command.payload["limit"]?.intValue { rows = Array(rows.prefix(Int(limit))) }
+            response = try success(rows)
         case "listOpenWebTabs":
             let conversations = webProjectConversations["g-p-remoteai"] ?? []
             let chat = conversations.first
@@ -612,7 +626,7 @@ actor MockTransport: Transport {
         case "sendMessage":
             let text = command.payload["text"]?.stringValue ?? ""
             let sessionId = command.sessionId ?? ""
-            if sessionId == "native-cli" {
+            if sessionId == "native-cli" || sessionId == "cloud-workbench" {
                 Task { await self.simulateNativeQueueResponse(for: command) }
                 response = success(["accepted": .bool(true), "delivery": .string("native-queue-accepted"), "nativeQueueItemId": .string(UUID().uuidString.lowercased()), "providerSessionId": .string("11111111-1111-4111-8111-111111111111")])
                 break

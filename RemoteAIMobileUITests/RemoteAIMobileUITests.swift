@@ -10,22 +10,41 @@ final class RemoteAIMobileUITests: XCTestCase {
         return app
     }
 
+    private func openMore(_ app: XCUIApplication) {
+        let more = app.buttons["CLIWorkspaceMore"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        more.tap()
+    }
+
     func testMachineRuntimeHierarchyOnIPhone() throws {
         let app = makeMockApp()
         app.launch()
         XCTAssertTrue(app.staticTexts["My PC"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Web"].exists)
-        XCTAssertFalse(app.staticTexts["Cloud Code"].exists)
-        XCTAssertTrue(app.staticTexts["Codex"].exists)
-        // iPhone content must stay below system chrome; this catches accidental
-        // ignoresSafeArea/negative-offset regressions on notched devices.
+        XCTAssertFalse(app.staticTexts["Web"].exists)
         XCTAssertGreaterThan(app.staticTexts["My PC"].frame.minY, 50)
+        openMore(app)
+        XCTAssertTrue(app.staticTexts["Web"].exists)
+        XCTAssertTrue(app.staticTexts["Codex"].exists)
+    }
+
+    func testSingleCloudWorkbenchKeeps846HistoriesOffHome() throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launch()
+        XCTAssertTrue(app.textViews["CLIMessageComposer"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["当前任务进度已同步"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["历史任务 0"].exists)
+        XCTAssertFalse(app.staticTexts["Web"].exists)
+        XCTAssertFalse(app.staticTexts["Codex CLI"].exists)
+        openMore(app)
+        XCTAssertTrue(app.staticTexts["Codex CLI"].waitForExistence(timeout: 5))
     }
 
     func testCLICreateAndUpstreamButtonsOpenDistinctSheets() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
+        openMore(app)
         let runtime = app.staticTexts["Codex CLI"]
         XCTAssertTrue(runtime.waitForExistence(timeout: 5))
         runtime.tap()
@@ -48,6 +67,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
+        openMore(app)
         let runtime = app.staticTexts["Codex CLI"]
         XCTAssertTrue(runtime.waitForExistence(timeout: 5))
         runtime.tap()
@@ -87,6 +107,7 @@ final class RemoteAIMobileUITests: XCTestCase {
     func testOpenWebChatByTappingStatusAreaOfExistingChromeTab() throws {
         let app = makeMockApp()
         app.launch()
+        openMore(app)
         app.staticTexts["Web"].tap()
         XCTAssertTrue(app.staticTexts["ChatGPT"].waitForExistence(timeout: 5))
         app.staticTexts["ChatGPT"].tap()
@@ -102,6 +123,7 @@ final class RemoteAIMobileUITests: XCTestCase {
     func testOpenWebProjectFromExistingChromeTab() throws {
         let app = makeMockApp()
         app.launch()
+        openMore(app)
         app.staticTexts["Web"].tap()
         XCTAssertTrue(app.staticTexts["ChatGPT"].waitForExistence(timeout: 5))
         app.staticTexts["ChatGPT"].tap()
@@ -116,6 +138,7 @@ final class RemoteAIMobileUITests: XCTestCase {
     func testOpenCachedWebConversation() throws {
         let app = makeMockApp()
         app.launch()
+        openMore(app)
         app.staticTexts["Web"].tap()
         XCTAssertTrue(app.staticTexts["Photo SaaS"].waitForExistence(timeout: 3))
         app.staticTexts["Photo SaaS"].tap()
@@ -128,6 +151,7 @@ final class RemoteAIMobileUITests: XCTestCase {
     func testConversationOpensAtLatestAndOffersReturnToBottomAfterBrowsingHistory() throws {
         let app = makeMockApp()
         app.launch()
+        openMore(app)
         app.staticTexts["Web"].tap()
         XCTAssertTrue(app.staticTexts["Photo SaaS"].waitForExistence(timeout: 3))
         app.staticTexts["Photo SaaS"].tap()
@@ -153,6 +177,7 @@ final class RemoteAIMobileUITests: XCTestCase {
     func testComposerFloatsAboveKeyboard() throws {
         let app = makeMockApp()
         app.launch()
+        openMore(app)
         app.staticTexts["Web"].tap()
         XCTAssertTrue(app.staticTexts["Photo SaaS"].waitForExistence(timeout: 3))
         app.staticTexts["Photo SaaS"].tap()
@@ -172,6 +197,7 @@ final class RemoteAIMobileUITests: XCTestCase {
     func testTappingTranscriptDismissesKeyboardWithoutDiscardingDraft() throws {
         let app = makeMockApp()
         app.launch()
+        openMore(app)
         app.staticTexts["Web"].tap()
         XCTAssertTrue(app.staticTexts["Photo SaaS"].waitForExistence(timeout: 3))
         app.staticTexts["Photo SaaS"].tap()
@@ -200,6 +226,7 @@ final class RemoteAIMobileUITests: XCTestCase {
     func testPairingScreenHasManualAndQRPaths() throws {
         let app = makeMockApp()
         app.launch()
+        openMore(app)
         app.buttons["Pair Device"].tap()
         XCTAssertTrue(app.navigationBars["Pair Device"].waitForExistence(timeout: 5))
         XCTAssertGreaterThanOrEqual(app.textFields.count, 3)
@@ -227,6 +254,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launchEnvironment["REMOTEAI_UI_STRESS_CHUNK_MS"] = String(fixtureChunkMilliseconds)
         let streamFixtureLaunchBegan = ProcessInfo.processInfo.systemUptime
         app.launch()
+        openMore(app)
         let progress = app.staticTexts["assistant-stream-progress"]
         XCTAssertTrue(progress.waitForExistence(timeout: 10))
         let initial = progress.label
