@@ -37,7 +37,9 @@ jobs:
   build:
     name: Candidate Test + Device IPA
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
-    runs-on: macos-15
+    # macos-15 now selects arm64; that pool failed to acquire a runner twice.
+    # The standard Intel image retains the same pinned Xcode/SDK below.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -58,6 +60,7 @@ jobs:
           [[ "$XCODE_APP" != *[Bb]eta* ]]
           test "$DEVELOPER_DIR" = "$XCODE_APP/Contents/Developer"
           test -d "$DEVELOPER_DIR"
+          test "$(uname -m)" = 'x86_64'
           ACTUAL_XCODE_VERSION=$(xcodebuild -version | sed -n '1s/^Xcode //p')
           ACTUAL_XCODE_BUILD=$(xcodebuild -version | sed -n '2s/^Build version //p')
           ACTUAL_SDK=$(xcrun --sdk iphoneos --show-sdk-version)
@@ -99,6 +102,8 @@ jobs:
             echo "commit=$GITHUB_SHA"
             echo "ref=$GITHUB_REF"
             echo "event=$GITHUB_EVENT_NAME"
+            echo "runner_label=macos-15-intel"
+            echo "runner_arch=$(uname -m)"
             echo "xcode_version=$XCODE_VERSION"
             echo "xcode_build=$XCODE_BUILD"
             echo "iphoneos_sdk=$IPHONEOS_SDK_VERSION"
