@@ -468,7 +468,7 @@ final class CLIMobileTests: XCTestCase {
         let reopened = WorkspaceStore(transport: transport, cache: cache)
         await reopened.loadCLISendRecords("s")
         XCTAssertEqual(reopened.cliSendRecords["s"], [record])
-        reopened.machine.id = "another-pc"
+        reopened.machine = MachineMetadata(id: "another-pc", name: "Another PC", state: .online)
         await reopened.loadCLISendRecords("s")
         XCTAssertTrue(reopened.cliSendRecords["s", default: []].isEmpty)
         let actions = await transport.actions
