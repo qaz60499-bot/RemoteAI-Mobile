@@ -467,7 +467,16 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertTrue(record.label.contains("尚未确认对话接收"))
         let reopened = WorkspaceStore(transport: transport, cache: cache)
         await reopened.loadCLISendRecords("s")
-        XCTAssertEqual(reopened.cliSendRecords["s"], [record])
+        XCTAssertEqual(reopened.cliSendRecords["s"]?.count, 1)
+        let restored = try XCTUnwrap(reopened.cliSendRecords["s"]?.first)
+        XCTAssertEqual(restored.id, record.id)
+        XCTAssertEqual(restored.sessionId, record.sessionId)
+        XCTAssertEqual(restored.text, record.text)
+        XCTAssertEqual(restored.nativeQueue, record.nativeQueue)
+        XCTAssertEqual(restored.state, record.state)
+        // The existing cache codec stores ISO-8601 fractional seconds, not the
+        // full binary precision of Date. Compare at its millisecond precision.
+        XCTAssertEqual(restored.createdAt.timeIntervalSince1970, record.createdAt.timeIntervalSince1970, accuracy: 0.001)
         reopened.machine = MachineMetadata(id: "another-pc", name: "Another PC", state: .online)
         await reopened.loadCLISendRecords("s")
         XCTAssertTrue(reopened.cliSendRecords["s", default: []].isEmpty)
