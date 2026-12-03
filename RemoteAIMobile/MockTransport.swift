@@ -626,7 +626,7 @@ actor MockTransport: Transport {
         case "sendMessage":
             let text = command.payload["text"]?.stringValue ?? ""
             let sessionId = command.sessionId ?? ""
-            if sessionId == "native-cli" || sessionId == "cloud-workbench" {
+            if sessionId == "native-cli" {
                 Task { await self.simulateNativeQueueResponse(for: command) }
                 response = success(["accepted": .bool(true), "delivery": .string("native-queue-accepted"), "nativeQueueItemId": .string(UUID().uuidString.lowercased()), "providerSessionId": .string("11111111-1111-4111-8111-111111111111")])
                 break
@@ -670,7 +670,7 @@ actor MockTransport: Transport {
         case "getSessionStatus":
             let sessionId = command.sessionId ?? ""
             let stored = sessions.first(where: { $0.sessionId == sessionId })
-            if sessionId == "native-cli" {
+            if sessionId == "native-cli" || sessionId == "cloud-workbench" {
                 var snapshot = stored?.metadata ?? [:]
                 snapshot["sessionId"] = .string(sessionId)
                 snapshot["lastObservedAt"] = .string(RemoteAIDate.string(Date()))

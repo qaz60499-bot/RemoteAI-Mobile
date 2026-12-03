@@ -98,7 +98,7 @@ struct CLIWorkspaceMoreView: View {
                     NavigationLink(destination: RuntimeView(runtime: runtime)) { Text(runtime.name) }
                 }
                 Button("诊断记录") { showingDiagnostics = true }
-                Button("配对设置") { showingPair = true }
+                Button("配对设置") { showingPair = true }.accessibilityLabel("Pair Device")
             }
         }
         .navigationTitle("更多")

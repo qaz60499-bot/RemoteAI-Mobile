@@ -29,7 +29,9 @@ enum CLIWorkbenchPolicy {
             return left != right ? left : $0.updatedAt > $1.updatedAt
         }.first
     }
-    static func needsStatusSync(lastObservedAt: Date?, now: Date = Date()) -> Bool {
+    static func needsStatusSync(lastObservedAt: Date?, lastRequestedAt: Date? = nil, now: Date = Date()) -> Bool {
+        // Renew the Windows five-minute interest lease even during fresh push.
+        if let lastRequestedAt, now.timeIntervalSince(lastRequestedAt) >= 180 { return true }
         guard let lastObservedAt else { return true }
         return now.timeIntervalSince(lastObservedAt) >= 90
     }
@@ -1775,11 +1777,15 @@ struct CLIConversationView: View {
             await store.loadSession(session.id)
             guard online else { return }
             await refresh()
+            var lastRequestedAt = Date()
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
                 guard visible && scenePhase == .active && online else { return }
                 let observed = snapshot["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse)
-                if CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: observed) { await refresh() }
+                if CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: observed, lastRequestedAt: lastRequestedAt) {
+                    await refresh()
+                    lastRequestedAt = Date()
+                }
             }
         }
     }

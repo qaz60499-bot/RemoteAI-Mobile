@@ -16,6 +16,7 @@ final class CLIMobileTests: XCTestCase {
     func testFreshPushSuppressesStatusPollAndQuietGapRequiresLightStatusOnly() {
         let now = Date()
         XCTAssertFalse(CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: now.addingTimeInterval(-30), now: now))
+        XCTAssertTrue(CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: now, lastRequestedAt: now.addingTimeInterval(-180), now: now))
         XCTAssertTrue(CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: now.addingTimeInterval(-100), now: now))
         XCTAssertTrue(CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: nil, now: now))
     }
@@ -24,6 +25,7 @@ final class CLIMobileTests: XCTestCase {
     func testWorkbenchBootstrapBoundsHistoryAndRememberedFocusNeedsNoDirectoryReload() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = WorkbenchProbeTransport()
+        try await transport.connect()
         let store = WorkspaceStore(transport: transport, cache: cache)
         let key = "remoteai.focusedCLI.\(store.machine.id)"
         UserDefaults.standard.removeObject(forKey: key)

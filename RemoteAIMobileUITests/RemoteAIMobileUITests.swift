@@ -254,7 +254,6 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launchEnvironment["REMOTEAI_UI_STRESS_CHUNK_MS"] = String(fixtureChunkMilliseconds)
         let streamFixtureLaunchBegan = ProcessInfo.processInfo.systemUptime
         app.launch()
-        openMore(app)
         let progress = app.staticTexts["assistant-stream-progress"]
         XCTAssertTrue(progress.waitForExistence(timeout: 10))
         let initial = progress.label

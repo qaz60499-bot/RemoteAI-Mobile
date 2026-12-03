@@ -461,6 +461,10 @@ final class WorkspaceStore: ObservableObject {
 
         await loadCachedFirst()
         guard generation == lifecycleGeneration, !isSuspended else { return false }
+        if let remembered = UserDefaults.standard.string(forKey: "remoteai.focusedCLI.\(machine.id)"),
+           sessions.contains(where: { $0.id == remembered && $0.cliMetadata != nil }) {
+            focusedCLISessionId = remembered
+        }
         await normalizeCachedTransientState()
         if !(transport is MockTransport) {
             await removeLegacyMockFixtures()
@@ -476,6 +480,7 @@ final class WorkspaceStore: ObservableObject {
             runtimes.removeAll()
             instances.removeAll()
             sessions.removeAll()
+            focusedCLISessionId = nil
             messagesBySession.removeAll()
             webProjects.removeAll()
             projectConversationsByAlias.removeAll()
@@ -3501,6 +3506,7 @@ final class WorkspaceStore: ObservableObject {
         runtimes.removeAll()
         instances.removeAll()
         sessions.removeAll()
+        focusedCLISessionId = nil
         messagesBySession.removeAll()
         assistantStreams.removeAll()
         incompleteAssistantStreams.removeAll()
