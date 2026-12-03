@@ -98,6 +98,9 @@ actor MockTransport: Transport {
                 "processAlive": .bool(true), "lastObservedAt": .string(RemoteAIDate.string(now)), "cwd": .string("D:\\CLI-Test")
             ], createdAt: now, updatedAt: now, lastVisited: now))
             history["cloud-workbench"] = [ServerMessage(messageId: "cloud-progress", sessionId: "cloud-workbench", role: "assistant", content: "当前任务进度已同步", externalId: nil, createdAt: now)]
+            if ProcessInfo.processInfo.environment["REMOTEAI_UI_CLI_LONG"] == "1" {
+                history["cloud-workbench"] = [ServerMessage(messageId: "cloud-progress", sessionId: "cloud-workbench", role: "assistant", content: "长对话测试\n" + String(repeating: "历史输出与工具结果\n", count: 5000) + "全文末尾标记", externalId: nil, createdAt: now)]
+            }
             for index in 0..<846 {
                 sessions.append(ServerSession(sessionId: "cloud-history-\(index)", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.remoteai", externalId: nil, title: "历史任务 \(index)", canonicalUrl: nil, status: "idle", metadata: ["cliMobile": .bool(true), "controlMode": .string("read-only"), "sessionScope": .string("history")], createdAt: now, updatedAt: now, lastVisited: now))
             }

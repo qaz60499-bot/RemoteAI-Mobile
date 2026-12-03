@@ -451,6 +451,45 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertFalse(CLIComposerPolicy.canSubmit(" \n", controllable: true, online: true, busy: false))
     }
 
+    @MainActor
+    func testNativeQueueReceiptPreservesPhoneTextWithoutClaimingCLIConsumption() async throws {
+        let transport = CLIReceiptTransport(status: "COMPLETED")
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let id = UUID()
+        let accepted = await store.send(text: "手机发送的一条消息", runtimeId: "runtime.codex", instanceId: "codex.observed", sessionId: "s", commandId: id)
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(store.messagesBySession["s", default: []].isEmpty)
+        let record = try XCTUnwrap(store.cliSendRecords["s"]?.first)
+        XCTAssertEqual(record.id, id)
+        XCTAssertEqual(record.text, "手机发送的一条消息")
+        XCTAssertTrue(record.label.contains("尚未确认对话接收"))
+        let reopened = WorkspaceStore(transport: transport, cache: cache)
+        await reopened.loadCLISendRecords("s")
+        XCTAssertEqual(reopened.cliSendRecords["s"], [record])
+        reopened.machine.id = "another-pc"
+        await reopened.loadCLISendRecords("s")
+        XCTAssertTrue(reopened.cliSendRecords["s", default: []].isEmpty)
+        let actions = await transport.actions
+        XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+    }
+
+    @MainActor
+    func testUnknownReceiptKeepsSinglePhoneRecordAndOriginalPayloadOnCheck() async throws {
+        let transport = CLIReceiptTransport(status: "UNKNOWN_DELIVERY", sendError: .remote("CLI_SEND_DELIVERY_UNKNOWN", "No native receipt"))
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let id = UUID()
+        _ = await store.send(text: "original", runtimeId: "runtime.codex", instanceId: "codex.observed", sessionId: "s", commandId: id)
+        _ = await store.send(text: "edited", runtimeId: "runtime.codex", instanceId: "codex.observed", sessionId: "s", commandId: id)
+        XCTAssertEqual(store.cliSendRecords["s"]?.count, 1)
+        XCTAssertEqual(store.cliSendRecords["s"]?.first?.text, "original")
+        XCTAssertEqual(store.cliSendRecords["s"]?.first?.state, .unknown)
+        let actions = await transport.actions
+        XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+    }
+
     func testIdleManagedConversationIsVisibleAndNotCountedAsALiveProcess() {
         let meta: [String: JSONValue] = ["controlMode": .string("managed"), "cliState": .string("idle"), "processAlive": .bool(false)]
         XCTAssertEqual(CLISessionDirectory.section(meta, managed: true), .managed)

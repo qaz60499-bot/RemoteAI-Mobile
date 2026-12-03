@@ -231,6 +231,7 @@ jobs:
               --udid '${{ steps.simulator.outputs.udid }}' \
               --only testCLICreateAndUpstreamButtonsOpenDistinctSheets \
               --only testNativeCLISendReplyAndReopenHistoryWithoutDuplicates \
+              --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable \
               | tee build/ui-tests.log
           elif [[ '${{ inputs.gate }}' == 'sync' ]]; then
             # Targeted regression gate for metadata/Project/Chat sync candidates.

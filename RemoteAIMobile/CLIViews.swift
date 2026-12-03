@@ -1324,7 +1324,7 @@ enum CLIComposerPolicy {
     }
 }
 
-private struct CLIComposerInput: UIViewRepresentable {
+struct CLIComposerInput: UIViewRepresentable {
     @Binding var text: String
     let submit: () -> Void
 
@@ -1342,6 +1342,7 @@ private struct CLIComposerInput: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.input = self
+        view.isEditable = context.environment.isEnabled
         if view.text != text, view.markedTextRange == nil { view.text = text }
     }
 
@@ -1369,16 +1370,16 @@ struct CLIConversationView: View {
     let runtime: RuntimeDescriptor
     let instance: InstanceDescriptor
     let session: SessionDescriptor
-    @State private var text = ""
     @State private var search = ""
     @State private var confirmStop = false
     @State private var confirmRecovery = false
     @State private var approval: CLIApproval?
     @State private var busy = false
     @State private var stopping = false
-    @State private var pendingSend: (id: UUID, text: String)?
     @State private var recoveryBusy = false
     @State private var showProcessDetails = false
+    @State private var showConversationDetails = false
+    @State private var showSendRecords = false
     @State private var showComputerRecovery = false
     @State private var showNativeRecovery = false
     @State private var showNewManaged = false
@@ -1406,15 +1407,6 @@ struct CLIConversationView: View {
     private var active: Bool { CLIComposerPolicy.isActive(cliState) }
     private var online: Bool { store.machine.state == .online }
     private var queuedCount: Int64 { max(0, snapshot["queuedInstructionCount"]?.intValue ?? 0) }
-    private var canSubmit: Bool {
-        CLIComposerPolicy.canSubmit(text, controllable: sendable, online: online, busy: busy || stopping,
-            deliveryUnknown: cliState == "delivery_unknown",
-            hasPendingReceipt: pendingSend.map { store.commandStates[$0.id] == .unknown } ?? false)
-    }
-    private var sendTitle: String {
-        if let pendingSend, store.commandStates[pendingSend.id] == .unknown { return "核对发送" }
-        return active ? "加入队列" : "发送"
-    }
     private var approvals: [CLIApproval] { (try? snapshot["pendingApprovals"]?.decode([CLIApproval].self)) ?? [] }
     private var isStale: Bool { snapshot["stale"]?.boolValue == true || store.machine.state != .online }
     private var connectionInfo: (code: String, label: String, detail: String, isOnline: Bool) {
@@ -1485,17 +1477,30 @@ struct CLIConversationView: View {
         CLIConversationFormatter.groupMessages(rawMessages, search: search, showTechnicalLogs: showTechnicalLogs)
     }
     var body: some View {
+        let entries = displayEntries
+        let errorRecords = combinedErrors
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .top) {
-                    Text(snapshot["sessionTitle"]?.stringValue ?? session.title).font(.headline).lineLimit(2).textSelection(.enabled)
-                    Spacer(minLength: 8)
+                HStack {
+                    Text(connectionInfo.label).foregroundColor(connectionInfo.isOnline ? .green : .orange)
+                    Text("· \(CLIStateLabel.taskText(cliState))")
+                    Spacer()
                     Text(controllable ? "可控制" : nativeSendable ? "可发送 · 原进程" : "只读")
-                        .font(.caption2).padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(sendable ? Color.blue.opacity(0.15) : Color.secondary.opacity(0.15))
                         .foregroundColor(sendable ? .blue : .secondary)
-                        .cornerRadius(6)
-                }
+                }.font(.caption)
+                HStack {
+                    Button("会话详情") { showConversationDetails.toggle() }
+                    Spacer()
+                    if !errorRecords.isEmpty {
+                        Button("错误记录（\(errorRecords.count)）") { showErrorSheet = true }
+                            .foregroundColor(activeErrors.isEmpty ? .secondary : .red)
+                    }
+                    Button("发送记录") { showSendRecords = true }
+                        .accessibilityIdentifier("CLISendRecords")
+                }.font(.caption)
+                if showConversationDetails {
+                ScrollView {
+                VStack(alignment: .leading, spacing: 5) {
                 Text("连接：\(connectionInfo.label)（\(connectionInfo.detail)）")
                     .font(.caption).foregroundColor(connectionInfo.isOnline ? .green : .orange)
                 HStack(spacing: 6) {
@@ -1529,15 +1534,7 @@ struct CLIConversationView: View {
                         if snapshot["interruptedManaged"]?.boolValue == true { confirmRecovery = true } else { showNativeRecovery = true }
                     }.disabled(store.machine.state != .online || recoveryBusy)
                 }
-                HStack {
-                    Toggle("展开技术日志", isOn: $showTechnicalLogs).font(.caption)
-                    Spacer()
-                    if !combinedErrors.isEmpty {
-                        Button("错误记录（\(combinedErrors.count)）") { showErrorSheet = true }
-                            .font(.caption)
-                            .foregroundColor(activeErrors.isEmpty ? .secondary : .red)
-                    }
-                }
+                Toggle("展开技术日志", isOn: $showTechnicalLogs).font(.caption)
                 if let latestActive = activeErrors.first {
                     CLIErrorCard(error: latestActive, compact: true)
                         .onTapGesture { showErrorSheet = true }
@@ -1566,6 +1563,15 @@ struct CLIConversationView: View {
                             .font(.caption2).foregroundColor(.secondary)
                     }.font(.caption)
                 }
+                }
+                }.frame(maxHeight: 220)
+                }
+                if !showConversationDetails, let latestActive = activeErrors.first {
+                    Button { showErrorSheet = true } label: {
+                        Label(latestActive.message, systemImage: "exclamationmark.triangle")
+                            .font(.caption).lineLimit(2).foregroundColor(.red)
+                    }
+                }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 8)
             ScrollViewReader { proxy in
             List {
@@ -1576,7 +1582,7 @@ struct CLIConversationView: View {
                         if visibleMessageLimit > (store.messagesBySession[session.id]?.count ?? 0) { Task { await store.loadOlder(session.id) } }
                     }
                 }
-                ForEach(displayEntries) { entry in
+                ForEach(entries) { entry in
                     switch entry {
                     case .toolGroup(let groupId, let items):
                         DisclosureGroup(
@@ -1587,9 +1593,7 @@ struct CLIConversationView: View {
                         ) {
                             ForEach(items) { toolItem in
                                 DisclosureGroup("\(toolItem.toolName ?? "工具记录") · \(CLIConversationFormatter.readableTime(toolItem.createdAt))") {
-                                    Text(CLIConversationFormatter.cleanNaturalText(toolItem.toolCardCopyText))
-                                        .font(.system(.caption, design: .monospaced))
-                                        .textSelection(.enabled)
+                                    CLIMessageBody(text: toolItem.toolCardCopyText, monospaced: true).equatable()
                                 }
                             }
                         } label: {
@@ -1604,12 +1608,10 @@ struct CLIConversationView: View {
                                 .font(.caption2).foregroundColor(.secondary)
                             if message.kind == .toolEvent {
                                 DisclosureGroup("\(message.toolName ?? "工具记录") · \(message.toolStatus ?? "Recorded")") {
-                                    Text(CLIConversationFormatter.cleanNaturalText(message.toolCardCopyText))
-                                        .font(.system(.caption, design: .monospaced))
-                                        .textSelection(.enabled)
+                                    CLIMessageBody(text: message.toolCardCopyText, monospaced: true).equatable()
                                 }
                             } else {
-                                Text(CLIConversationFormatter.cleanNaturalText(message.text)).textSelection(.enabled)
+                                CLIMessageBody(text: message.text).equatable()
                             }
                         }.id(entry.id).contextMenu {
                             Button("复制") {
@@ -1649,53 +1651,35 @@ struct CLIConversationView: View {
             }.listStyle(.plain)
                 .simultaneousGesture(DragGesture().onChanged { _ in followsLatest = false })
                 .onAppear {
-                    if followsLatest, let id = displayEntries.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                    if followsLatest, let id = entries.last?.id { proxy.scrollTo(id, anchor: .bottom) }
                 }
-                .onChange(of: displayEntries.last?.id) { id in
+                .onChange(of: entries.last?.id) { id in
                     if followsLatest, search.isEmpty, let id { proxy.scrollTo(id, anchor: .bottom) }
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if !followsLatest && search.isEmpty {
                         Button("最新输出") {
                             followsLatest = true
-                            if let id = displayEntries.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                            if let id = entries.last?.id { proxy.scrollTo(id, anchor: .bottom) }
                         }.buttonStyle(.bordered).padding(8)
                     }
                 }
             }
             if let receipt = store.cliReceipts[session.id] { Text(receipt).font(.caption).padding(6) }
             if let error = store.errors[session.id] { Text(CLIErrorRecord.redactSensitiveText(error)).font(.caption).foregroundColor(.red).padding(6) }
+            if let record = store.cliSendRecords[session.id]?.last,
+               !(store.messagesBySession[session.id] ?? []).contains(where: { $0.id.caseInsensitiveCompare(record.id.uuidString) == .orderedSame }) {
+                Button { showSendRecords = true } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("你发送的内容：\(record.text)").lineLimit(2)
+                        Text(record.label).foregroundColor(.secondary)
+                    }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                }.buttonStyle(.plain).padding(.horizontal).padding(.vertical, 4)
+            }
             if sendable {
-                VStack(alignment: .leading, spacing: 4) {
-                    if nativeSendable {
-                        Text("发送到电脑上原有 CLI 的队列，执行进度与回复自动同步。")
-                            .font(.caption).foregroundColor(.secondary)
-                    } else if active {
-                        Text("任务运行期间，新指令将在当前任务结束后执行。")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
-                    if queuedCount > 0 {
-                        Label("排队中：\(queuedCount) 条", systemImage: "clock")
-                            .font(.caption).accessibilityIdentifier("CLIQueuedInstructions")
-                    }
-                    HStack(alignment: .bottom) {
-                        CLIComposerInput(text: $text, submit: submitInstruction).frame(height: 64)
-                            .overlay(alignment: .topLeading) {
-                                if text.isEmpty {
-                                    Text("发送到当前会话")
-                                        .foregroundColor(.secondary)
-                                        .padding(.leading, 5)
-                                        .padding(.top, 8)
-                                        .allowsHitTesting(false)
-                                        .accessibilityHidden(true)
-                                }
-                            }
-                        Button(sendTitle, action: submitInstruction)
-                            .frame(minWidth: 48, minHeight: 44)
-                            .disabled(!canSubmit)
-                            .accessibilityIdentifier("CLISendInstruction")
-                    }
-                }.padding()
+                CLIConversationComposer(runtime: runtime, instance: instance, session: session,
+                    active: active, online: online, stopping: stopping,
+                    deliveryUnknown: cliState == "delivery_unknown", queuedCount: queuedCount, sending: $busy)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     Label(liveOriginal ? "此桌面进程的原会话仍在运行；可直接派生一份可发送的副本，不会停止或改写电脑上的原会话。" : "此桌面进程未接入手机输入。下面的操作不会向原进程发送指令。", systemImage: "lock")
@@ -1725,6 +1709,7 @@ struct CLIConversationView: View {
         .toolbar {
             Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
             Menu("会话") {
+                NavigationLink("切换对话", destination: CLIRuntimeView(runtime: runtime))
                 Button("处理故障") { showComputerRecovery = true }
                 if controllable && !active { Button("模型与中转站") { showNextCall = true } }
                 if controllable {
@@ -1765,6 +1750,9 @@ struct CLIConversationView: View {
             }
         }
         .sheet(isPresented: $showNextCall) { CLINextCallView(runtime: runtime, instance: instance, session: session).environmentObject(store) }
+        .sheet(isPresented: $showSendRecords) {
+            CLISendRecordsView(sessionId: session.id).environmentObject(store)
+        }
         .sheet(isPresented: $showErrorSheet) { CLIErrorHistorySheet(sessionTitle: snapshot["sessionTitle"]?.stringValue ?? session.title, errors: combinedErrors) }
         .alert("允许当前会话执行这次工具调用？", isPresented: Binding(get: { approval != nil }, set: { if !$0 { approval = nil } })) {
             Button("取消", role: .cancel) { approval = nil }
@@ -1797,30 +1785,6 @@ struct CLIConversationView: View {
             }
         }
     }
-    private func submitInstruction() {
-        guard canSubmit else { return }
-        let attempt: (id: UUID, text: String)
-        if let pendingSend, store.commandStates[pendingSend.id] == .unknown {
-            attempt = pendingSend
-        } else {
-            attempt = (UUID(), text)
-        }
-        pendingSend = attempt
-        busy = true
-        Task {
-            defer { busy = false }
-            let accepted = await store.send(text: attempt.text, runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id, commandId: attempt.id)
-            if accepted, text == attempt.text {
-                text = ""
-                // Restore transcript space on a small screen after acceptance.
-                // Keep the keyboard and draft when submission remains uncertain.
-                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-            }
-            if store.commandStates[attempt.id] != .unknown { pendingSend = nil }
-            if accepted { await refresh() }
-        }
-    }
-
     private func stopTask() {
         guard controllable, online, !busy, !stopping else { return }
         stopping = true
@@ -1833,9 +1797,7 @@ struct CLIConversationView: View {
 
     private func refresh() async {
         _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "getSessionStatus")
-        if let command = await store.pendingCLIReceipt(runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id), !busy {
-            pendingSend = (command.commandId, command.payload["text"]?.stringValue ?? "")
-        }
+
     }
     private var staleDescription: String {
         guard let stale = snapshot["stale"]?.boolValue else { return "未提供" }

@@ -40,6 +40,33 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Codex CLI"].waitForExistence(timeout: 5))
     }
 
+    func testCLIChatLongHistoryKeepsComposerAndNavigationUsable() throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launchEnvironment["REMOTEAI_UI_CLI_LONG"] = "1"
+        app.launch()
+        let composer = app.textViews["CLIMessageComposer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["CLIVoiceInput"].isHittable)
+        XCTAssertFalse(app.staticTexts["进程详细信息"].exists)
+        let fullText = app.buttons["查看全文"].firstMatch
+        XCTAssertTrue(fullText.waitForExistence(timeout: 5))
+        XCTAssertTrue(fullText.isHittable)
+        composer.tap()
+        composer.typeText("draft-correction")
+        XCTAssertEqual(composer.value as? String, "draft-correction")
+        XCTAssertTrue(app.buttons["CLISendInstruction"].isEnabled)
+        // Navigate without submitting the draft. Tool details must not trap the user.
+        openMore(app)
+        XCTAssertTrue(app.staticTexts["Codex CLI"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "CLI long history with compact header and voice input"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
     func testCLICreateAndUpstreamButtonsOpenDistinctSheets() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"

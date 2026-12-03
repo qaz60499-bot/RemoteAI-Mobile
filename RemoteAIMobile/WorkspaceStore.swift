@@ -36,7 +36,7 @@ final class WorkspaceStore: ObservableObject {
     @Published var desktopNetworkPending = false
     var desktopNetworkContext = UUID()
     @Published var machine = MachineMetadata(id: "my-pc", name: "My PC", state: .connecting) {
-        didSet { if machine.id != oldValue.id { resetDesktopNetworkState() } }
+        didSet { if machine.id != oldValue.id { resetDesktopNetworkState(); cliSendRecords.removeAll() } }
     }
     @Published var runtimes: [RuntimeDescriptor] = []
     @Published var instances: [InstanceDescriptor] = []
@@ -117,6 +117,7 @@ final class WorkspaceStore: ObservableObject {
 
     @Published var cliStatus: [String: [String: JSONValue]] = [:]
     @Published var cliReceipts: [String: String] = [:]
+    @Published private(set) var cliSendRecords: [String: [CLISendRecord]] = [:]
     @Published var cliErrorHistoryBySession: [String: [CLIErrorRecord]] = [:]
     @Published var globalTransportErrors: [CLIErrorRecord] = []
     @Published var upstreamCatalogRevision: Int = 0
@@ -482,6 +483,7 @@ final class WorkspaceStore: ObservableObject {
             sessions.removeAll()
             focusedCLISessionId = nil
             messagesBySession.removeAll()
+            cliSendRecords.removeAll()
             webProjects.removeAll()
             projectConversationsByAlias.removeAll()
             projectNextCursorByAlias.removeAll()
@@ -2186,6 +2188,8 @@ final class WorkspaceStore: ObservableObject {
         guard sessionLoads.insert(sessionId).inserted else { return }
         defer { sessionLoads.remove(sessionId) }
         let generation = lifecycleGeneration
+        await loadCLISendRecords(sessionId)
+        guard generation == lifecycleGeneration, !isSuspended else { return }
 
         // Pending commands are authoritative recovery state in their own right. Do not
         // depend on an optimistic message row surviving the previous lifecycle: the
@@ -2876,8 +2880,56 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    private func cliSendRecordsKey(_ sessionId: String) -> String {
+        "cli.sendRecords.\(machine.id).\(sessionId)"
+    }
+
+    func loadCLISendRecords(_ sessionId: String) async {
+        guard cliSendRecords[sessionId] == nil else { return }
+        let generation = lifecycleGeneration
+        let machineId = machine.id
+        let saved = (try? await cache.get([CLISendRecord].self, key: cliSendRecordsKey(sessionId))) ?? []
+        guard generation == lifecycleGeneration, machine.id == machineId, cliSendRecords[sessionId] == nil else { return }
+        // An interrupted app cannot certify an in-flight submission's outcome.
+        cliSendRecords[sessionId] = saved.map { row in
+            var row = row
+            if row.state == .executing { row.state = .unknown }
+            return row
+        }
+    }
+
+    private func saveCLISendRecord(_ record: CLISendRecord) async {
+        var rows = cliSendRecords[record.sessionId] ?? []
+        if let index = rows.firstIndex(where: { $0.id == record.id }) { rows[index] = record }
+        else { rows.append(record) }
+        rows = Array(rows.sorted { $0.createdAt < $1.createdAt }.suffix(50))
+        cliSendRecords[record.sessionId] = rows
+        try? await cache.put(rows, key: cliSendRecordsKey(record.sessionId))
+    }
+
     @discardableResult
     func send(text: String, runtimeId: String, instanceId: String, sessionId: String, attachments: [PendingAttachment] = [], model: String = "", reasoningEffort: String = "", commandId: UUID = UUID()) async -> Bool {
+        let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
+        let generation = lifecycleGeneration
+        let machineId = machine.id
+        var record: CLISendRecord?
+        if isCLI, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await loadCLISendRecords(sessionId)
+            guard generation == lifecycleGeneration, machine.id == machineId, !isSuspended else { return false }
+            record = cliSendRecords[sessionId]?.first { $0.id == commandId }
+                ?? CLISendRecord(id: commandId, sessionId: sessionId, text: text.trimmingCharacters(in: .whitespacesAndNewlines), createdAt: Date(), nativeQueue: instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai", state: .executing)
+            if let record { await saveCLISendRecord(record) }
+        }
+        guard generation == lifecycleGeneration, machine.id == machineId, !isSuspended else { return false }
+        let accepted = await performSend(text: text, runtimeId: runtimeId, instanceId: instanceId, sessionId: sessionId, attachments: attachments, model: model, reasoningEffort: reasoningEffort, commandId: commandId)
+        if var record, generation == lifecycleGeneration, machine.id == machineId, !isSuspended {
+            record.state = commandStates[commandId] ?? .failed
+            await saveCLISendRecord(record)
+        }
+        return accepted
+    }
+
+    private func performSend(text: String, runtimeId: String, instanceId: String, sessionId: String, attachments: [PendingAttachment], model: String, reasoningEffort: String, commandId: UUID) async -> Bool {
         let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
         let nativeCLI = isCLI && instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai"
         if isCLI, commandStates[commandId] == .unknown {
@@ -3010,7 +3062,7 @@ final class WorkspaceStore: ObservableObject {
             if finalState == .queued {
                 cliReceipts[sessionId] = "Windows 已将指令加入队列，尚未执行。"
             } else if nativeCLI {
-                cliReceipts[sessionId] = "已加入原 CLI 队列；执行进度以原会话为准。"
+                cliReceipts[sessionId] = "原 CLI 队列已接收，尚未确认对话接收；请勿重复发送。"
             } else {
                 // A confirmed immediate send can be active before its start event
                 // arrives. An enqueued instruction is not a new active turn.
@@ -3027,7 +3079,7 @@ final class WorkspaceStore: ObservableObject {
             // A confirmed browser send is not the end of synchronization. Immediately
             // reconcile the authoritative event delta so a missed websocket user echo,
             // generation/progress event, or fast assistant final cannot leave the phone stale.
-            await recoverDelta()
+            if !isCLI { await recoverDelta() }
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
             if finalState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }
             try? await cache.saveDraft("", sessionId: sessionId)
@@ -3082,9 +3134,9 @@ final class WorkspaceStore: ObservableObject {
                         if replayedState == .queued {
                             cliReceipts[sessionId] = "Windows 已将指令加入队列，尚未执行。"
                         } else if nativeCLI {
-                            cliReceipts[sessionId] = "已加入原 CLI 队列；执行进度以原会话为准。"
+                            cliReceipts[sessionId] = "原 CLI 队列已接收，尚未确认对话接收；请勿重复发送。"
                         }
-                        await recoverDelta()
+                        if !isCLI { await recoverDelta() }
                         if replayedState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }
                         try? await cache.saveDraft("", sessionId: sessionId)
                         errors[sessionId] = nil
@@ -3278,7 +3330,7 @@ final class WorkspaceStore: ObservableObject {
             if finalState == .queued {
                 cliReceipts[message.sessionId] = "Windows 已将指令加入队列，尚未执行。"
             } else if isCLI && instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai" {
-                cliReceipts[message.sessionId] = "已加入原 CLI 队列；执行进度以原会话为准。"
+                cliReceipts[message.sessionId] = "原 CLI 队列已接收，尚未确认对话接收；请勿重复发送。"
             } else if isCLI {
                 cliReceipts[message.sessionId] = "Windows 已接收指令。"
             }
@@ -3508,6 +3560,7 @@ final class WorkspaceStore: ObservableObject {
         sessions.removeAll()
         focusedCLISessionId = nil
         messagesBySession.removeAll()
+        cliSendRecords.removeAll()
         assistantStreams.removeAll()
         incompleteAssistantStreams.removeAll()
         streamingBuffers.removeAll()
@@ -6635,8 +6688,14 @@ final class WorkspaceStore: ObservableObject {
                 if status == "COMPLETED", outcome.ok {
                     let queued = outcome.result?.objectValue?["queued"]?.boolValue == true
                     commandStates[command.commandId] = queued ? .queued : .completed
+                    if var record = cliSendRecords[sessionId]?.first(where: { $0.id == command.commandId }) {
+                        record.state = queued ? .queued : .completed
+                        await saveCLISendRecord(record)
+                    }
                     if !queued { try? await cache.remove(key: Self.pendingCommandKey(command.commandId, machineId: activeMachineId)) }
-                    cliReceipts[sessionId] = queued ? "Windows 已将指令加入队列，尚未执行。" : "已核对 Windows 回执：指令已发送至 CLI。"
+                    let nativeQueue = outcome.result?.objectValue?["delivery"]?.stringValue == "native-queue-accepted"
+                    cliReceipts[sessionId] = nativeQueue ? "原 CLI 队列已接收，尚未确认对话接收；请勿重复发送。"
+                        : queued ? "Windows 已将指令加入队列，尚未执行。" : "已核对 Windows 回执：指令已发送至 CLI。"
                     continue
                 }
                 guard !outcome.ok, let rejection = outcome.error,
@@ -6644,6 +6703,10 @@ final class WorkspaceStore: ObservableObject {
                 // This rejection occurs before dispatch; preserve its error, not a
                 // phantom delivered user turn. Other uncertain failures stay pending.
                 commandStates[command.commandId] = .failed
+                if var record = cliSendRecords[sessionId]?.first(where: { $0.id == command.commandId }) {
+                    record.state = .failed
+                    await saveCLISendRecord(record)
+                }
                 try? await cache.remove(key: Self.pendingCommandKey(command.commandId, machineId: activeMachineId))
                 await removeOptimisticCommandMessage(commandId: command.commandId, sessionId: sessionId)
                 if !(cliErrorHistoryBySession[sessionId] ?? []).contains(where: {
