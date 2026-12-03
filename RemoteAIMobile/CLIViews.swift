@@ -1772,9 +1772,17 @@ struct CLIConversationView: View {
         } message: { Text(approval?.summary ?? "") }
         .onAppear { visible = true; store.focusCLISession(session.id) }
         .onDisappear { visible = false }
-        .task(id: visible && scenePhase == .active && online) {
-            guard visible && scenePhase == .active else { return }
+        .task(id: "\(scenePhase == .active)-\(online)") {
+            // SwiftUI cancels this task when the view disappears. Do not key it
+            // to onAppear's visible mutation: that restarts an initial history
+            // read while WorkspaceStore still coalesces the cancelled request.
+            guard scenePhase == .active else { return }
             await store.loadSession(session.id)
+            DiagnosticsLog.shared.record("cli_view_history_loaded", fields: [
+                "session": session.id, "rows": String(store.messagesBySession[session.id]?.count ?? 0),
+                "cancelled": String(Task.isCancelled), "online": String(online)
+            ])
+            guard !Task.isCancelled else { return }
             guard online else { return }
             await refresh()
             var lastRequestedAt = Date()

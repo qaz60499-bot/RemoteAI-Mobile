@@ -128,8 +128,12 @@ def main():
     if args.only:
         methods = [m for m in methods if m.rsplit("/", 1)[-1] in args.only]
         assert len(methods) == len(set(args.only)), "Requested UI test was not discovered"
-    # Exercise the changed behavior before spending time on navigation regressions.
-    methods.sort(key=lambda method: ("LongStreaming" not in method, method))
+    # Exercise the workbench history/focus regression first; retain all discovered
+    # navigation and long-stream cases and their existing assertions/timeouts.
+    priorities = {"testNativeCLISendReplyAndReopenHistoryWithoutDuplicates": 0,
+                  "testSingleCloudWorkbenchKeeps846HistoriesOffHome": 1}
+    methods.sort(key=lambda method: (priorities.get(method.rsplit("/", 1)[-1],
+                                    2 if "LongStreaming" in method else 3), method))
     # Compile once, outside the per-method simulator launch deadline.
     run(["xcodebuild", "build-for-testing", "-project", "RemoteAIMobile.xcodeproj",
          "-scheme", "RemoteAIMobile", "-configuration", "Debug",

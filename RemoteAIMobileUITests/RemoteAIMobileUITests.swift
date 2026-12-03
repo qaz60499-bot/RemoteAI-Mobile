@@ -76,6 +76,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         row.tap()
         let composer = app.textViews["CLIMessageComposer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars.buttons["Codex"].exists,
+                      "Remembering the home focus must preserve the current navigation stack")
         XCTAssertTrue(app.staticTexts["原 CLI 历史已同步"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["可发送 · 原进程"].exists)
         composer.tap()
