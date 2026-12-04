@@ -106,7 +106,10 @@ def boot_candidate(udid):
     if selected[0]["state"] != "Shutdown":
         run(["xcrun", "simctl", "shutdown", udid], 60)
     run(["xcrun", "simctl", "boot", udid], 60)
-    run(["xcrun", "simctl", "bootstatus", udid, "-b"], 120)
+    # A fresh pinned iOS 18.5 device can still be progressing through system
+    # data migration after 120s on hosted Intel runners (run 47274158836).
+    # This precedes XCTest; retain the separate per-test execution deadlines.
+    run(["xcrun", "simctl", "bootstatus", udid, "-b"], 240)
 
 
 def main():
