@@ -8,7 +8,7 @@ on:
       gate:
         description: Validation scope
         type: choice
-        options: [candidate, streaming, sync, cli, queue-receipt, queue-receipt-ui]
+        options: [candidate, streaming, sync, cli, queue-receipt, queue-receipt-ui, home-ui]
         default: candidate
       resume_failed_run:
         description: Reuse verified unchanged-source successes from run 46887523663; rerun its single failing test
@@ -125,6 +125,12 @@ jobs:
           VALIDATION_GATE: ${{ inputs.gate }}
         run: python3 scripts/verify_delivery_continuation.py
 
+      - name: Verify unchanged home regression evidence
+        if: inputs.gate == 'home-ui'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/verify_home_continuation.py
+
       - name: Create pinned iPhone 13 Pro simulator
         id: simulator
         shell: bash
@@ -167,7 +173,7 @@ jobs:
           echo "Created pinned simulator: $UDID"
 
       - name: Protocol Security / Fuzz
-        if: inputs.gate != 'streaming' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui'
+        if: inputs.gate != 'streaming' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui' && inputs.gate != 'home-ui'
         shell: bash
         run: |
           set -euo pipefail
@@ -188,7 +194,7 @@ jobs:
           grep -E 'Executed [0-9]+ tests?, with 0 failures' build/protocol-security.log | tail -1
 
       - name: Unit tests
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui'
+        if: inputs.gate != 'streaming' && inputs.gate != 'cli' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui' && inputs.gate != 'home-ui'
         shell: bash
         run: |
           set -euo pipefail
@@ -250,7 +256,7 @@ jobs:
               --only testLongStreamingTailStaysLiveWhileComposerAndHistoryRemainUsable \
               --only testLongStreaming50kTailStaysLiveWhileComposerAndHistoryRemainUsable \
               | tee build/ui-tests.log
-          elif [[ '${{ inputs.gate }}' == 'cli' || '${{ inputs.gate }}' == 'queue-receipt' || '${{ inputs.gate }}' == 'queue-receipt-ui' ]]; then
+          elif [[ '${{ inputs.gate }}' == 'home-ui' || '${{ inputs.gate }}' == 'cli' || '${{ inputs.gate }}' == 'queue-receipt' || '${{ inputs.gate }}' == 'queue-receipt-ui' ]]; then
             python3 scripts/run_candidate_ui_tests.py \
               --udid '${{ steps.simulator.outputs.udid }}' \
               --only testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat \
@@ -277,7 +283,7 @@ jobs:
           grep -E 'CANDIDATE_UI_TESTS_PASS=[1-9][0-9]*' build/ui-tests.log
 
       - name: Streaming cadence and process samples without accessibility polling
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui'
+        if: inputs.gate != 'streaming' && inputs.gate != 'cli' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui' && inputs.gate != 'home-ui'
         run: |
           set -euo pipefail
           python3 scripts/sample_streaming_performance.py --udid '${{ steps.simulator.outputs.udid }}' | tee build/stream-performance.log
@@ -387,6 +393,7 @@ jobs:
             build/build-provenance.txt
             build/queue-event-unit.log
             build/prior-queue-evidence.json
+            build/prior-home-evidence.json
           if-no-files-found: error
           include-hidden-files: false
           retention-days: 7
@@ -402,6 +409,9 @@ jobs:
             if [[ '${{ inputs.gate }}' == 'queue-receipt' || '${{ inputs.gate }}' == 'queue-receipt-ui' ]]; then
               echo '- Queue-event regressions: PASS (or verified identical source evidence); CLI UI: PASS'
               echo '- Prior CLI/protocol evidence: run 47141355856 (not rerun; protocol source unchanged)'
+            elif [[ '${{ inputs.gate }}' == 'home-ui' ]]; then
+              echo '- Protocol/CLI units: verified unchanged source evidence from run 47324637214'
+              echo '- Five current home/keyboard/CLI UI tests: PASS'
             else
               echo '- Protocol Security / Fuzz: PASS'
               echo '- Unit/UI: PASS'

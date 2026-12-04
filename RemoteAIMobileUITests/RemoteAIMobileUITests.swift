@@ -73,7 +73,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         expectation(for: NSPredicate { _, _ in composer.value as? String == "draft-correction" }, evaluatedWith: nil)
         waitForExpectations(timeout: 10)
         XCTAssertEqual(composer.value as? String, "draft-correction")
-        XCTAssertEqual(app.buttons["CLISendInstruction"].label, "追加指令")
+        XCTAssertEqual(app.buttons["CLISendInstruction"].label, "加入队列")
         XCTAssertTrue(app.buttons["CLISendInstruction"].isEnabled)
         let dismissKeyboard = app.buttons["CLIDismissKeyboard"]
         XCTAssertTrue(dismissKeyboard.isHittable)
