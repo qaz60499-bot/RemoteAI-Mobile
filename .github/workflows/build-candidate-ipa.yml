@@ -253,6 +253,8 @@ jobs:
           elif [[ '${{ inputs.gate }}' == 'cli' || '${{ inputs.gate }}' == 'queue-receipt' || '${{ inputs.gate }}' == 'queue-receipt-ui' ]]; then
             python3 scripts/run_candidate_ui_tests.py \
               --udid '${{ steps.simulator.outputs.udid }}' \
+              --only testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat \
+              --only testMachineRuntimeHierarchyOnIPhone \
               --only testCLICreateAndUpstreamButtonsOpenDistinctSheets \
               --only testNativeCLISendReplyAndReopenHistoryWithoutDuplicates \
               --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable \

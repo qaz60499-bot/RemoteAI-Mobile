@@ -64,7 +64,8 @@ def run_test(command, evidence):
         # Run 47280811665 spent over four minutes in XCTest startup before
         # the CLI case began. Keep assertion deadlines intact while allowing
         # these three CLI cases to cover startup plus their navigation steps.
-        cli_cases = ("testNativeCLISendReplyAndReopenHistoryWithoutDuplicates",
+        cli_cases = ("testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat",
+                     "testNativeCLISendReplyAndReopenHistoryWithoutDuplicates",
                      "testCLICreateAndUpstreamButtonsOpenDistinctSheets",
                      "testCLIChatLongHistoryKeepsComposerAndNavigationUsable")
         if any(part.endswith(cli_cases) for part in command):

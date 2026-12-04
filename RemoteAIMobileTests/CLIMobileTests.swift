@@ -1,16 +1,43 @@
 import XCTest
+import SwiftUI
+import UIKit
 @testable import RemoteAIMobile
 
 final class CLIMobileTests: XCTestCase {
-    func testWorkbenchSelectsOneCurrentCloudSessionAndNeverDefaultsToHistory() {
-        let now = Date()
-        var rows = (0..<846).map { index in
-            SessionDescriptor(id: "old-\(index)", instanceId: "cloudcode.remoteai", title: "old", state: .idle, updatedAt: now, cliMetadata: ["sessionScope": .string("history")])
-        }
-        rows.append(SessionDescriptor(id: "current", instanceId: "cloudcode.remoteai", title: "current", state: .idle, updatedAt: now.addingTimeInterval(-100), cliMetadata: ["controlMode": .string("managed")]))
-        rows.append(SessionDescriptor(id: "other", instanceId: "codex.remoteai", title: "other", state: .idle, updatedAt: now, cliMetadata: ["controlMode": .string("managed")]))
-        XCTAssertEqual(CLIWorkbenchPolicy.focus(rows, preferred: "old-2", instanceIDs: ["cloudcode.remoteai"])?.id, "current")
-        XCTAssertNil(CLIWorkbenchPolicy.focus(Array(rows.prefix(846)), preferred: nil, instanceIDs: ["cloudcode.remoteai"]))
+    func testToolBurstDoesNotEvictConversationFromVisibleWindow() {
+        let user = ChatMessage(id: "u", sessionId: "s", sequence: 1, role: .user, kind: .text, text: "补充指令", createdAt: Date())
+        let tools = (0..<200).map { ChatMessage(id: "cli-tool-\($0)", sessionId: "s", sequence: Int64($0 + 2), role: .tool, kind: .text, text: "{native tool JSON}", createdAt: Date()) }
+        let rows = [user] + tools
+        XCTAssertEqual(Array(CLIConversationFormatter.transcriptRows(rows, includeTools: false).suffix(80)).map(\.id), ["u"])
+        XCTAssertEqual(CLIConversationFormatter.transcriptRows(rows, includeTools: true), rows)
+    }
+
+    @MainActor
+    func testDismissKeyboardCommitsCompositionAndPreservesDraftWithoutSending() {
+        var draft = ""
+        var submissions = 0
+        let input = CLIComposerInput(text: Binding(get: { draft }, set: { draft = $0 }), submit: { submissions += 1 })
+        let coordinator = input.makeCoordinator()
+        let textView = UITextView()
+        let controller = UIViewController()
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.addSubview(textView)
+        textView.delegate = coordinator
+        coordinator.textView = textView
+        textView.becomeFirstResponder()
+        textView.text = "运行中补充："
+        textView.selectedRange = NSRange(location: textView.text.utf16.count, length: 0)
+        textView.setMarkedText("保留草稿", selectedRange: NSRange(location: 4, length: 0))
+        coordinator.dismissKeyboard()
+        XCTAssertFalse(textView.isFirstResponder)
+        XCTAssertNil(textView.markedTextRange)
+        XCTAssertEqual(draft, "运行中补充：保留草稿")
+        XCTAssertEqual(submissions, 0)
+        textView.becomeFirstResponder()
+        XCTAssertEqual(textView.text, draft)
     }
 
     func testFreshPushSuppressesStatusPollAndQuietGapRequiresLightStatusOnly() {
@@ -22,7 +49,7 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
-    func testWorkbenchBootstrapBoundsHistoryAndRememberedFocusNeedsNoDirectoryReload() async throws {
+    func testHomeRefreshListsBothCLIsWithoutAutoFocusOrHistoryFetch() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = WorkbenchProbeTransport()
         try await transport.connect()
@@ -31,18 +58,22 @@ final class CLIMobileTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: key)
         defer { UserDefaults.standard.removeObject(forKey: key) }
         store.machine.state = .online
-        store.runtimes = [RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id, kind: .cloudcode, name: "Cloud Code")]
+        store.runtimes = [RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id, kind: .cloudcode, name: "Cloud Code"),
+                          RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")]
+        // Remembered focus must never bypass discovery of other running CLIs.
+        UserDefaults.standard.set("cloud-workbench", forKey: key)
         await store.refreshCLIWorkbench()
-        XCTAssertEqual(store.focusedCLISessionId, "cloud-workbench")
-        XCTAssertEqual(store.sessions.count, 1)
+        XCTAssertNil(store.focusedCLISessionId)
+        XCTAssertTrue(store.sessions.contains { $0.id == "cloud-workbench" })
+        XCTAssertTrue(store.sessions.contains { $0.id == "native-cli" })
+        XCTAssertFalse(store.sessions.contains { $0.id.hasPrefix("cloud-history-") })
         let lists = await transport.commands.filter { $0.action == "listSessions" }
-        XCTAssertEqual(lists.count, 1)
-        XCTAssertEqual(lists.first?.payload["limit"]?.intValue, 1)
-        XCTAssertEqual(lists.first?.payload["liveOnly"]?.boolValue, true)
+        XCTAssertEqual(Set(lists.map(\.runtimeId)), ["runtime.cloudcode", "runtime.codex"])
+        XCTAssertTrue(lists.allSatisfy { $0.payload["limit"]?.intValue == 50 && $0.payload["liveOnly"]?.boolValue == true })
         await store.refreshCLIWorkbench()
         let after = await transport.commands
-        XCTAssertEqual(after.filter { $0.action == "listSessions" }.count, 1)
-        XCTAssertTrue(after.contains { $0.action == "getSessionStatus" && $0.sessionId == "cloud-workbench" })
+        XCTAssertEqual(after.filter { $0.action == "listSessions" }.count, lists.count * 2)
+        XCTAssertFalse(after.contains { $0.action == "getSessionStatus" || $0.action == "getHistory" })
         XCTAssertFalse(after.contains { ["sendMessage", "createSession", "listCLIUpstreams"].contains($0.action) })
         await store.suspend()
     }

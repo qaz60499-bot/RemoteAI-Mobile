@@ -94,8 +94,8 @@ actor MockTransport: Transport {
         ]
         if cliMobile {
             sessions.append(ServerSession(sessionId: "cloud-workbench", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.remoteai", externalId: nil, title: "CloudCode 当前任务", canonicalUrl: nil, status: "idle", metadata: [
-                "cliMobile": .bool(true), "controlMode": .string("managed"), "cliState": .string("completed"),
-                "processAlive": .bool(true), "lastObservedAt": .string(RemoteAIDate.string(now)), "cwd": .string("D:\\CLI-Test")
+                "cliMobile": .bool(true), "controlMode": .string("managed"), "cliState": .string(ProcessInfo.processInfo.environment["REMOTEAI_UI_CLI_LONG"] == "1" ? "running" : "completed"),
+                "pid": .number(1235), "processAlive": .bool(true), "lastObservedAt": .string(RemoteAIDate.string(now)), "cwd": .string("D:\\CLI-Test")
             ], createdAt: now, updatedAt: now, lastVisited: now))
             history["cloud-workbench"] = [ServerMessage(messageId: "cloud-progress", sessionId: "cloud-workbench", role: "assistant", content: "当前任务进度已同步", externalId: nil, createdAt: now)]
             if ProcessInfo.processInfo.environment["REMOTEAI_UI_CLI_LONG"] == "1" {

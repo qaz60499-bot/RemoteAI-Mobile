@@ -2075,39 +2075,44 @@ final class WorkspaceStore: ObservableObject {
     func refreshCLIWorkbench() async {
         guard machine.state == .online else { return }
         let generation = lifecycleGeneration
-        let remembered = UserDefaults.standard.string(forKey: "remoteai.focusedCLI.\(machine.id)")
-        if let id = remembered, let session = sessions.first(where: { $0.id == id }),
-           let instance = instances.first(where: { $0.id == session.instanceId }),
-           let runtime = runtimes.first(where: { $0.id == instance.runtimeId }),
-           runtime.kind == .cloudcode || runtime.kind == .codex {
-            focusCLISession(id)
-            _ = await cliAction(runtime: runtime, instance: instance, sessionId: id, action: "getSessionStatus")
-            return
-        }
-        guard let runtime = runtimes.first(where: { $0.kind == .cloudcode }) else { return }
-        await refreshRuntime(runtime)
-        for instance in instances.filter({ $0.runtimeId == runtime.id && CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }) {
+        let activeTransport = transport
+        let activeMachineId = machine.id
+        for runtime in runtimes.filter({ $0.kind == .cloudcode || $0.kind == .codex }) {
             guard !Task.isCancelled, generation == lifecycleGeneration else { return }
-            let revision = sessionRevisions[instance.id, default: 0]
-            do {
-                let rows = try await transport.listSessions(machineId: machine.id, runtimeId: runtime.id, instanceId: instance.id, limit: 1, liveOnly: true)
-                guard generation == lifecycleGeneration, revision == sessionRevisions[instance.id, default: 0], !isSuspended else { return }
-                for row in rows {
-                    guard row.instanceId == instance.id else { continue }
-                    var row = row
-                    if let current = cliStatus[row.id], Self.cliObservationDate(current) > Self.cliObservationDate(row.cliMetadata ?? [:]) {
-                        row.cliMetadata = current
+            await refreshRuntime(runtime)
+            for instance in instances.filter({ $0.runtimeId == runtime.id && CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }) {
+                guard !Task.isCancelled, generation == lifecycleGeneration else { return }
+                guard sessionRefreshes.insert(instance.id).inserted else { continue }
+                defer { sessionRefreshes.remove(instance.id) }
+                let revision = sessionRevisions[instance.id, default: 0]
+                do {
+                    // Home is a live directory. Keep history in its existing pages,
+                    // and never select or resume a session merely by opening home.
+                    let rows = try await activeTransport.listSessions(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, limit: 50, liveOnly: true)
+                    guard !Task.isCancelled, generation == lifecycleGeneration,
+                          transport === activeTransport, machine.id == activeMachineId,
+                          revision == sessionRevisions[instance.id, default: 0],
+                          machine.state == .online, !isSuspended else { return }
+                    var changed = false
+                    for row in rows where row.instanceId == instance.id {
+                        var row = row
+                        if let current = cliStatus[row.id], Self.cliObservationDate(current) > Self.cliObservationDate(row.cliMetadata ?? [:]) {
+                            row.cliMetadata = current
+                        }
+                        if let index = sessions.firstIndex(where: { $0.id == row.id }) {
+                            if sessions[index] != row { sessions[index] = row; changed = true }
+                        } else { sessions.append(row); changed = true }
+                        if let metadata = row.cliMetadata, cliStatus[row.id] != metadata {
+                            await syncCLIStatusMetadata(metadata, for: row.id)
+                        }
                     }
-                    sessions.removeAll { $0.id == row.id }
-                    sessions.append(row)
-                    if let metadata = row.cliMetadata { await syncCLIStatusMetadata(metadata, for: row.id) }
+                    if changed { await persistMetadata() }
+                } catch {
+                    guard !Task.isCancelled, generation == lifecycleGeneration else { return }
+                    errors["runtime.\(runtime.id)"] = error.localizedDescription
                 }
-            } catch { errors["runtime.\(runtime.id)"] = error.localizedDescription }
+            }
         }
-        if let chosen = CLIWorkbenchPolicy.focus(sessions, preferred: remembered, instanceIDs: Set(instances.filter { $0.runtimeId == runtime.id }.map(\.id))) {
-            focusCLISession(chosen.id)
-        }
-        await persistMetadata()
     }
 
     func refreshSessions(runtime: RuntimeDescriptor, instance: InstanceDescriptor) async {

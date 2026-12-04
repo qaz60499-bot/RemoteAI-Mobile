@@ -19,16 +19,6 @@ struct CLIAccount: Codable, Identifiable, Hashable {
 }
 
 enum CLIWorkbenchPolicy {
-    static func focus(_ sessions: [SessionDescriptor], preferred: String?, instanceIDs: Set<String>) -> SessionDescriptor? {
-        let candidates = sessions.filter { instanceIDs.contains($0.instanceId) && $0.cliMetadata?["sessionScope"]?.stringValue != "history"
-            && ($0.cliMetadata?["controlMode"]?.stringValue == "managed" || $0.cliMetadata?["processAlive"]?.boolValue == true) }
-        if let preferred, let exact = candidates.first(where: { $0.id == preferred }) { return exact }
-        return candidates.sorted {
-            let left = $0.cliMetadata?["processAlive"]?.boolValue == true
-            let right = $1.cliMetadata?["processAlive"]?.boolValue == true
-            return left != right ? left : $0.updatedAt > $1.updatedAt
-        }.first
-    }
     static func needsStatusSync(lastObservedAt: Date?, lastRequestedAt: Date? = nil, now: Date = Date()) -> Bool {
         // Renew the Windows five-minute interest lease even during fresh push.
         if let lastRequestedAt, now.timeIntervalSince(lastRequestedAt) >= 180 { return true }
@@ -215,6 +205,12 @@ enum CLIConversationFormatter {
             case .toolGroup(let id, _): return id
             }
         }
+    }
+
+    // Filter before selecting the visible window or decoding native tool JSON.
+    // A burst of tool events must not evict the user's message and reply.
+    static func transcriptRows(_ rows: [ChatMessage], includeTools: Bool) -> [ChatMessage] {
+        includeTools ? rows : rows.filter { $0.role != .tool && $0.kind != .toolEvent }
     }
 
     static func groupMessages(_ rows: [ChatMessage], search: String, showTechnicalLogs: Bool) -> [DisplayEntry] {
@@ -1337,6 +1333,14 @@ struct CLIComposerInput: UIViewRepresentable {
         view.returnKeyType = .send
         view.accessibilityLabel = "发送到当前会话"
         view.accessibilityIdentifier = "CLIMessageComposer"
+        context.coordinator.textView = view
+        let toolbar = UIToolbar()
+        let dismiss = UIBarButtonItem(title: "收起键盘", style: .done,
+                                      target: context.coordinator, action: #selector(Coordinator.dismissKeyboard))
+        dismiss.accessibilityIdentifier = "CLIDismissKeyboard"
+        toolbar.items = [UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil), dismiss]
+        toolbar.sizeToFit()
+        view.inputAccessoryView = toolbar
         return view
     }
 
@@ -1350,7 +1354,16 @@ struct CLIComposerInput: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var input: CLIComposerInput
+        weak var textView: UITextView?
         init(input: CLIComposerInput) { self.input = input }
+
+        @objc func dismissKeyboard() {
+            guard let textView else { return }
+            // Commit an IME composition without submitting or discarding the draft.
+            textView.unmarkText()
+            input.text = textView.text
+            textView.resignFirstResponder()
+        }
 
         func textViewDidChange(_ textView: UITextView) { input.text = textView.text }
 
@@ -1462,9 +1475,12 @@ struct CLIConversationView: View {
         let metadata = CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
         return CLISessionDirectory.isInactiveFailure(metadata) ? [] : combinedErrors.filter { !$0.recovered }
     }
+    private var transcriptRows: [ChatMessage] {
+        CLIConversationFormatter.transcriptRows(store.messagesBySession[session.id] ?? [],
+            includeTools: showTechnicalLogs || !search.isEmpty)
+    }
     private var rawMessages: [ChatMessage] {
-        let allRows = store.messagesBySession[session.id] ?? []
-        let rows = search.isEmpty ? Array(allRows.suffix(visibleMessageLimit)) : allRows
+        let rows = search.isEmpty ? Array(transcriptRows.suffix(visibleMessageLimit)) : transcriptRows
         let canonicalTools = Set(rows.filter { $0.id.hasPrefix("cli-tool-") }.map { "tool-\(session.id)-\($0.id)" })
         return rows.filter { !canonicalTools.contains($0.id) }.map { row in
             if row.role == .tool, row.id.hasPrefix("cli-tool-"), row.kind != .toolEvent {
@@ -1473,11 +1489,9 @@ struct CLIConversationView: View {
             return row
         }
     }
-    private var displayEntries: [CLIConversationFormatter.DisplayEntry] {
-        CLIConversationFormatter.groupMessages(rawMessages, search: search, showTechnicalLogs: showTechnicalLogs)
-    }
     var body: some View {
-        let entries = displayEntries
+        let rows = rawMessages
+        let entries = CLIConversationFormatter.groupMessages(rows, search: search, showTechnicalLogs: showTechnicalLogs)
         let errorRecords = combinedErrors
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
@@ -1488,85 +1502,7 @@ struct CLIConversationView: View {
                     Text(controllable ? "可控制" : nativeSendable ? "可发送 · 原进程" : "只读")
                         .foregroundColor(sendable ? .blue : .secondary)
                 }.font(.caption)
-                HStack {
-                    Button("会话详情") { showConversationDetails.toggle() }
-                    Spacer()
-                    if !errorRecords.isEmpty {
-                        Button("错误记录（\(errorRecords.count)）") { showErrorSheet = true }
-                            .foregroundColor(activeErrors.isEmpty ? .secondary : .red)
-                    }
-                    Button("发送记录") { showSendRecords = true }
-                        .accessibilityIdentifier("CLISendRecords")
-                }.font(.caption)
-                if showConversationDetails {
-                ScrollView {
-                VStack(alignment: .leading, spacing: 5) {
-                Text("连接：\(connectionInfo.label)（\(connectionInfo.detail)）")
-                    .font(.caption).foregroundColor(connectionInfo.isOnline ? .green : .orange)
-                HStack(spacing: 6) {
-                    Text("任务：\(CLIStateLabel.taskText(cliState))")
-                        .font(.subheadline).fontWeight(.semibold)
-                    if let stage = snapshot["progressStage"]?.stringValue, !stage.isEmpty {
-                        Text("· \(stage)").font(.caption).foregroundColor(.secondary)
-                    }
-                }
-                Text("同步：\(syncInfo.label)（\(syncInfo.code)）")
-                    .font(.caption).foregroundColor(syncInfo.isWarning ? .orange : .secondary)
-                if let progressTime = CLIConversationFormatter.readableISOTime(snapshot["lastProgressAt"]?.stringValue) {
-                    Text("最新输出时间：\(progressTime)").font(.caption2).foregroundColor(.secondary)
-                }
-                if let observedTime = CLIConversationFormatter.readableISOTime(snapshot["lastObservedAt"]?.stringValue) {
-                    Text(isStale ? "状态已过期 · 最后更新：\(observedTime)" : "最近观测：\(observedTime)")
-                        .font(.caption2).foregroundColor(isStale ? .orange : .secondary)
-                }
-                Text(snapshot["cwd"]?.stringValue ?? session.workingDirectory ?? "工作目录未知").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
-                Text("模型：\(snapshot["effectiveModel"]?.stringValue ?? snapshot["model"]?.stringValue ?? "待确认") · \(snapshot["upstreamLabel"]?.stringValue ?? snapshot["upstreamHost"]?.stringValue ?? "Windows CLI 配置")").font(.caption2)
-                if let configuration = snapshot["configurationLabel"]?.stringValue {
-                    Text("配置：\(configuration) · 额度：未知").font(.caption2).foregroundColor(.secondary)
-                }
-                if isStale {
-                    Text(snapshot["staleReason"]?.stringValue ?? "观测已过期，等待重新连接；保留已有输出与错误历史。").font(.caption).foregroundColor(.orange)
-                }
-                if !controllable { Text(snapshot["controlReason"]?.stringValue ?? "现有进程未开放安全控制接口。").font(.caption).foregroundColor(.secondary) }
-                if let reason = snapshot["unknownReason"]?.stringValue { Text(reason).font(.caption).foregroundColor(.orange) }
-                if !sendable {
-                    Button(snapshot["interruptedManaged"]?.boolValue == true ? "验证旧进程退出并恢复连接" : "旧进程退出后恢复此会话") {
-                        if snapshot["interruptedManaged"]?.boolValue == true { confirmRecovery = true } else { showNativeRecovery = true }
-                    }.disabled(store.machine.state != .online || recoveryBusy)
-                }
-                Toggle("展开技术日志", isOn: $showTechnicalLogs).font(.caption)
                 if let latestActive = activeErrors.first {
-                    CLIErrorCard(error: latestActive, compact: true)
-                        .onTapGesture { showErrorSheet = true }
-                    if controllable && !active {
-                        Button("选择中转站与模型") { showNextCall = true }
-                            .accessibilityIdentifier("CLIRecoverUpstream")
-                    }
-                }
-                DisclosureGroup("进程详细信息", isExpanded: $showProcessDetails) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        processRow("会话标题", key: "sessionTitle", fallback: session.title)
-                        processRow("原生 Session ID", key: "nativeSessionId", fallback: session.threadId)
-                        processRow("PID", key: "pid")
-                        if snapshot["controllerPid"] != nil { processRow("控制入口 PID", key: "controllerPid") }
-                        processRow("进程启动时间", key: "processStartedAt")
-                        processRow("可执行文件", key: "executable")
-                        processRow("父进程 PID", key: "parentPid")
-                        processRow("父进程名称", key: "parentName")
-                        processRow("所有者", key: "owner")
-                        processRow("工作目录", key: "cwd", fallback: session.workingDirectory)
-                        processRow("最近进度时间", key: "lastProgressAt")
-                        processRow("最近观测时间", key: "lastObservedAt")
-                        HStack { Text("观测是否过期"); Spacer(); Text(staleDescription).multilineTextAlignment(.trailing) }
-                        processRow("控制原因", key: "controlReason")
-                        Text("这些值来自 Windows 最近一次 CLI 观测；PID 本身不能证明进程仍在运行。")
-                            .font(.caption2).foregroundColor(.secondary)
-                    }.font(.caption)
-                }
-                }
-                }.frame(maxHeight: 220)
-                }
-                if !showConversationDetails, let latestActive = activeErrors.first {
                     Button { showErrorSheet = true } label: {
                         Label(latestActive.message, systemImage: "exclamationmark.triangle")
                             .font(.caption).lineLimit(2).foregroundColor(.red)
@@ -1575,11 +1511,11 @@ struct CLIConversationView: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 8)
             ScrollViewReader { proxy in
             List {
-                if rawMessages.count < (store.messagesBySession[session.id]?.count ?? 0) || store.hasMoreBySession[session.id] != false {
+                if rows.count < transcriptRows.count || store.hasMoreBySession[session.id] != false {
                     Button("加载更早记录") {
                         followsLatest = false
                         visibleMessageLimit += 80
-                        if visibleMessageLimit > (store.messagesBySession[session.id]?.count ?? 0) { Task { await store.loadOlder(session.id) } }
+                        if visibleMessageLimit > transcriptRows.count { Task { await store.loadOlder(session.id) } }
                     }
                 }
                 ForEach(entries) { entry in
@@ -1665,16 +1601,9 @@ struct CLIConversationView: View {
                     }
                 }
             }
-            if let receipt = store.cliReceipts[session.id] { Text(receipt).font(.caption).padding(6) }
-            if let error = store.errors[session.id] { Text(CLIErrorRecord.redactSensitiveText(error)).font(.caption).foregroundColor(.red).padding(6) }
-            if let record = store.cliSendRecords[session.id]?.last,
-               !(store.messagesBySession[session.id] ?? []).contains(where: { $0.id.caseInsensitiveCompare(record.id.uuidString) == .orderedSame }) {
-                Button { showSendRecords = true } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("你发送的内容：\(record.text)").lineLimit(2)
-                        Text(record.label).foregroundColor(.secondary)
-                    }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
-                }.buttonStyle(.plain).padding(.horizontal).padding(.vertical, 4)
+            if let error = store.errors[session.id] {
+                Text(CLIErrorRecord.redactSensitiveText(error)).font(.caption)
+                    .foregroundColor(.red).lineLimit(2).padding(6)
             }
             if sendable {
                 CLIConversationComposer(runtime: runtime, instance: instance, session: session,
@@ -1709,6 +1638,14 @@ struct CLIConversationView: View {
         .toolbar {
             Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
             Menu("会话") {
+                Button("会话详情") { showConversationDetails = true }
+                    .accessibilityIdentifier("CLIConversationDetails")
+                Button("发送记录") { showSendRecords = true }
+                    .accessibilityIdentifier("CLISendRecords")
+                if !errorRecords.isEmpty {
+                    Button("错误记录（\(errorRecords.count)）") { showErrorSheet = true }
+                }
+                Toggle("显示技术日志", isOn: $showTechnicalLogs)
                 NavigationLink("切换对话", destination: CLIRuntimeView(runtime: runtime))
                 Button("处理故障") { showComputerRecovery = true }
                 if controllable && !active { Button("模型与中转站") { showNextCall = true } }
@@ -1750,6 +1687,7 @@ struct CLIConversationView: View {
             }
         }
         .sheet(isPresented: $showNextCall) { CLINextCallView(runtime: runtime, instance: instance, session: session).environmentObject(store) }
+        .sheet(isPresented: $showConversationDetails) { conversationDetails }
         .sheet(isPresented: $showSendRecords) {
             CLISendRecordsView(sessionId: session.id).environmentObject(store)
         }
@@ -1785,6 +1723,64 @@ struct CLIConversationView: View {
             }
         }
     }
+    private var conversationDetails: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                Text("连接：\(connectionInfo.label)（\(connectionInfo.detail)）")
+                    .font(.caption).foregroundColor(connectionInfo.isOnline ? .green : .orange)
+                HStack(spacing: 6) {
+                    Text("任务：\(CLIStateLabel.taskText(cliState))")
+                        .font(.subheadline).fontWeight(.semibold)
+                    if let stage = snapshot["progressStage"]?.stringValue, !stage.isEmpty {
+                        Text("· \(stage)").font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                Text("同步：\(syncInfo.label)（\(syncInfo.code)）")
+                    .font(.caption).foregroundColor(syncInfo.isWarning ? .orange : .secondary)
+                if let progressTime = CLIConversationFormatter.readableISOTime(snapshot["lastProgressAt"]?.stringValue) {
+                    Text("最新输出时间：\(progressTime)").font(.caption2).foregroundColor(.secondary)
+                }
+                if let observedTime = CLIConversationFormatter.readableISOTime(snapshot["lastObservedAt"]?.stringValue) {
+                    Text(isStale ? "状态已过期 · 最后更新：\(observedTime)" : "最近观测：\(observedTime)")
+                        .font(.caption2).foregroundColor(isStale ? .orange : .secondary)
+                }
+                Text(snapshot["cwd"]?.stringValue ?? session.workingDirectory ?? "工作目录未知").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+                Text("模型：\(snapshot["effectiveModel"]?.stringValue ?? snapshot["model"]?.stringValue ?? "待确认") · \(snapshot["upstreamLabel"]?.stringValue ?? snapshot["upstreamHost"]?.stringValue ?? "Windows CLI 配置")").font(.caption2)
+                if let configuration = snapshot["configurationLabel"]?.stringValue {
+                    Text("配置：\(configuration) · 额度：未知").font(.caption2).foregroundColor(.secondary)
+                }
+                if isStale {
+                    Text(snapshot["staleReason"]?.stringValue ?? "观测已过期，等待重新连接；保留已有输出与错误历史。").font(.caption).foregroundColor(.orange)
+                }
+                if !controllable { Text(snapshot["controlReason"]?.stringValue ?? "现有进程未开放安全控制接口。").font(.caption).foregroundColor(.secondary) }
+                if let reason = snapshot["unknownReason"]?.stringValue { Text(reason).font(.caption).foregroundColor(.orange) }
+                DisclosureGroup("进程详细信息", isExpanded: $showProcessDetails) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        processRow("会话标题", key: "sessionTitle", fallback: session.title)
+                        processRow("原生 Session ID", key: "nativeSessionId", fallback: session.threadId)
+                        processRow("PID", key: "pid")
+                        if snapshot["controllerPid"] != nil { processRow("控制入口 PID", key: "controllerPid") }
+                        processRow("进程启动时间", key: "processStartedAt")
+                        processRow("可执行文件", key: "executable")
+                        processRow("父进程 PID", key: "parentPid")
+                        processRow("父进程名称", key: "parentName")
+                        processRow("所有者", key: "owner")
+                        processRow("工作目录", key: "cwd", fallback: session.workingDirectory)
+                        processRow("最近进度时间", key: "lastProgressAt")
+                        processRow("最近观测时间", key: "lastObservedAt")
+                        HStack { Text("观测是否过期"); Spacer(); Text(staleDescription).multilineTextAlignment(.trailing) }
+                        processRow("控制原因", key: "controlReason")
+                        Text("这些值来自 Windows 最近一次 CLI 观测；PID 本身不能证明进程仍在运行。")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }.font(.caption)
+                }
+                }.padding()
+            }.navigationTitle("会话详情").navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("完成") { showConversationDetails = false } }
+        }
+    }
+
     private func stopTask() {
         guard controllable, online, !busy, !stopping else { return }
         stopping = true

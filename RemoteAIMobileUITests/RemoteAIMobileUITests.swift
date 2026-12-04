@@ -27,17 +27,27 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Codex"].exists)
     }
 
-    func testSingleCloudWorkbenchKeeps846HistoriesOffHome() throws {
+    func testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
-        XCTAssertTrue(app.textViews["CLIMessageComposer"].waitForExistence(timeout: 15))
-        XCTAssertTrue(app.staticTexts["当前任务进度已同步"].waitForExistence(timeout: 5))
+        let home = app.navigationBars["Remote AI"]
+        XCTAssertTrue(home.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.textViews["CLIMessageComposer"].exists)
         XCTAssertFalse(app.staticTexts["历史任务 0"].exists)
-        XCTAssertFalse(app.staticTexts["Web"].exists)
-        XCTAssertFalse(app.staticTexts["Codex CLI"].exists)
-        openMore(app)
-        XCTAssertTrue(app.staticTexts["Codex CLI"].waitForExistence(timeout: 5))
+        let cloud = app.buttons["cli-home-cloud-workbench"]
+        XCTAssertTrue(cloud.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["cli-home-native-cli"].exists)
+        cloud.tap()
+        XCTAssertTrue(app.textViews["CLIMessageComposer"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["当前任务进度已同步"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons["Remote AI"].tap()
+        XCTAssertTrue(home.waitForExistence(timeout: 5))
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(home.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.textViews["CLIMessageComposer"].exists)
+        XCTAssertTrue(cloud.waitForExistence(timeout: 10))
     }
 
     func testCLIChatLongHistoryKeepsComposerAndNavigationUsable() throws {
@@ -45,8 +55,11 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launchEnvironment["REMOTEAI_UI_CLI_LONG"] = "1"
         app.launch()
+        let row = app.buttons["cli-home-cloud-workbench"]
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
         let composer = app.textViews["CLIMessageComposer"]
-        XCTAssertTrue(composer.waitForExistence(timeout: 15))
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["CLIVoiceInput"].isHittable)
         XCTAssertFalse(app.staticTexts["进程详细信息"].exists)
         let fullText = app.buttons["查看全文"].firstMatch
@@ -55,16 +68,30 @@ final class RemoteAIMobileUITests: XCTestCase {
         composer.tap()
         composer.typeText("draft-correction")
         XCTAssertEqual(composer.value as? String, "draft-correction")
+        XCTAssertEqual(app.buttons["CLISendInstruction"].label, "追加指令")
         XCTAssertTrue(app.buttons["CLISendInstruction"].isEnabled)
-        // Navigate without submitting the draft. Tool details must not trap the user.
-        openMore(app)
-        XCTAssertTrue(app.staticTexts["Codex CLI"].waitForExistence(timeout: 5))
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        let dismissKeyboard = app.buttons["CLIDismissKeyboard"]
+        XCTAssertTrue(dismissKeyboard.isHittable)
+        dismissKeyboard.tap()
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: app.keyboards.firstMatch)
+        waitForExpectations(timeout: 5)
+        XCTAssertEqual(composer.value as? String, "draft-correction")
+        composer.tap()
+        composer.typeText("-continued")
+        XCTAssertEqual(composer.value as? String, "draft-correction-continued")
+        dismissKeyboard.tap()
+        app.buttons["会话"].tap()
+        app.buttons["CLIConversationDetails"].tap()
+        XCTAssertTrue(app.navigationBars["会话详情"].waitForExistence(timeout: 5))
+        app.buttons["完成"].tap()
+        XCTAssertEqual(composer.value as? String, "draft-correction-continued")
+        XCTAssertTrue(fullText.isHittable)
         let screenshot = XCTAttachment(screenshot: app.screenshot())
-        screenshot.name = "CLI long history with compact header and voice input"
+        screenshot.name = "CLI long history after dismissing keyboard with draft preserved"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+        app.navigationBars.buttons["Remote AI"].tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
     }
 
     func testCLICreateAndUpstreamButtonsOpenDistinctSheets() throws {

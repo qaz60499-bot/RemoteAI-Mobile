@@ -27,60 +27,76 @@ struct RootView: View {
     @EnvironmentObject var store: WorkspaceStore
     @Environment(\.scenePhase) private var scenePhase
     @State private var visible = false
-    @State private var displayedSessionId: String?
     @State private var showingPair = false
-    @State private var showingCreate = false
-    private var focused: SessionDescriptor? { store.sessions.first { $0.id == displayedSessionId } }
-    private var cloud: RuntimeDescriptor? { store.runtimes.first { $0.kind == .cloudcode } }
-    private var managed: InstanceDescriptor? { store.instances.first { $0.id == "cloudcode.remoteai" } }
+    private var cliRuntimes: [RuntimeDescriptor] {
+        store.runtimes.filter { $0.kind == .cloudcode || $0.kind == .codex }
+    }
+    private var currentCLISessions: [SessionDescriptor] {
+        let runtimeIDs = Set(cliRuntimes.map(\.id))
+        let instanceIDs = Set(store.instances.filter { runtimeIDs.contains($0.runtimeId) }.map(\.id))
+        return CLISessionDirectory.ordered(store.sessions.filter {
+            instanceIDs.contains($0.instanceId) && CLISessionDirectory.section(
+                CLISessionDirectory.latestMetadata($0.cliMetadata ?? [:], cached: store.cliStatus[$0.id])) == .current
+        }, category: .current)
+    }
     var body: some View {
         NavigationView {
-            Group {
-                if let session = focused,
-                   let instance = store.instances.first(where: { $0.id == session.instanceId }),
-                   let runtime = store.runtimes.first(where: { $0.id == instance.runtimeId }) {
-                    CLIConversationView(runtime: runtime, instance: instance, session: session).id(session.id)
-                } else {
-                    List {
-                        Section("CloudCode 工作台") {
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "desktopcomputer").font(.title2)
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(store.machine.name).font(.headline)
                             StatusLabel(text: store.displayedMachineState.rawValue, active: store.displayedMachineState == .online)
-                            Text("专注一个会话，接收进度、处理问题、发送调整指令。")
-                            if store.isPaired {
-                                Button("新建 CloudCode 会话") { showingCreate = true }
-                                    .disabled(managed == nil || store.machine.state != .online)
-                                Text("也可从“更多”选择已有会话。历史与其他工具按需打开。")
-                                    .font(.caption).foregroundColor(.secondary)
-                            } else {
-                                Button("配对 Windows") { showingPair = true }
-                            }
                         }
-                    }.navigationTitle("CloudCode")
+                    }.padding(.vertical, 6)
+                    if !store.isPaired { Button("配对 Windows") { showingPair = true } }
+                }
+                Section("当前电脑 CLI") {
+                    ForEach(currentCLISessions) { session in
+                        if let instance = store.instances.first(where: { $0.id == session.instanceId }),
+                           let runtime = cliRuntimes.first(where: { $0.id == instance.runtimeId }) {
+                            NavigationLink(destination: CLIConversationView(runtime: runtime, instance: instance, session: session)) {
+                                CLISessionRowView(session: session, store: store)
+                            }.accessibilityIdentifier("cli-home-\(session.id)")
+                        }
+                    }
+                    if currentCLISessions.isEmpty {
+                        Text("暂未发现运行中的 CLI，可下拉刷新或查看历史会话。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                }
+                Section("会话与模型") {
+                    ForEach(cliRuntimes) { runtime in
+                        NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
+                            Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
+                        }
+                    }
+                }
+                if store.displayedMachineState != .online && store.isPaired {
+                    Section {
+                        Text("电脑连接恢复前，可以查看已缓存的会话。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
                 }
             }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Remote AI")
+            .accessibilityIdentifier("CLIHome")
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     NavigationLink(destination: CLIWorkspaceMoreView()) { Label("更多", systemImage: "square.grid.2x2") }
                         .accessibilityIdentifier("CLIWorkspaceMore")
                 }
             }
-            .onAppear { visible = true; displayedSessionId = store.focusedCLISessionId }
+            .onAppear { visible = true }
             .onDisappear { visible = false }
-            .onChange(of: store.focusedCLISessionId) { id in
-                // A conversation opened through More remembers the next home
-                // focus without replacing the root of its active navigation.
-                // Replacing that root cancels the destination's history task.
-                if visible { displayedSessionId = id }
-            }
-            .task(id: "\(visible && scenePhase == .active && store.machine.state == .online)-\(cloud?.id ?? "")") {
+            .task(id: "\(visible && scenePhase == .active && store.machine.state == .online)-\(cliRuntimes.map(\.id).joined(separator: ","))") {
                 guard visible && scenePhase == .active && store.machine.state == .online else { return }
                 await store.refreshCLIWorkbench()
             }
             .refreshable { await store.refreshCLIWorkbench() }
             .sheet(isPresented: $showingPair) { PairingView().environmentObject(store) }
-            .sheet(isPresented: $showingCreate) {
-                if let cloud, let managed { CLICreateView(runtime: cloud, instance: managed).environmentObject(store) }
-            }
         }.navigationViewStyle(.stack)
     }
 }
