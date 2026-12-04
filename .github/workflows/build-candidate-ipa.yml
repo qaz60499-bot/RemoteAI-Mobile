@@ -135,9 +135,9 @@ jobs:
           import subprocess, sys
           command = ["xcrun", "simctl", *sys.argv[1:]]
           try:
-              result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+              result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
           except subprocess.TimeoutExpired:
-              print("CoreSimulator command timed out after 45 seconds: " + " ".join(command), file=sys.stderr)
+              print("CoreSimulator command timed out after 120 seconds: " + " ".join(command), file=sys.stderr)
               raise SystemExit(124)
           if result.stderr:
               print(result.stderr.rstrip(), file=sys.stderr)
