@@ -1375,7 +1375,11 @@ struct CLIComposerInput: UIViewRepresentable {
             #if DEBUG
             guard ProcessInfo.processInfo.environment["REMOTEAI_UI_COMPOSER_TRACE"] == "1" else { return }
             // Test-only boundary evidence. Never record the user's text.
-            print("CLI_INPUT_TRACE event=\(event) view=\(textView.text.utf16.count) binding=\(input.text.utf16.count) marked=\(textView.markedTextRange != nil) replacement=\(replacementLength)")
+            DiagnosticsLog.shared.record("cli_input_trace", fields: [
+                "boundary": event, "viewLength": String(textView.text.utf16.count),
+                "bindingLength": String(input.text.utf16.count),
+                "marked": String(textView.markedTextRange != nil), "replacementLength": String(replacementLength)
+            ])
             #endif
         }
 
