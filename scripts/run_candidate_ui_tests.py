@@ -61,6 +61,14 @@ def run_test(command, evidence):
         # UI tests, but let the explicit 30k/50k streaming cases cover that startup
         # cost plus their deterministic stream duration.
         timeout = 480 if any("LongStreaming" in part for part in command) else 300
+        # Run 47280811665 spent over four minutes in XCTest startup before
+        # the CLI case began. Keep assertion deadlines intact while allowing
+        # these three CLI cases to cover startup plus their navigation steps.
+        cli_cases = ("testNativeCLISendReplyAndReopenHistoryWithoutDuplicates",
+                     "testCLICreateAndUpstreamButtonsOpenDistinctSheets",
+                     "testCLIChatLongHistoryKeepsComposerAndNavigationUsable")
+        if any(part.endswith(cli_cases) for part in command):
+            timeout = 600
         code = process.wait(timeout=timeout)
         if code:
             raise subprocess.CalledProcessError(code, command)
