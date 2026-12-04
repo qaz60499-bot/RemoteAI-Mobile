@@ -114,7 +114,11 @@ final class RemoteAIMobileUITests: XCTestCase {
         send.tap()
         // The editor clears only after the asynchronous delivery receipt. Start
         // the keyboard animation deadline after acceptance, not after the tap.
-        let inputCleared = NSPredicate(format: "value == %@", "")
+        // UIKit accessibility omits the value attribute for an empty UITextView.
+        // Require the editor to exist so a missing element cannot pass as empty.
+        let inputCleared = NSPredicate { _, _ in
+            composer.exists && (composer.value as? String ?? "").isEmpty
+        }
         expectation(for: inputCleared, evaluatedWith: composer)
         waitForExpectations(timeout: 10)
         let keyboardHidden = NSPredicate(format: "exists == false")
@@ -125,7 +129,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(reply.isHittable)
         XCTAssertEqual(app.staticTexts.matching(identifier: "native-sync-once").count, 1)
         XCTAssertEqual(app.staticTexts.matching(identifier: "原 CLI 回复：native-sync-once").count, 1)
-        XCTAssertEqual(composer.value as? String, "")
+        XCTAssertEqual(composer.value as? String ?? "", "")
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "Native CLI send and synchronized reply"
         screenshot.lifetime = .keepAlways
