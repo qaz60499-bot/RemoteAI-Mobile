@@ -967,6 +967,18 @@ private actor CLIPersistedRejectionTransport: Transport {
 // Targeted regression for the acceptance event observed on the physical phone.
 final class CLIQueueEventTests: XCTestCase {
     @MainActor
+    private func startPaired(_ store: WorkspaceStore, machineId: String) async throws {
+        // A wrapper transport follows the real pairing gate, unlike MockTransport.
+        // Use a unique simulator-only key and remove it after each test.
+        try PairingKeyStore.savePairing(machineId: machineId, sharedKey: Data(repeating: 0x41, count: 32))
+        store.machine = MachineMetadata(id: machineId, name: "Queue regression", state: .connecting)
+        try await store.cache.setLastSequence(1200)
+        let started = await store.start()
+        XCTAssertTrue(started, store.errors["connection"] ?? "Store did not start")
+        XCTAssertEqual(store.machine.state, .online)
+    }
+
+    @MainActor
     private func applyAcceptance(_ id: UUID, sequence: Int64, store: WorkspaceStore, transport: CLIQueueEventTransport) async throws {
         await transport.base.injectEvent(RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: sequence,
             machineId: store.machine.id, runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s",
@@ -985,7 +997,9 @@ final class CLIQueueEventTests: XCTestCase {
             let transport = CLIQueueEventTransport()
             let cache = try SQLiteStore.inMemory()
             let store = WorkspaceStore(transport: transport, cache: cache)
-            await store.start()
+            let machineId = "machine-queue-event-\(UUID().uuidString)"
+            defer { PairingKeyStore.deletePairing(machineId: machineId) }
+            try await startPaired(store, machineId: machineId)
             let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
             let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
             let id = UUID()
@@ -1019,7 +1033,9 @@ final class CLIQueueEventTests: XCTestCase {
     func testAcceptanceDuringReceiptReadCannotBlockSettlementOrReviveLateQueue() async throws {
         let transport = CLIQueueEventTransport()
         let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
-        await store.start()
+        let machineId = "machine-queue-event-\(UUID().uuidString)"
+        defer { PairingKeyStore.deletePairing(machineId: machineId) }
+        try await startPaired(store, machineId: machineId)
         let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
         let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
         let id = UUID()
@@ -1050,7 +1066,9 @@ final class CLIQueueEventTests: XCTestCase {
         let transport = CLIQueueEventTransport()
         let cache = try SQLiteStore.inMemory()
         let store = WorkspaceStore(transport: transport, cache: cache)
-        await store.start()
+        let machineId = "machine-queue-event-\(UUID().uuidString)"
+        defer { PairingKeyStore.deletePairing(machineId: machineId) }
+        try await startPaired(store, machineId: machineId)
         let command = RemoteCommand.make(machineId: store.machine.id, runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", action: "sendMessage", payload: ["text": .string("persisted correction")])
         try await cache.put(command, key: "pending.command.\(store.machine.id).\(command.commandId.uuidString.lowercased())")
         try await applyAcceptance(command.commandId, sequence: 1201, store: store, transport: transport)
