@@ -142,8 +142,8 @@ def main():
         assert len(methods) == len(set(args.only)), "Requested UI test was not discovered"
     # Exercise the workbench history/focus regression first; retain all discovered
     # navigation and long-stream cases and their existing assertions/timeouts.
-    priorities = {"testNativeCLISendReplyAndReopenHistoryWithoutDuplicates": 0,
-                  "testSingleCloudWorkbenchKeeps846HistoriesOffHome": 1}
+    priorities = {"testCLIChatLongHistoryKeepsComposerAndNavigationUsable": 0,
+                  "testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat": 1}
     methods.sort(key=lambda method: (priorities.get(method.rsplit("/", 1)[-1],
                                     2 if "LongStreaming" in method else 3), method))
     # Compile once, outside the per-method simulator launch deadline.

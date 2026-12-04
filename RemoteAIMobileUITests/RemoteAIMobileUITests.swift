@@ -54,6 +54,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launchEnvironment["REMOTEAI_UI_CLI_LONG"] = "1"
+        app.launchEnvironment["REMOTEAI_UI_COMPOSER_TRACE"] = "1"
         app.launch()
         let row = app.buttons["cli-home-cloud-workbench"]
         XCTAssertTrue(row.waitForExistence(timeout: 15))
@@ -67,6 +68,10 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(fullText.isHittable)
         composer.tap()
         composer.typeText("draft-correction")
+        // XCTest snapshots may race queued UIKit keyboard events on a loaded
+        // simulator. Require the entire draft; never accept a truncated prefix.
+        expectation(for: NSPredicate { _, _ in composer.value as? String == "draft-correction" }, evaluatedWith: nil)
+        waitForExpectations(timeout: 10)
         XCTAssertEqual(composer.value as? String, "draft-correction")
         XCTAssertEqual(app.buttons["CLISendInstruction"].label, "追加指令")
         XCTAssertTrue(app.buttons["CLISendInstruction"].isEnabled)
@@ -78,6 +83,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertEqual(composer.value as? String, "draft-correction")
         composer.tap()
         composer.typeText("-continued")
+        expectation(for: NSPredicate { _, _ in composer.value as? String == "draft-correction-continued" }, evaluatedWith: nil)
+        waitForExpectations(timeout: 10)
         XCTAssertEqual(composer.value as? String, "draft-correction-continued")
         dismissKeyboard.tap()
         app.buttons["会话"].tap()

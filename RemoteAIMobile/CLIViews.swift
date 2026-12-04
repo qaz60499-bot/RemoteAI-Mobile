@@ -1347,6 +1347,7 @@ struct CLIComposerInput: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.input = self
         view.isEditable = context.environment.isEnabled
+        context.coordinator.trace("update", view)
         if view.text != text, view.markedTextRange == nil { view.text = text }
     }
 
@@ -1365,9 +1366,21 @@ struct CLIComposerInput: UIViewRepresentable {
             textView.resignFirstResponder()
         }
 
-        func textViewDidChange(_ textView: UITextView) { input.text = textView.text }
+        func textViewDidChange(_ textView: UITextView) {
+            trace("changed", textView)
+            input.text = textView.text
+        }
+
+        func trace(_ event: String, _ textView: UITextView, replacementLength: Int = -1) {
+            #if DEBUG
+            guard ProcessInfo.processInfo.environment["REMOTEAI_UI_COMPOSER_TRACE"] == "1" else { return }
+            // Test-only boundary evidence. Never record the user's text.
+            print("CLI_INPUT_TRACE event=\(event) view=\(textView.text.utf16.count) binding=\(input.text.utf16.count) marked=\(textView.markedTextRange != nil) replacement=\(replacementLength)")
+            #endif
+        }
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            trace("shouldChange", textView, replacementLength: text.utf16.count)
             guard text == "\n", textView.markedTextRange == nil else { return true }
             input.submit()
             return false
