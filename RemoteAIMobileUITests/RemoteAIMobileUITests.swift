@@ -112,6 +112,11 @@ final class RemoteAIMobileUITests: XCTestCase {
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.isEnabled)
         send.tap()
+        // The editor clears only after the asynchronous delivery receipt. Start
+        // the keyboard animation deadline after acceptance, not after the tap.
+        let inputCleared = NSPredicate(format: "value == %@", "")
+        expectation(for: inputCleared, evaluatedWith: composer)
+        waitForExpectations(timeout: 10)
         let keyboardHidden = NSPredicate(format: "exists == false")
         expectation(for: keyboardHidden, evaluatedWith: app.keyboards.firstMatch)
         waitForExpectations(timeout: 5)
