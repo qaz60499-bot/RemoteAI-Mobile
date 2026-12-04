@@ -87,8 +87,19 @@ final class RemoteAIMobileUITests: XCTestCase {
         waitForExpectations(timeout: 10)
         XCTAssertEqual(composer.value as? String, "draft-correction-continued")
         dismissKeyboard.tap()
-        app.buttons["会话"].tap()
-        app.buttons["CLIConversationDetails"].tap()
+        let conversationMenu = app.navigationBars.buttons["会话"]
+        XCTAssertTrue(conversationMenu.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars.firstMatch.frame.contains(conversationMenu.frame))
+        XCTAssertGreaterThan(conversationMenu.frame.width, 0)
+        XCTAssertGreaterThan(conversationMenu.frame.height, 0)
+        // The iOS 18.5 SwiftUI Menu snapshot nests a button inside a button.
+        // XCUIElement.tap() computed {-1, -1} for the visible outer element.
+        // Touch its current label bounds and require the real menu to open.
+        conversationMenu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let conversationDetails = app.buttons["CLIConversationDetails"]
+        XCTAssertTrue(conversationDetails.waitForExistence(timeout: 5))
+        XCTAssertTrue(conversationDetails.isHittable)
+        conversationDetails.tap()
         XCTAssertTrue(app.navigationBars["会话详情"].waitForExistence(timeout: 5))
         app.buttons["完成"].tap()
         XCTAssertEqual(composer.value as? String, "draft-correction-continued")
