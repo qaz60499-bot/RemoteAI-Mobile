@@ -964,6 +964,127 @@ private actor CLIPersistedRejectionTransport: Transport {
     }
 }
 
+// Targeted regression for the acceptance event observed on the physical phone.
+final class CLIQueueEventTests: XCTestCase {
+    @MainActor
+    private func applyAcceptance(_ id: UUID, sequence: Int64, store: WorkspaceStore, transport: CLIQueueEventTransport) async throws {
+        await transport.base.injectEvent(RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: sequence,
+            machineId: store.machine.id, runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s",
+            type: "COMMAND_RESULT", payload: ["commandId": .string(id.uuidString), "ok": .bool(true)], createdAt: Date()), deliverLive: true)
+        for _ in 0..<100 {
+            if (try await store.cache.lastSequence()) >= sequence { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let applied = try await store.cache.lastSequence()
+        XCTAssertGreaterThanOrEqual(applied, sequence)
+    }
+
+    @MainActor
+    func testAcceptanceEventKeepsQueuePendingUntilReceiptAndPersistsSettlement() async throws {
+        for cancelled in [false, true] {
+            let transport = CLIQueueEventTransport()
+            let cache = try SQLiteStore.inMemory()
+            let store = WorkspaceStore(transport: transport, cache: cache)
+            await store.start()
+            let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+            let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+            let id = UUID()
+            let accepted = await store.send(text: "queued correction", runtimeId: runtime.id, instanceId: instance.id, sessionId: "s", commandId: id)
+            XCTAssertTrue(accepted)
+            try await applyAcceptance(id, sequence: 1201, store: store, transport: transport)
+            XCTAssertEqual(store.commandStates[id], .queued)
+            XCTAssertEqual(store.cliSendRecords["s"]?.first?.state, .queued)
+            let pending = try await cache.values(RemoteCommand.self, keyPrefix: "pending.")
+            XCTAssertTrue(pending.contains { $0.commandId == id })
+            await transport.receipts.setOutcome(cancelled: cancelled)
+            _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: "s", action: "getSessionStatus")
+            // A replayed acceptance must also preserve a terminal rejection.
+            try await applyAcceptance(id, sequence: 1202, store: store, transport: transport)
+            XCTAssertEqual(store.commandStates[id], cancelled ? .failed : .completed)
+            XCTAssertFalse(store.cliReceipts["s"]?.contains("尚未执行") == true)
+            let saved = try await cache.get([CLISendRecord].self, key: "cli.sendRecords.\(store.machine.id).s")
+            XCTAssertEqual(saved?.count, 1)
+            XCTAssertEqual(saved?.first?.text, "queued correction")
+            XCTAssertEqual(saved?.first?.state, cancelled ? .failed : .completed)
+            let remaining = try await cache.values(RemoteCommand.self, keyPrefix: "pending.")
+            XCTAssertFalse(remaining.contains { $0.commandId == id })
+            XCTAssertTrue(store.messagesBySession["s", default: []].isEmpty)
+            let actions = await transport.receipts.actions
+            XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+            await store.suspend()
+        }
+    }
+
+    @MainActor
+    func testAcceptanceDuringReceiptReadCannotBlockSettlementOrReviveLateQueue() async throws {
+        let transport = CLIQueueEventTransport()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        await store.start()
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+        let id = UUID()
+        _ = await store.send(text: "one correction", runtimeId: runtime.id, instanceId: instance.id, sessionId: "s", commandId: id)
+        await transport.receipts.delayNextReceipt()
+        let delayed = Task { await store.cliAction(runtime: runtime, instance: instance, sessionId: "s", action: "getSessionStatus") }
+        for _ in 0..<100 {
+            if await transport.receipts.receiptReadPaused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let paused = await transport.receipts.receiptReadPaused
+        XCTAssertTrue(paused)
+        try await applyAcceptance(id, sequence: 1201, store: store, transport: transport)
+        await transport.receipts.setOutcome(cancelled: false)
+        _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: "s", action: "getSessionStatus")
+        await transport.receipts.releaseReceipt()
+        _ = await delayed.value
+        XCTAssertEqual(store.commandStates[id], .completed)
+        XCTAssertEqual(store.cliSendRecords["s"]?.first?.state, .completed)
+        XCTAssertFalse(store.cliReceipts["s"]?.contains("尚未执行") == true)
+        let actions = await transport.receipts.actions
+        XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+        await store.suspend()
+    }
+
+    @MainActor
+    func testAcceptanceBeforeSendRecordsLoadLeavesPersistedCLICommandReconcilable() async throws {
+        let transport = CLIQueueEventTransport()
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        await store.start()
+        let command = RemoteCommand.make(machineId: store.machine.id, runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", action: "sendMessage", payload: ["text": .string("persisted correction")])
+        try await cache.put(command, key: "pending.command.\(store.machine.id).\(command.commandId.uuidString.lowercased())")
+        try await applyAcceptance(command.commandId, sequence: 1201, store: store, transport: transport)
+        XCTAssertNil(store.commandStates[command.commandId])
+        XCTAssertNil(store.cliSendRecords["s"])
+        let runtime = RuntimeDescriptor(id: command.runtimeId, machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: command.instanceId, runtimeId: runtime.id, name: "CLI", subtitle: nil)
+        await transport.receipts.setOutcome(cancelled: false)
+        _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: "s", action: "getSessionStatus")
+        XCTAssertEqual(store.commandStates[command.commandId], .completed)
+        let pending = try await cache.values(RemoteCommand.self, keyPrefix: "pending.")
+        XCTAssertTrue(pending.isEmpty)
+        let actions = await transport.receipts.actions
+        XCTAssertFalse(actions.contains("sendMessage"))
+        await store.suspend()
+    }
+}
+
+private actor CLIQueueEventTransport: Transport {
+    let base = MockTransport(historyCount: 0, cliMobile: true)
+    let receipts = CLIReceiptTransport(status: "COMPLETED", queued: true)
+    var isConnected: Bool { get async { await base.isConnected } }
+    func connect() async throws { try await base.connect() }
+    func disconnect() async { await base.disconnect() }
+    func eventStream() async -> AsyncStream<RemoteEvent> { await base.eventStream() }
+    func healthStream() async -> AsyncStream<TransportHealthEvent> { await base.healthStream() }
+    func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
+        if ["sendMessage", "getCommandOutcome", "getSessionStatus"].contains(command.action) {
+            return try await receipts.execute(command)
+        }
+        return try await base.execute(command)
+    }
+}
+
 private actor CLIReceiptTransport: Transport {
     var status: String
     let queryError: TransportError?

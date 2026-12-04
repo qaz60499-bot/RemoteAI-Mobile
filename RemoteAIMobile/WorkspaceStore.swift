@@ -5858,6 +5858,15 @@ final class WorkspaceStore: ObservableObject {
         case "COMMAND_RESULT", "COMMAND_REJECTED":
             if let raw = event.payload["commandId"]?.stringValue, let commandId = UUID(uuidString: raw) {
                 if event.type == "COMMAND_RESULT" {
+                    // This event acknowledges acceptance, including a queued CLI
+                    // instruction. Only its send response/getCommandOutcome can
+                    // settle delivery; otherwise receipt reconciliation is skipped.
+                    if cliSendRecords.values.contains(where: { $0.contains(where: { $0.id == commandId }) }) { break }
+                    let generation = lifecycleGeneration
+                    let pending = try? await cache.get(RemoteCommand.self, key: Self.pendingCommandKey(commandId, machineId: machine.id))
+                    guard generation == lifecycleGeneration, !isSuspended else { return }
+                    if let pending, pending.action == "sendMessage",
+                       pending.runtimeId == "runtime.codex" || pending.runtimeId == "runtime.cloudcode" { break }
                     commandStates[commandId] = .completed
                 } else {
                     let errorCode = event.payload["errorCode"]?.stringValue ?? ""
