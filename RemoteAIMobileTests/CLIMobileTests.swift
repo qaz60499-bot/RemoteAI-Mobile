@@ -1099,7 +1099,12 @@ private actor CLIQueueEventTransport: Transport {
         if ["sendMessage", "getCommandOutcome", "getSessionStatus"].contains(command.action) {
             return try await receipts.execute(command)
         }
-        return try await base.execute(command)
+        // MockTransport validates its fixed fixture identity. The store keeps
+        // its unique pairing identity; only fixture metadata requests are mapped.
+        let fixtureCommand = RemoteCommand(protocolVersion: command.protocolVersion, commandId: command.commandId,
+            machineId: "my-pc", runtimeId: command.runtimeId, instanceId: command.instanceId,
+            sessionId: command.sessionId, action: command.action, payload: command.payload, createdAt: command.createdAt)
+        return try await base.execute(fixtureCommand)
     }
 }
 
