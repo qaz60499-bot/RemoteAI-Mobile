@@ -117,7 +117,7 @@ struct CLIWorkspaceMoreView: View {
             }
             Section("按需工具") {
                 Button("电脑网络与故障处理") { showingComputerRecovery = true }
-                ForEach(store.runtimes.filter { $0.kind != .cloudcode }) { runtime in
+                ForEach(store.runtimes.filter { $0.kind != .cloudcode && $0.kind != .codex }) { runtime in
                     NavigationLink(destination: RuntimeView(runtime: runtime)) { Text(runtime.name) }
                 }
                 Button("诊断记录") { showingDiagnostics = true }

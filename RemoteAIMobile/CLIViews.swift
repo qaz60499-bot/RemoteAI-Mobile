@@ -352,13 +352,11 @@ struct CLIRuntimeView: View {
         List {
             Section {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("连接：\(connectionSummary.label)（\(connectionSummary.code)）")
+                    Text("连接：\(connectionSummary.label)")
                         .font(.subheadline).fontWeight(.semibold)
                         .foregroundColor(connectionSummary.isOnline ? .green : .orange)
-                    Text(connectionSummary.detail)
+                    Text("选择会话继续交流，下拉可刷新状态。")
                         .font(.caption).foregroundColor(.secondary)
-                    Text("桌面会话先按原身份观察；旧进程退出后可恢复同一会话。RemoteAI 托管会话支持指令、审批和停止。")
-                        .font(.footnote).foregroundColor(.secondary)
                 }
                 ForEach(instances.filter(\.isManagedCLI)) { instance in
                     VStack(alignment: .leading, spacing: 8) {
@@ -441,6 +439,17 @@ struct CLIRuntimeView: View {
     }
 }
 
+enum CLISessionPresentation {
+    static func projectName(_ path: String?) -> String? {
+        path?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
+    }
+
+    static func identity(_ session: SessionDescriptor, peers: [SessionDescriptor]) -> String? {
+        guard peers.contains(where: { $0.id != session.id && $0.title == session.title }) else { return nil }
+        return String((session.threadId ?? session.id).suffix(8))
+    }
+}
+
 struct CLISessionRowView: View {
     let session: SessionDescriptor
     @ObservedObject var store: WorkspaceStore
@@ -448,68 +457,47 @@ struct CLISessionRowView: View {
     private var meta: [String: JSONValue] {
         CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
     }
-    private var cliState: String? { meta["cliState"]?.stringValue }
-    private var stale: Bool { meta["stale"]?.boolValue == true || store.machine.state != .online }
-    private var syncInfo: (code: String, label: String, isWarning: Bool) {
-        CLIStateLabel.syncDimension(
-            cliState: cliState,
-            stale: stale,
-            machineOnline: store.machine.state == .online,
-            automaticRetry: meta["automaticProviderRetry"]?.boolValue == true,
-            synchronizing: false
-        )
+    private var runtime: RuntimeDescriptor? {
+        guard let instance = store.instances.first(where: { $0.id == session.instanceId }) else { return nil }
+        return store.runtimes.first(where: { $0.id == instance.runtimeId })
     }
-    private var unrecoveredErrorCount: Int {
-        (store.cliErrorHistoryBySession[session.id] ?? []).filter { !$0.recovered }.count
+    private var stale: Bool { meta["stale"]?.boolValue == true || store.machine.state != .online }
+    private var needsAttention: Bool {
+        guard !CLISessionDirectory.isInactiveFailure(meta), let raw = meta["providerError"]?.objectValue else { return false }
+        return !CLIErrorRecord.fromJSON(raw, fallbackSessionId: session.id).recovered
+    }
+    private var preview: String? {
+        let raw = meta["latestAssistantOutput"]?.stringValue ?? meta["latestUserInstruction"]?.stringValue
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return CLIConversationFormatter.cleanNaturalText(raw)
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(session.title).lineLimit(2)
-                Spacer()
-                if unrecoveredErrorCount > 0 && !CLISessionDirectory.isInactiveFailure(meta) {
-                    Text("异常 \(unrecoveredErrorCount)")
-                        .font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.red.opacity(0.15)).foregroundColor(.red).cornerRadius(6)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(session.title).font(.headline).lineLimit(2)
+                Spacer(minLength: 8)
+                if needsAttention {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundColor(.orange).accessibilityLabel("会话异常，打开查看")
                 }
             }
-            if let raw = meta["providerError"]?.objectValue {
-                let error = CLIErrorRecord.fromJSON(raw, fallbackSessionId: session.id)
-                let historical = CLISessionDirectory.isInactiveFailure(meta)
-                Text([historical ? "历史错误" : nil, error.code, error.retryProgress, error.recovered ? "已恢复" : nil].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption).foregroundColor(error.recovered || historical ? .secondary : .orange)
+            HStack(spacing: 6) {
+                Text(runtime?.kind.displayName ?? "CLI").fontWeight(.medium)
+                Text("·")
+                Text(stale ? "等待同步" : CLIStateLabel.taskText(meta["cliState"]?.stringValue))
+                Spacer(minLength: 4)
+                Text(CLIComposerPolicy.controlLabel(runtimeId: runtime?.id ?? "", meta))
+            }.font(.caption).foregroundColor(stale ? .orange : .secondary)
+            let project = CLISessionPresentation.projectName(session.workingDirectory)
+            let identity = CLISessionPresentation.identity(session, peers: store.sessions)
+            if project != nil || identity != nil {
+                Text([project, identity].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption2).foregroundColor(.secondary).lineLimit(1)
             }
-            if let pid = meta["pid"]?.intValue {
-                Text("PID \(pid) · \(session.threadId.map { String($0.prefix(8)) } ?? "原生身份待确认")")
-                    .font(.caption2).foregroundColor(.secondary)
+            if let preview {
+                Text(preview).font(.caption).foregroundColor(.secondary).lineLimit(1)
             }
-            Text("\(CLIComposerPolicy.controlLabel(runtimeId: store.instances.first(where: { $0.id == session.instanceId })?.runtimeId ?? "", meta)) · 任务：\(CLIStateLabel.taskText(cliState)) · 同步：\(syncInfo.label)")
-                .font(.caption)
-                .foregroundColor(syncInfo.isWarning ? .orange : .secondary)
-            if let stage = meta["progressStage"]?.stringValue, !stage.isEmpty {
-                Text("阶段：\(stage)").font(.caption2).foregroundColor(.secondary)
-            }
-            if let cwd = session.workingDirectory { Text(cwd).font(.caption2).foregroundColor(.secondary).lineLimit(1) }
-            if let instruction = meta["latestUserInstruction"]?.stringValue, !instruction.isEmpty {
-                Text("指令：\(instruction)").font(.caption).lineLimit(2)
-            }
-            if let output = meta["latestAssistantOutput"]?.stringValue, !output.isEmpty {
-                Text(output).font(.caption).foregroundColor(.secondary).lineLimit(3)
-            }
-            if let parent = meta["parentNativeSessionId"]?.stringValue {
-                Text("所属会话：\(parent.prefix(8))").font(.caption2).foregroundColor(.secondary)
-            }
-            let modelText = meta["effectiveModel"]?.stringValue ?? meta["model"]?.stringValue ?? session.modelId
-            let hostText = meta["upstreamLabel"]?.stringValue ?? meta["upstreamHost"]?.stringValue
-            if modelText != nil || hostText != nil {
-                Text([modelText, hostText].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption2).foregroundColor(.secondary)
-            }
-            if let timeText = CLIConversationFormatter.readableISOTime(meta["lastProgressAt"]?.stringValue ?? meta["lastObservedAt"]?.stringValue) {
-                Text(stale ? "最后更新：\(timeText)（状态可能过期）" : "最新输出：\(timeText)")
-                    .font(.caption2).foregroundColor(stale ? .orange : .secondary)
-            }
-        }.padding(.vertical, 4)
+        }.padding(.vertical, 5)
     }
 }
 

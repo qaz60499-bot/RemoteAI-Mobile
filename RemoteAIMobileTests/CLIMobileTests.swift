@@ -4,6 +4,19 @@ import UIKit
 @testable import RemoteAIMobile
 
 final class CLIMobileTests: XCTestCase {
+    func testCompactRowsDistinguishSameTitleWithoutExposingFullPaths() {
+        let a = SessionDescriptor(id: "codex-a", instanceId: "codex.remoteai", title: "验收", state: .idle, updatedAt: Date(),
+            workingDirectory: "E:\\Projects\\RemoteAI", threadId: "01a24518-0000-0000-0000-11111111")
+        let b = SessionDescriptor(id: "cloud-b", instanceId: "cloudcode.remoteai", title: "验收", state: .idle, updatedAt: Date(),
+            workingDirectory: "/work/RemoteAI/", threadId: "different-session-22222222")
+        XCTAssertEqual(CLISessionPresentation.projectName(a.workingDirectory), "RemoteAI")
+        XCTAssertEqual(CLISessionPresentation.projectName(b.workingDirectory), "RemoteAI")
+        XCTAssertEqual(CLISessionPresentation.identity(a, peers: [a, b]), "11111111")
+        XCTAssertEqual(CLISessionPresentation.identity(b, peers: [a, b]), "22222222")
+        XCTAssertNil(CLISessionPresentation.identity(a, peers: [a]))
+        XCTAssertNil(CLISessionPresentation.projectName(nil))
+    }
+
     func testToolBurstDoesNotEvictConversationFromVisibleWindow() {
         let user = ChatMessage(id: "u", sessionId: "s", sequence: 1, role: .user, kind: .text, text: "补充指令", createdAt: Date())
         let tools = (0..<200).map { ChatMessage(id: "cli-tool-\($0)", sessionId: "s", sequence: Int64($0 + 2), role: .tool, kind: .text, text: "{native tool JSON}", createdAt: Date()) }

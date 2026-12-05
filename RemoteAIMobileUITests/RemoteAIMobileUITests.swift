@@ -24,7 +24,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertGreaterThan(app.staticTexts["My PC"].frame.minY, 50)
         openMore(app)
         XCTAssertTrue(app.staticTexts["Web"].exists)
-        XCTAssertTrue(app.staticTexts["Codex"].exists)
+        XCTAssertTrue(app.staticTexts["Codex CLI"].exists)
+        XCTAssertFalse(app.staticTexts["Codex"].exists)
     }
 
     func testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat() throws {
@@ -38,6 +39,10 @@ final class RemoteAIMobileUITests: XCTestCase {
         let cloud = app.buttons["cli-home-cloud-workbench"]
         XCTAssertTrue(cloud.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["cli-home-native-cli"].exists)
+        XCTAssertTrue(cloud.label.contains("Claude Code"))
+        XCTAssertTrue(app.buttons["cli-home-native-cli"].label.contains("Codex"))
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'PID '")).firstMatch.exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '阶段：'")).firstMatch.exists)
         cloud.tap()
         XCTAssertTrue(app.textViews["CLIMessageComposer"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["当前任务进度已同步"].waitForExistence(timeout: 5))
