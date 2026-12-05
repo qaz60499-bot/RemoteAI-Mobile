@@ -121,6 +121,31 @@ def boot_candidate(udid):
     run(["xcrun", "simctl", "bootstatus", udid, "-b"], 240)
 
 
+def prelaunch_failure_reason(error, evidence):
+    """Recognize startup failure only with complete, pre-execution evidence."""
+    try:
+        log = (evidence / "xcodebuild.log").read_text()
+        samples = (evidence / "process.jsonl").read_text()
+    except (OSError, UnicodeError):
+        return None
+    if (re.search(r"Test [Cc]ase ['\"]", log) or "XCTAssert" in log or
+            re.search(r"\berror:", log) or '"pid"' in samples or
+            '"samplingError"' in samples):
+        return None
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "runner-prelaunch-timeout"
+    # Run 47531768935: XCTest's own Accessibility timeout exits 65 before
+    # Python's deadline. It belongs to the same single prelaunch recovery,
+    # never the assertion/test-failure path or an arbitrary xcodebuild error.
+    if (isinstance(error, subprocess.CalledProcessError) and error.returncode == 65 and
+            "Failed to initialize for UI testing:" in log and
+            "com.apple.dt.XCTest.XCTFuture Code=1000" in log and
+            "The test runner failed to initialize for UI testing." in log and
+            "Timed out while loading Accessibility." in log):
+        return "xctest-accessibility-prelaunch-timeout"
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--udid", required=True)
@@ -159,26 +184,30 @@ def main():
             sampler = threading.Thread(target=sample_app_process,
                                        args=(args.udid, evidence / "process.jsonl", stop_sampling), daemon=True)
             sampler.start()
-            startup_timeout = False
+            startup_failure = None
             try:
                 run_test(["xcodebuild", "test-without-building", "-project", "RemoteAIMobile.xcodeproj",
                           "-scheme", "RemoteAIMobile", "-configuration", "Debug",
                           "-destination", f"platform=iOS Simulator,id={args.udid}",
                           "-resultBundlePath", str(evidence / "result.xcresult"),
                           "-parallel-testing-enabled", "NO", f"-only-testing:{method}"], evidence)
-            except subprocess.TimeoutExpired:
-                test_started = "Test Case '-[" in (evidence / "xcodebuild.log").read_text()
-                app_sampled = '"pid"' in (evidence / "process.jsonl").read_text()
-                if attempt or test_started or app_sampled:
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+                stop_sampling.set()
+                sampler.join(timeout=6)
+                startup_failure = prelaunch_failure_reason(error, evidence)
+                if attempt or sampler.is_alive() or not startup_failure:
                     raise
-                startup_timeout = True
+                (evidence / "startup-recovery.json").write_text(json.dumps({
+                    "reason": startup_failure, "testStarted": False,
+                    "appProcessObserved": False, "recoveryAttempt": 1,
+                }, indent=2))
             finally:
                 stop_sampling.set()
                 sampler.join(timeout=6)
                 preserve_evidence(args.udid, evidence)
-            if not startup_timeout:
+            if not startup_failure:
                 break
-            print("SIMULATOR_STARTUP_RECOVERY_ONCE: no test case or app process started", flush=True)
+            print(f"SIMULATOR_STARTUP_RECOVERY_ONCE: {startup_failure}; no test case or app process started", flush=True)
             # This service is on the disposable hosted runner, never the user's host.
             run(["killall", "-9", "com.apple.CoreSimulator.CoreSimulatorService"], 15)
     print(f"CANDIDATE_UI_TESTS_PASS={len(methods)}", flush=True)

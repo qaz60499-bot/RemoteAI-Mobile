@@ -9,6 +9,16 @@ from unittest.mock import patch
 import run_candidate_ui_tests as runner
 
 
+ACCESSIBILITY_STARTUP_FAILURE = (
+    '[Default] Failed to initialize for UI testing: '
+    'Error Domain=com.apple.dt.XCTest.XCTFuture Code=1000 '
+    '"Timed out while loading Accessibility."\n'
+    'Testing failed:\nRemoteAIMobileUITests-Runner encountered an error '
+    '(The test runner failed to initialize for UI testing. '
+    '(Underlying Error: Timed out while loading Accessibility.))\n'
+)
+
+
 class RecoveryGateTests(unittest.TestCase):
     def exercise(self, outcomes, expect_error=None):
         with tempfile.TemporaryDirectory() as directory:
@@ -22,10 +32,21 @@ class RecoveryGateTests(unittest.TestCase):
                 def fake_test(command, evidence):
                     state = outcomes[len(seen)]
                     seen.append(evidence)
-                    (evidence / "xcodebuild.log").write_text("Test Case '-[Example testExample]'" if state == "started" else "")
-                    (evidence / "process.jsonl").write_text('{"pid":42}\n' if state == "app" else "")
-                    if state == "failed":
-                        raise subprocess.CalledProcessError(65, command)
+                    log = ACCESSIBILITY_STARTUP_FAILURE if state.startswith("accessibility") else ""
+                    if state in ("started", "accessibility-started"):
+                        log += "Test Case '-[Example testExample]' started.\n"
+                    if state == "accessibility-assertion":
+                        log += "Example.swift:12: error: -[Example testExample] : XCTAssertTrue failed\n"
+                    if state == "accessibility-swift-started":
+                        log += "Test case 'Example.testExample()' started on 'iPhone'.\n"
+                    (evidence / "xcodebuild.log").write_text(log)
+                    (evidence / "process.jsonl").write_text(
+                        '{"pid":42}\n' if state in ("app", "accessibility-app") else
+                        '{"samplingError":"missing observation"}\n' if state == "accessibility-sampling-error" else "")
+                    if state == "accessibility-missing-samples":
+                        (evidence / "process.jsonl").unlink()
+                    if state == "failed" or state.startswith("accessibility"):
+                        raise subprocess.CalledProcessError(70 if state == "accessibility-other-exit" else 65, command)
                     if state != "success":
                         raise subprocess.TimeoutExpired(command, 300)
                 with patch("sys.argv", ["runner", "--udid", "00000000-0000-0000-0000-000000000000"]), \
@@ -68,6 +89,34 @@ class RecoveryGateTests(unittest.TestCase):
         seen, recoveries = self.exercise(["failed"], subprocess.CalledProcessError)
         self.assertEqual(len(seen), 1)
         self.assertEqual(recoveries, [])
+
+    def test_xcode_accessibility_prelaunch_timeout_recovers_once(self):
+        seen, recoveries = self.exercise(["accessibility", "success"])
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual(len(set(seen)), 2)
+
+    def test_second_accessibility_startup_failure_is_not_hidden(self):
+        seen, recoveries = self.exercise(["accessibility", "accessibility"], subprocess.CalledProcessError)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(recoveries), 1)
+
+    def test_accessibility_signature_never_overrides_execution_or_missing_evidence(self):
+        for state in ("accessibility-started", "accessibility-swift-started", "accessibility-app",
+                      "accessibility-assertion", "accessibility-other-exit",
+                      "accessibility-sampling-error", "accessibility-missing-samples"):
+            with self.subTest(state=state):
+                seen, recoveries = self.exercise([state], subprocess.CalledProcessError)
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(recoveries, [])
+
+    def test_timeout_and_accessibility_failure_share_one_recovery_budget(self):
+        for states, error in ((["timeout", "accessibility"], subprocess.CalledProcessError),
+                              (["accessibility", "timeout"], subprocess.TimeoutExpired)):
+            with self.subTest(states=states):
+                seen, recoveries = self.exercise(states, error)
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(len(recoveries), 1)
 
 
 if __name__ == "__main__":
