@@ -274,6 +274,12 @@ final class WorkspaceStore: ObservableObject {
     private var projectConversationRevisions: [String: UInt64] = [:]
     private var projectConversationSnapshotIds: [String: String] = [:]
     private var sessionRevisions: [String: UInt64] = [:]
+    private var cliReceiptRefreshes: Set<String> = []
+    private var cliDirectoryChanges: [String: Date] = [:]
+    private var cliDirectoryTombstones: [String: Date] = [:]
+    private var cliMissingDirectoryRows: Set<String> = []
+    private var cliDirectoryRefreshRequests: Set<String> = []
+    private var cliDirectoryRefreshTasks: [String: Task<Void, Never>] = [:]
     // Live events carry authoritative runtime/instance routing even when the mobile
     // catalog is still intentionally lazy. Keep that route so opening a conversation
     // can recover its history before the instance/session list has been expanded.
@@ -2046,6 +2052,7 @@ final class WorkspaceStore: ObservableObject {
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
             await finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
             sessionRevisions[instance.id, default: 0] &+= 1
+            if instance.config["cliMobile"]?.boolValue == true { cliDirectoryTombstones[session.id] = Date() }
             sessions.removeAll { $0.id == session.id }
             messagesBySession.removeValue(forKey: session.id)
             liveRunStatusBySession.removeValue(forKey: session.id)
@@ -2063,7 +2070,7 @@ final class WorkspaceStore: ObservableObject {
 
     func loadMoreCodexSessions(runtime: RuntimeDescriptor, instance: InstanceDescriptor) async {
         guard runtime.kind == .codex, !sessionRefreshes.contains(instance.id) else { return }
-        codexSessionLimits[instance.id] = min(5000, codexSessionLimits[instance.id, default: 100] + 100)
+        codexSessionLimits[instance.id] = min(instance.config["cliMobile"]?.boolValue == true ? CLIDirectoryMerge.historyLimit : 5000, codexSessionLimits[instance.id, default: 100] + 100)
         await refreshSessions(runtime: runtime, instance: instance)
     }
 
@@ -2083,30 +2090,31 @@ final class WorkspaceStore: ObservableObject {
             for instance in instances.filter({ $0.runtimeId == runtime.id && CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }) {
                 guard !Task.isCancelled, generation == lifecycleGeneration else { return }
                 guard sessionRefreshes.insert(instance.id).inserted else { continue }
-                defer { sessionRefreshes.remove(instance.id) }
-                let revision = sessionRevisions[instance.id, default: 0]
+                defer {
+                    sessionRefreshes.remove(instance.id)
+                    scheduleCLIDirectoryRefresh(instance.id)
+                }
+                let requestStartedAt = Date()
                 do {
                     // Home is a live directory. Keep history in its existing pages,
                     // and never select or resume a session merely by opening home.
                     let rows = try await activeTransport.listSessions(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, limit: 50, liveOnly: true)
                     guard !Task.isCancelled, generation == lifecycleGeneration,
                           transport === activeTransport, machine.id == activeMachineId,
-                          revision == sessionRevisions[instance.id, default: 0],
                           machine.state == .online, !isSuspended else { return }
-                    var changed = false
-                    for row in rows where row.instanceId == instance.id {
-                        var row = row
-                        if let current = cliStatus[row.id], Self.cliObservationDate(current) > Self.cliObservationDate(row.cliMetadata ?? [:]) {
-                            row.cliMetadata = current
-                        }
-                        if let index = sessions.firstIndex(where: { $0.id == row.id }) {
-                            if sessions[index] != row { sessions[index] = row; changed = true }
-                        } else { sessions.append(row); changed = true }
-                        if let metadata = row.cliMetadata, cliStatus[row.id] != metadata {
-                            await syncCLIStatusMetadata(metadata, for: row.id)
-                        }
+                    let current = sessions.filter { $0.instanceId == instance.id }
+                    let merged = CLIDirectoryMerge.rows(rows, current: current, statuses: cliStatus,
+                        tombstones: Set(cliDirectoryTombstones.keys),
+                        changedDuringRequest: Set(cliDirectoryChanges.filter { $0.value >= requestStartedAt }.keys), liveOnly: true)
+                    if merged != current {
+                        sessions = sessions.filter { $0.instanceId != instance.id } + merged
+                        sortSessionsCanonical()
                     }
-                    if changed { await persistMetadata() }
+                    for row in merged {
+                        cliMissingDirectoryRows.remove(row.id)
+                        if let metadata = row.cliMetadata { await syncCLIStatusMetadata(metadata, for: row.id) }
+                    }
+                    await persistMetadata()
                 } catch {
                     guard !Task.isCancelled, generation == lifecycleGeneration else { return }
                     errors["runtime.\(runtime.id)"] = error.localizedDescription
@@ -2115,24 +2123,63 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    private func scheduleCLIDirectoryRefresh(_ instanceId: String) {
+        guard cliDirectoryRefreshRequests.contains(instanceId), !sessionRefreshes.contains(instanceId),
+              cliDirectoryRefreshTasks[instanceId] == nil, !isSuspended else { return }
+        let generation = lifecycleGeneration
+        cliDirectoryRefreshTasks[instanceId] = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard let self else { return }
+            defer {
+                self.cliDirectoryRefreshTasks.removeValue(forKey: instanceId)
+                self.scheduleCLIDirectoryRefresh(instanceId)
+            }
+            guard generation == self.lifecycleGeneration, !self.isSuspended,
+                  self.machine.state == .online else {
+                self.cliDirectoryRefreshRequests.remove(instanceId)
+                return
+            }
+            if self.sessionRefreshes.contains(instanceId) { return }
+            self.cliDirectoryRefreshRequests.remove(instanceId)
+            if !self.instances.contains(where: { $0.id == instanceId }),
+               let route = self.sessionRouteHints.values.first(where: { $0.instanceId == instanceId }),
+               let runtime = self.runtimes.first(where: { $0.id == route.runtimeId }) {
+                await self.refreshRuntime(runtime)
+            }
+            guard let instance = self.instances.first(where: { $0.id == instanceId }),
+                  let runtime = self.runtimes.first(where: { $0.id == instance.runtimeId }) else { return }
+            await self.refreshSessions(runtime: runtime, instance: instance)
+        }
+    }
+
     func refreshSessions(runtime: RuntimeDescriptor, instance: InstanceDescriptor) async {
         guard sessionRefreshes.insert(instance.id).inserted else { return }
-        defer { sessionRefreshes.remove(instance.id) }
+        defer {
+            sessionRefreshes.remove(instance.id)
+            scheduleCLIDirectoryRefresh(instance.id)
+        }
+        let requestStartedAt = Date()
+        let isCLI = instance.config["cliMobile"]?.boolValue == true
+        let activeTransport = transport
+        let activeMachineId = machine.id
         let generation = lifecycleGeneration
         let revision = sessionRevisions[instance.id, default: 0]
         guard machine.state == .online else { return }
         do {
             let limit = runtime.kind == .codex ? codexSessionLimits[instance.id, default: 100] : nil
-            let remote = try await transport.listSessions(machineId: machine.id, runtimeId: runtime.id, instanceId: instance.id, limit: limit)
-            guard generation == lifecycleGeneration, revision == sessionRevisions[instance.id, default: 0], machine.state == .online, !isSuspended else { return }
-            if let limit { codexSessionsMayHaveMore[instance.id] = remote.count >= limit && limit < 5000 }
+            let remote = try await activeTransport.listSessions(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, limit: limit)
+            guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId,
+                  isCLI || revision == sessionRevisions[instance.id, default: 0], machine.state == .online, !isSuspended else { return }
+            if let limit {
+                codexSessionsMayHaveMore[instance.id] = remote.count >= limit && limit < (isCLI ? CLIDirectoryMerge.historyLimit : 5000)
+            }
             // An unchanged authoritative catalog must not invalidate every Chat row,
             // disturb scroll position, or write the same SQLite metadata again.
-            // Keep the existing event revision guard above: a stale list response
-            // must never overwrite a newer session created by a live event.
+            // Non-CLI catalogs retain the revision guard; CLI membership is
+            // merged below with newer observations and durable deletion markers.
             let currentRows = sessions.filter { $0.instanceId == instance.id }
             let currentById = Dictionary(uniqueKeysWithValues: currentRows.map { ($0.id, $0) })
-            let remoteRows = remote.map { row in
+            var remoteRows = remote.map { row in
                 var updated = row
                 if let incoming = row.cliMetadata,
                    let known = cliStatus[row.id],
@@ -2147,6 +2194,17 @@ final class WorkspaceStore: ObservableObject {
                 }
                 return updated
             }.sorted(by: Self.sessionOrdersBefore)
+            if isCLI {
+                remoteRows = CLIDirectoryMerge.rows(remote.filter { $0.instanceId == instance.id }, current: currentRows,
+                    statuses: cliStatus, tombstones: Set(cliDirectoryTombstones.keys),
+                    changedDuringRequest: Set(cliDirectoryChanges.filter { $0.value >= requestStartedAt }.keys))
+                for row in remoteRows { cliMissingDirectoryRows.remove(row.id) }
+                DiagnosticsLog.shared.record("cli_directory_merged", fields: [
+                    "instance": instance.id, "received": String(remote.count), "merged": String(remoteRows.count),
+                    "streamRevisionChanged": String(revision != sessionRevisions[instance.id, default: 0]),
+                    "tombstones": String(cliDirectoryTombstones.count)
+                ])
+            }
             let catalogChanged = currentRows != remoteRows
             if catalogChanged {
                 var merged = sessions.filter { $0.instanceId != instance.id }
@@ -2294,6 +2352,7 @@ final class WorkspaceStore: ObservableObject {
             await reconcilePendingUnknownCommands(with: authoritativeItems, sessionId: sessionId)
             if route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode" {
                 await reconcilePendingCLISends(persistedPending, sessionId: sessionId, generation: generation)
+                await refreshCLISendReceipts(sessionId)
             }
             for remoteUser in authoritativeItems where remoteUser.role == .user {
                 await reconcileOptimisticUserEcho(remoteUser, sessionId: sessionId)
@@ -2930,6 +2989,7 @@ final class WorkspaceStore: ObservableObject {
         if var record, generation == lifecycleGeneration, machine.id == machineId, !isSuspended {
             record.state = commandStates[commandId] ?? .failed
             await saveCLISendRecord(record)
+            if accepted { await refreshCLISendReceipts(sessionId) }
         }
         return accepted
     }
@@ -3621,6 +3681,12 @@ final class WorkspaceStore: ObservableObject {
         webProjectsRevision &+= 1
         projectConversationRevisions.removeAll()
         sessionRevisions.removeAll()
+        cliDirectoryChanges.removeAll()
+        cliDirectoryTombstones.removeAll()
+        cliMissingDirectoryRows.removeAll()
+        cliDirectoryRefreshRequests.removeAll()
+        for task in cliDirectoryRefreshTasks.values { task.cancel() }
+        cliDirectoryRefreshTasks.removeAll()
 
         let config = RemoteAIConfig(relayBaseURL: baseURL, machineId: result.machineId)
         config.saveMetadata()
@@ -3876,6 +3942,7 @@ final class WorkspaceStore: ObservableObject {
                 await syncCLIStatusMetadata(object, for: sessionId)
                 let pending = (try? await cache.values(RemoteCommand.self, keyPrefix: Self.pendingCommandPrefix(machineId: machineId))) ?? []
                 await reconcilePendingCLISends(pending, sessionId: sessionId, generation: generation)
+                await refreshCLISendReceipts(sessionId)
                 // Cached global errors can load after the connection's online event.
                 // This authenticated response proves transport recovery independently
                 // of the CLI/provider state; cached event replay is not such proof.
@@ -4028,17 +4095,14 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private static func cliObservationDate(_ metadata: [String: JSONValue]) -> Date {
-        ["lastObservedAt", "lastProgressAt"].compactMap {
-            metadata[$0]?.stringValue.flatMap(RemoteAIDate.parse)
-        }.max() ?? .distantPast
+        CLIDirectoryMerge.observationDate(metadata)
     }
 
     private func syncCLIStatusMetadata(_ payload: [String: JSONValue], for sessionId: String) async {
         // Durable deltas may replay older CLI_STATUS after a current list/status.
         // Keep the newer process identity and task state in that case.
         let incomingDate = Self.cliObservationDate(payload)
-        if incomingDate != .distantPast,
-           let known = cliStatus[sessionId] ?? sessions.first(where: { $0.id == sessionId })?.cliMetadata,
+        if let known = cliStatus[sessionId] ?? sessions.first(where: { $0.id == sessionId })?.cliMetadata,
            Self.cliObservationDate(known) > incomingDate { return }
         // A fresh authenticated status resolves this session's transport error,
         // independently of the provider errors retained below.
@@ -4337,7 +4401,10 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func ensureSessionDescriptorExists(sessionId: String, instanceId: String, updatedAt: Date) {
-        guard !sessions.contains(where: { $0.id == sessionId }) else { return }
+        guard cliDirectoryTombstones[sessionId] == nil, !sessions.contains(where: { $0.id == sessionId }) else { return }
+        if instances.first(where: { $0.id == instanceId })?.config["cliMobile"]?.boolValue == true {
+            cliDirectoryChanges[sessionId] = Date()
+        }
         sessions.append(SessionDescriptor(
             id: sessionId,
             instanceId: instanceId,
@@ -4383,6 +4450,10 @@ final class WorkspaceStore: ObservableObject {
         if let value: [RuntimeDescriptor] = try? await cache.get([RuntimeDescriptor].self, key: "runtimes") { runtimes = value }
         if let value: [InstanceDescriptor] = try? await cache.get([InstanceDescriptor].self, key: "instances") { instances = value }
         if let value: [SessionDescriptor] = try? await cache.get([SessionDescriptor].self, key: "sessions") { sessions = value }
+        if let value = try? await cache.get([String: Date].self, key: "cli.directory.tombstones.\(machine.id)") {
+            cliDirectoryTombstones = value
+            sessions.removeAll { value[$0.id] != nil }
+        }
         await restorePersistedWebBindingFaults()
         if webProjects.isEmpty,
            let value: [WebProjectDescriptor] = try? await cache.get([WebProjectDescriptor].self, key: "web.projects") {
@@ -5018,6 +5089,7 @@ final class WorkspaceStore: ObservableObject {
         try? await cache.put(runtimes, key: "runtimes")
         try? await cache.put(instances, key: "instances")
         try? await cache.put(sessions, key: "sessions")
+        try? await cache.put(cliDirectoryTombstones, key: "cli.directory.tombstones.\(machine.id)")
     }
 
     private func ingest(_ event: RemoteEvent) async {
@@ -5373,8 +5445,29 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func applyEvent(_ event: RemoteEvent, suppressTransientPresentation: Bool = false) async {
+        let isCLI = instances.first(where: { $0.id == event.instanceId })?.config["cliMobile"]?.boolValue == true
+            || event.type == "CLI_STATUS"
+        if isCLI, let id = event.sessionId {
+            if let deletedAt = cliDirectoryTombstones[id] {
+                guard event.type == "SESSION_CREATED", event.createdAt > deletedAt else { return }
+                cliDirectoryTombstones.removeValue(forKey: id)
+            }
+            if ["SESSION_CREATED", "SESSION_UPDATED", "SESSION_RENAMED", "SESSION_DELETED"].contains(event.type) {
+                cliDirectoryChanges[id] = Date()
+                if event.type == "SESSION_DELETED" { cliDirectoryTombstones[id] = event.createdAt }
+                if event.type == "SESSION_CREATED" {
+                    cliDirectoryRefreshRequests.insert(event.instanceId)
+                    scheduleCLIDirectoryRefresh(event.instanceId)
+                }
+            }
+        }
         if event.type == "CLI_STATUS", let id = event.sessionId {
+            sessionRouteHints[id] = (event.machineId, event.runtimeId, event.instanceId)
             await syncCLIStatusMetadata(event.payload, for: id)
+            if !sessions.contains(where: { $0.id == id }), cliMissingDirectoryRows.insert(id).inserted {
+                cliDirectoryRefreshRequests.insert(event.instanceId)
+                scheduleCLIDirectoryRefresh(event.instanceId)
+            }
             return
         }
         if event.type == "CLI_ERROR", let id = event.sessionId {
@@ -5423,7 +5516,7 @@ final class WorkspaceStore: ObservableObject {
             "SESSION_CREATED", "SESSION_UPDATED", "SESSION_RENAMED", "SESSION_STATUS", "SESSION_DELETED",
             "WEB_PAGE_REGISTERED", "WEB_PAGE_UNREGISTERED", "WEB_BINDING_CHANGED", "MESSAGE_REMOVED",
         ])
-        if sessionCatalogMutatingEventTypes.contains(event.type) {
+        if sessionCatalogMutatingEventTypes.contains(event.type) && (!isCLI || !runEventTypes.contains(event.type)) {
             // A listSessions request that started before this live event is stale by
             // definition. Without bumping the revision, its late response can delete a
             // newly registered desktop Chat or roll Busy/lastActivityAt back to idle.
@@ -6672,6 +6765,40 @@ final class WorkspaceStore: ObservableObject {
             if !changed.isEmpty { messagesBySession[sessionId] = local }
         }
         if !changed.isEmpty { try? await cache.upsertMessages(changed) }
+    }
+
+    func refreshCLISendReceipts(_ sessionId: String) async {
+        guard machine.state == .online, !isSuspended,
+              let route = routeForSession(sessionId),
+              cliReceiptRefreshes.insert(sessionId).inserted else { return }
+        defer { cliReceiptRefreshes.remove(sessionId) }
+        let generation = lifecycleGeneration
+        let activeTransport = transport
+        let machineId = machine.id
+        await loadCLISendRecords(sessionId)
+        let records = (cliSendRecords[sessionId] ?? []).filter {
+            $0.nativeQueue && $0.state == .completed && $0.nativeReceipt?.isConsumed != true
+        }.suffix(50)
+        for record in records {
+            do {
+                let query = RemoteCommand.make(machineId: machineId, runtimeId: route.runtimeId,
+                    instanceId: route.instanceId, sessionId: sessionId, action: "getCommandOutcome",
+                    payload: ["targetCommandId": .string(record.id.uuidString)])
+                let response = try await activeTransport.execute(query)
+                guard generation == lifecycleGeneration, transport === activeTransport,
+                      self.machine.id == machineId, !isSuspended else { return }
+                guard response.ok, let result = response.result?.objectValue,
+                      result["status"]?.stringValue == "COMPLETED",
+                      let outcome = try result["outcome"]?.decode(CommandResponseEnvelope.self),
+                      outcome.ok, let value = outcome.result?.objectValue,
+                      var current = cliSendRecords[sessionId]?.first(where: { $0.id == record.id }) else { continue }
+                let previous = current
+                try current.applyNativeReceipt(value)
+                if current != previous { await saveCLISendRecord(current) }
+            } catch {
+                // Read failure never changes delivery state or authorizes a resend.
+            }
+        }
     }
 
     private func reconcilePendingCLISends(_ pending: [RemoteCommand], sessionId: String, generation: UInt64) async {

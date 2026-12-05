@@ -140,7 +140,16 @@ struct CLISendRecordsView: View {
                     }
                 }
             }.navigationTitle("手机发送记录").navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("完成") { dismiss() } }
-        }.task { await store.loadCLISendRecords(sessionId) }
+                .refreshable { await store.refreshCLISendReceipts(sessionId) }
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button("刷新") { Task { await store.refreshCLISendReceipts(sessionId) } }
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } }
+                }
+        }.task {
+            await store.loadCLISendRecords(sessionId)
+            await store.refreshCLISendReceipts(sessionId)
+        }
     }
 }

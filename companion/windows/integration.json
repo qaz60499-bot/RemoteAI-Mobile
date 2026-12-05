@@ -1,0 +1,32 @@
+[
+  {
+    "path": "tools/cli_native_queue.py",
+    "beforeSHA256": "706bb1c15af06b16063371998d0ef32ce41ebb64eade6e94c6e3b777452718f5",
+    "afterSHA256": "a92955317b880acd6125815e4c38f104603e5968aae0e7802812e15de857e98e",
+    "replacements": [
+      {
+        "old": "import psutil\n",
+        "new": "import psutil\nimport cli_native_receipts as native_receipts\n"
+      },
+      {
+        "old": "    try:\n        result = subprocess.run(command,",
+        "new": "    # Capture source identity before submission; receipt failures never replay a send.\n    capture = None\n    try:\n        capture = native_receipts.begin_capture(target)\n    except (OSError, ValueError, KeyError, TypeError, native_receipts.sqlite3.Error):\n        print('native_receipt_capture_unavailable', file=sys.stderr)\n    try:\n        result = subprocess.run(command,"
+      },
+      {
+        "old": "    return {'ok': True, 'nativeQueueItemId': match[1], 'providerSessionId': match[2], 'accepted': True,\n            'delivery': 'native-queue-accepted', 'originalProcessId': target['pid']}",
+        "new": "    receipt = {'ok': True, 'nativeQueueItemId': match[1], 'providerSessionId': match[2], 'accepted': True,\n               'delivery': 'native-queue-accepted', 'originalProcessId': target['pid']}\n    try:\n        native_receipts.finish_capture(capture, receipt)\n    except (OSError, ValueError, KeyError, TypeError, native_receipts.sqlite3.Error):\n        print('native_receipt_capture_unavailable', file=sys.stderr)\n    return receipt"
+      }
+    ]
+  },
+  {
+    "path": "tools/cli_windows_probe.py",
+    "beforeSHA256": "bc8281f314f040eb472dd954e039b900a62219cee5afd7c381abb9b013fe99cd",
+    "afterSHA256": "7f485430960ca6579b3fef78d52acb92c4b9aa10d01d36f99475a352bddb4ef7",
+    "replacements": [
+      {
+        "old": "if __name__ == \"__main__\":\n    print(json.dumps(collect(), ensure_ascii=True))",
+        "new": "if __name__ == \"__main__\":\n    # Existing short-lived discovery owns reconciliation; no new daemon or port.\n    import cli_native_receipts\n    try:\n        cli_native_receipts.reconcile()\n    except (OSError, ValueError, TypeError, cli_native_receipts.sqlite3.Error):\n        pass  # Receipt maintenance cannot suppress discovery.\n    print(json.dumps(collect(), ensure_ascii=True))"
+      }
+    ]
+  }
+]

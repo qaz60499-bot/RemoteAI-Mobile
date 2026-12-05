@@ -4,6 +4,146 @@ import UIKit
 @testable import RemoteAIMobile
 
 final class CLIMobileTests: XCTestCase {
+    func testNativeConsumptionRequiresBoundIdentityAndCannotRegress() throws {
+        let command = UUID(), queue = UUID(), thread = UUID(), client = UUID(), message = UUID()
+        var record = CLISendRecord(id: command, sessionId: "exact-session", text: "same text", createdAt: Date(), nativeQueue: true, state: .completed)
+        let receipt = CLINativeReceipt(version: 1, commandId: command, queueId: queue, nativeThreadId: thread,
+            deliveryCursor: 10, delivery: "conversation-consumed", nativeClientId: client, queuedAtMs: 1000,
+            consumedAt: "1970-01-01T00:00:02Z", nativeMessageId: message, consumptionEventOffset: 20,
+            proofKind: "native-user-message-client-id-v1")
+        var value: [String: JSONValue] = ["sessionId": .string("exact-session"), "commandId": .string(command.uuidString),
+            "nativeQueueItemId": .string(queue.uuidString), "providerSessionId": .string(thread.uuidString),
+            "nativeReceipt": try JSONValue.encode(receipt)]
+        value["nativeQueueItemId"] = .string(UUID().uuidString)
+        try record.applyNativeReceipt(value)
+        XCTAssertNil(record.nativeReceipt)
+        value["nativeQueueItemId"] = .string(queue.uuidString)
+        value["sessionId"] = .string("other-session")
+        try record.applyNativeReceipt(value)
+        XCTAssertNil(record.nativeReceipt)
+        value["sessionId"] = .string("exact-session")
+        try record.applyNativeReceipt(value)
+        XCTAssertTrue(record.nativeReceipt?.isConsumed == true)
+        XCTAssertEqual(record.label, "原 CLI 已消费 · 已同步到对话")
+        let pending = CLINativeReceipt(version: 1, commandId: command, queueId: queue, nativeThreadId: thread,
+            deliveryCursor: 10, delivery: "native-queue-accepted")
+        value["nativeReceipt"] = try JSONValue.encode(pending)
+        try record.applyNativeReceipt(value)
+        XCTAssertEqual(record.nativeReceipt?.nativeMessageId, message)
+        let restored = try JSONDecoder.remoteAI.decode(CLISendRecord.self, from: JSONEncoder.remoteAI.encode(record))
+        XCTAssertEqual(restored, record)
+        var other = CLISendRecord(id: UUID(), sessionId: "exact-session", text: "same text", createdAt: Date(), nativeQueue: true, state: .completed)
+        try other.applyNativeReceipt(value)
+        XCTAssertNil(other.nativeReceipt)
+        XCTAssertFalse(pending.isConsumed)
+        var incomplete = receipt; incomplete.nativeClientId = nil
+        XCTAssertFalse(incomplete.isConsumed)
+        incomplete = receipt; incomplete.consumptionEventOffset = 9
+        XCTAssertFalse(incomplete.isConsumed)
+        var legacy = try JSONValue.encode(other).objectValue!
+        legacy.removeValue(forKey: "nativeReceipt")
+        XCTAssertNil(try JSONValue.object(legacy).decode(CLISendRecord.self).nativeReceipt)
+    }
+
+    func testExitedBadgePrecedesStaleAndDirectoryDropsResolvedLiveAlias() {
+        XCTAssertEqual(CLISessionPresentation.taskLabel(["cliState": .string("process_exited")], stale: true), "CLI 进程已退出")
+        XCTAssertEqual(CLISessionPresentation.taskLabel(["cliState": .string("running")], stale: true), "等待同步")
+        let old = SessionDescriptor(id: "pending-process", instanceId: "cli", title: "pending", state: .idle, updatedAt: Date(), cliMetadata: ["processAlive": .bool(true)])
+        let resolved = SessionDescriptor(id: "native-thread", instanceId: "cli", title: "resolved", state: .idle, updatedAt: Date(), cliMetadata: ["processAlive": .bool(true)])
+        let history = SessionDescriptor(id: "history", instanceId: "cli", title: "history", state: .idle, updatedAt: Date(), cliMetadata: ["processAlive": .bool(false)])
+        let rows = CLIDirectoryMerge.rows([resolved], current: [old, history], statuses: [:], tombstones: [], changedDuringRequest: [], liveOnly: true)
+        XCTAssertEqual(Set(rows.map(\.id)), ["native-thread", "history"])
+    }
+
+    @MainActor
+    func testCLIHistoryLoadsBeyond100AndStopsAtServer500Boundary() async throws {
+        let transport = DelayedCLIDirectoryTransport()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.regression", runtimeId: runtime.id, name: "CLI", subtitle: nil, config: ["cliMobile": .bool(true)])
+        store.runtimes = [runtime]; store.instances = [instance]
+        await transport.setHistoryCount(501)
+        await store.refreshSessions(runtime: runtime, instance: instance)
+        XCTAssertEqual(store.sessions.count, 100)
+        XCTAssertFalse(store.sessions.contains { $0.id == "01a23702-history" })
+        await store.loadMoreCodexSessions(runtime: runtime, instance: instance)
+        XCTAssertEqual(store.sessions.count, 200)
+        XCTAssertTrue(store.sessions.contains { CLISessionDirectory.matches("01a23702", session: $0, metadata: [:]) })
+        for _ in 0..<4 { await store.loadMoreCodexSessions(runtime: runtime, instance: instance) }
+        XCTAssertEqual(store.sessions.count, 500)
+        XCTAssertEqual(store.codexSessionLimits[instance.id], 500)
+        XCTAssertEqual(store.codexSessionsMayHaveMore[instance.id], false)
+        XCTAssertEqual(CLISessionDirectory.ordered(store.sessions, category: .history).count, 500)
+    }
+
+    @MainActor
+    func testDelayedCLICatalogSurvivesStreamAndPreservesNewerStatusAndDeletion() async throws {
+        let transport = DelayedCLIDirectoryTransport()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        let machineId = "directory-regression-\(UUID().uuidString)"
+        defer { PairingKeyStore.deletePairing(machineId: machineId) }
+        try PairingKeyStore.savePairing(machineId: machineId, sharedKey: Data(repeating: 0x41, count: 32))
+        store.machine = MachineMetadata(id: machineId, name: "Directory regression", state: .connecting)
+        try await store.cache.setLastSequence(1200)
+        let started = await store.start()
+        XCTAssertTrue(started)
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: machineId, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.regression", runtimeId: runtime.id, name: "CLI", subtitle: nil, config: ["cliMobile": .bool(true)])
+        store.runtimes = [runtime]; store.instances = [instance]
+        store.sessions = ["existing", "deleted"].map {
+            SessionDescriptor(id: $0, instanceId: instance.id, title: $0, state: .idle, updatedAt: Date(timeIntervalSince1970: 1))
+        }
+        await transport.pauseNextList()
+        let request = Task { await store.refreshSessions(runtime: runtime, instance: instance) }
+        for _ in 0..<100 {
+            if await transport.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let paused = await transport.paused
+        XCTAssertTrue(paused)
+        let events: [(String, String, [String: JSONValue])] = [
+            ("existing", "MESSAGE_UPDATED", ["contentDelta": .string("stream"), "streamId": .string("test"), "baseRevision": .number(0), "revision": .number(1)]),
+            ("existing", "CLI_STATUS", ["cliState": .string("running"), "lastObservedAt": .string("2026-12-05T20:00:00Z")]),
+            ("deleted", "SESSION_DELETED", [:])
+        ]
+        for (index, item) in events.enumerated() {
+            let sequence = Int64(1201 + index)
+            await transport.base.injectEvent(RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: sequence,
+                machineId: machineId, runtimeId: runtime.id, instanceId: instance.id, sessionId: item.0,
+                type: item.1, payload: item.2, createdAt: Date()), deliverLive: true)
+            for _ in 0..<100 {
+                if (try await store.cache.lastSequence()) >= sequence { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let applied = try await store.cache.lastSequence()
+            XCTAssertGreaterThanOrEqual(applied, sequence)
+        }
+        await transport.releaseList()
+        await request.value
+        XCTAssertTrue(store.sessions.contains { $0.id == "new-session" }, "A stream event must not discard new catalog membership")
+        XCTAssertFalse(store.sessions.contains { $0.id == "deleted" }, "Late list must not resurrect a tombstone")
+        XCTAssertEqual(store.sessions.first { $0.id == "existing" }?.state, .busy)
+        XCTAssertEqual(store.cliStatus["existing"]?["cliState"], .string("running"))
+        await store.refreshSessions(runtime: runtime, instance: instance)
+        XCTAssertFalse(store.sessions.contains { $0.id == "deleted" })
+        let tombstones = try await store.cache.get([String: Date].self, key: "cli.directory.tombstones.\(machineId)")
+        XCTAssertNotNil(tombstones?["deleted"])
+        let before = await transport.listCount
+        for sequence in 1204...1213 {
+            await transport.base.injectEvent(RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: Int64(sequence),
+                machineId: machineId, runtimeId: runtime.id, instanceId: instance.id, sessionId: "not-listed-yet",
+                type: "CLI_STATUS", payload: ["cliState": .string("running"), "lastObservedAt": .string("2026-12-05T20:00:00Z")], createdAt: Date()), deliverLive: true)
+        }
+        for _ in 0..<100 {
+            if (try await store.cache.lastSequence()) >= 1213, await transport.listCount > before { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let after = await transport.listCount
+        XCTAssertEqual(after, before + 1, "A burst of missing-row status must coalesce to one catalog read")
+        await store.suspend()
+    }
+
     func testCompactRowsDistinguishSameTitleWithoutExposingFullPaths() {
         let a = SessionDescriptor(id: "codex-a", instanceId: "codex.remoteai", title: "验收", state: .idle, updatedAt: Date(),
             workingDirectory: "E:\\Projects\\RemoteAI", threadId: "01a24518-0000-0000-0000-11111111")
@@ -1217,6 +1357,44 @@ private actor CLIReceiptTransport: Transport {
         }
         submittedID = command.commandId
         return CommandResponseEnvelope(ok: true, result: sendResult, error: nil, idempotentReplay: nil)
+    }
+}
+
+private actor DelayedCLIDirectoryTransport: Transport {
+    let base = MockTransport(historyCount: 0, cliMobile: true)
+    private var shouldPause = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var paused = false
+    private(set) var listCount = 0
+    private var historyCount: Int?
+    func setHistoryCount(_ count: Int) { historyCount = count }
+    func pauseNextList() { shouldPause = true }
+    func releaseList() { continuation?.resume(); continuation = nil }
+    var isConnected: Bool { get async { await base.isConnected } }
+    func connect() async throws { try await base.connect() }
+    func disconnect() async { await base.disconnect() }
+    func eventStream() async -> AsyncStream<RemoteEvent> { await base.eventStream() }
+    func healthStream() async -> AsyncStream<TransportHealthEvent> { await base.healthStream() }
+    func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
+        if command.action == "listSessions", command.instanceId == "codex.regression" {
+            listCount += 1
+            let ids = historyCount.map { count in (0..<min(count, Int(command.payload["limit"]?.intValue ?? 100))).map { $0 == 100 ? "01a23702-history" : "history-\($0)" } } ?? ["existing", "new-session", "deleted"]
+            let rows = ids.map {
+                ServerSession(sessionId: $0, runtimeId: command.runtimeId, instanceId: command.instanceId,
+                    externalId: nil, title: $0, canonicalUrl: nil, status: "IDLE",
+                    metadata: ["cliMobile": .bool(true), "cliState": .string("idle"), "lastObservedAt": .string("2026-12-05T19:00:00Z")],
+                    createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1), lastVisited: nil)
+            }
+            if shouldPause {
+                shouldPause = false
+                await withCheckedContinuation { continuation = $0; paused = true }
+            }
+            return CommandResponseEnvelope(ok: true, result: try JSONValue.encode(rows), error: nil, idempotentReplay: nil)
+        }
+        let mapped = RemoteCommand(protocolVersion: command.protocolVersion, commandId: command.commandId,
+            machineId: "my-pc", runtimeId: command.runtimeId, instanceId: command.instanceId,
+            sessionId: command.sessionId, action: command.action, payload: command.payload, createdAt: command.createdAt)
+        return try await base.execute(mapped)
     }
 }
 

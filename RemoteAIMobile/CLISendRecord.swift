@@ -9,9 +9,28 @@ struct CLISendRecord: Codable, Identifiable, Equatable {
     let createdAt: Date
     let nativeQueue: Bool
     var state: CommandState
+    var nativeReceipt: CLINativeReceipt? = nil
+
+    mutating func applyNativeReceipt(_ value: [String: JSONValue]) throws {
+        guard nativeQueue, state == .completed,
+              value["sessionId"]?.stringValue == sessionId,
+              value["commandId"]?.stringValue.flatMap(UUID.init(uuidString:)) == id,
+              let receipt = try value["nativeReceipt"]?.decode(CLINativeReceipt.self),
+              receipt.commandId == id,
+              receipt.queueId.uuidString.lowercased() == value["nativeQueueItemId"]?.stringValue?.lowercased(),
+              receipt.nativeThreadId.uuidString.lowercased() == value["providerSessionId"]?.stringValue?.lowercased(),
+              receipt.deliveryCursor >= 0 else { return }
+        if let known = nativeReceipt {
+            guard known.queueId == receipt.queueId, known.nativeThreadId == receipt.nativeThreadId,
+                  known.deliveryCursor == receipt.deliveryCursor, !known.isConsumed else { return }
+        }
+        nativeReceipt = receipt
+    }
 
     var label: String {
         switch state {
+        case .completed where nativeQueue && nativeReceipt?.isConsumed == true:
+            return "原 CLI 已消费 · 已同步到对话"
         case .completed where nativeQueue:
             return "原 CLI 队列已接收 · 尚未确认对话接收"
         case .queued:
@@ -25,5 +44,30 @@ struct CLISendRecord: Codable, Identifiable, Equatable {
         default:
             return "投递结果待核对 · 请勿重复发送"
         }
+    }
+}
+
+struct CLINativeReceipt: Codable, Equatable {
+    let version: Int
+    let commandId: UUID
+    let queueId: UUID
+    let nativeThreadId: UUID
+    let deliveryCursor: Int64
+    let delivery: String
+    var nativeClientId: UUID?
+    var queuedAtMs: Int64?
+    var consumedAt: String?
+    var nativeMessageId: UUID?
+    var consumptionEventOffset: Int64?
+    var proofKind: String?
+    var deliveryCursorKind: String?
+
+    var isConsumed: Bool {
+        guard version == 1, delivery == "conversation-consumed",
+              nativeClientId != nil, nativeMessageId != nil,
+              proofKind == "native-user-message-client-id-v1",
+              let offset = consumptionEventOffset, offset >= deliveryCursor,
+              let queuedAtMs, let consumedAt, let date = RemoteAIDate.parse(consumedAt) else { return false }
+        return date.timeIntervalSince1970 * 1000 >= Double(queuedAtMs)
     }
 }

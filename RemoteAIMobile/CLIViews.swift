@@ -371,6 +371,26 @@ struct CLIRuntimeView: View {
                     }
                 }
                 Button("加载或刷新历史会话") { Task { await refresh(includeHistory: true) } }
+                if runtime.kind == .codex {
+                    if instances.contains(where: { store.codexSessionsMayHaveMore[$0.id] == true }) {
+                        Button("加载更多历史会话") {
+                            Task {
+                                for instance in instances where store.codexSessionsMayHaveMore[instance.id] == true {
+                                    guard !Task.isCancelled else { return }
+                                    await store.loadMoreCodexSessions(runtime: runtime, instance: instance)
+                                }
+                            }
+                        }
+                    }
+                    Text("搜索仅覆盖已加载的会话。")
+                        .font(.caption).foregroundColor(.secondary)
+                    Text("已加载 \(store.sessions.filter { row in instances.contains { $0.id == row.instanceId } }.count) 条会话")
+                        .font(.caption).foregroundColor(.secondary)
+                    ForEach(instances.filter { store.codexSessionLimits[$0.id, default: 100] >= CLIDirectoryMerge.historyLimit }) { instance in
+                        Text("\(instance.name)：已到每来源 500 条加载上限，搜索不包含更早记录。")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
             }
             ForEach(CLISessionSection.allCases, id: \.self) { category in
                 let rows = sessions(in: category)
@@ -440,6 +460,10 @@ struct CLIRuntimeView: View {
 }
 
 enum CLISessionPresentation {
+    static func taskLabel(_ metadata: [String: JSONValue], stale: Bool) -> String {
+        if metadata["cliState"]?.stringValue == "process_exited" { return CLIStateLabel.taskText("process_exited") }
+        return stale ? "等待同步" : CLIStateLabel.taskText(metadata["cliState"]?.stringValue)
+    }
     static func projectName(_ path: String?) -> String? {
         path?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
     }
@@ -484,7 +508,7 @@ struct CLISessionRowView: View {
             HStack(spacing: 6) {
                 Text(runtime?.kind.displayName ?? "CLI").fontWeight(.medium)
                 Text("·")
-                Text(stale ? "等待同步" : CLIStateLabel.taskText(meta["cliState"]?.stringValue))
+                Text(CLISessionPresentation.taskLabel(meta, stale: stale))
                 Spacer(minLength: 4)
                 Text(CLIComposerPolicy.controlLabel(runtimeId: runtime?.id ?? "", meta))
             }.font(.caption).foregroundColor(stale ? .orange : .secondary)
