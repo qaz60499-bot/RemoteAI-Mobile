@@ -462,7 +462,6 @@ struct CLISessionRowView: View {
     private var unrecoveredErrorCount: Int {
         (store.cliErrorHistoryBySession[session.id] ?? []).filter { !$0.recovered }.count
     }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -484,7 +483,7 @@ struct CLISessionRowView: View {
                 Text("PID \(pid) · \(session.threadId.map { String($0.prefix(8)) } ?? "原生身份待确认")")
                     .font(.caption2).foregroundColor(.secondary)
             }
-            Text("\(CLIComposerPolicy.controlLabel(meta)) · 任务：\(CLIStateLabel.taskText(cliState)) · 同步：\(syncInfo.label)")
+            Text("\(CLIComposerPolicy.controlLabel(runtimeId: store.instances.first(where: { $0.id == session.instanceId })?.runtimeId ?? "", meta)) · 任务：\(CLIStateLabel.taskText(cliState)) · 同步：\(syncInfo.label)")
                 .font(.caption)
                 .foregroundColor(syncInfo.isWarning ? .orange : .secondary)
             if let stage = meta["progressStage"]?.stringValue, !stage.isEmpty {
@@ -1302,11 +1301,12 @@ enum CLIComposerPolicy {
         runtimeId == "runtime.codex" && metadata["controlMode"]?.stringValue == "native-queue"
             && metadata["processAlive"]?.boolValue == true && metadata["sessionScope"]?.stringValue == "current"
             && metadata["nativeRole"]?.stringValue == "primary"
+            && metadata["stale"]?.boolValue != true
     }
 
-    static func controlLabel(_ metadata: [String: JSONValue]) -> String {
+    static func controlLabel(runtimeId: String, _ metadata: [String: JSONValue]) -> String {
         if metadata["controlMode"]?.stringValue == "managed" { return "可控制" }
-        if canSendNative(runtimeId: "runtime.codex", metadata: metadata) { return "可发送 · 原进程" }
+        if canSendNative(runtimeId: runtimeId, metadata: metadata) { return "可发送 · 原进程" }
         return "只读"
     }
 
@@ -1417,7 +1417,8 @@ struct CLIConversationView: View {
     @State private var showTechnicalLogs = false
     @State private var showErrorSheet = false
     @State private var expandedToolGroups = Set<String>()
-    @State private var userAnswer = ""
+    @State private var approvalAnswers: [String: String] = [:]
+    @State private var approvalBusyIds = Set<String>()
     @State private var followsLatest = true
     private var snapshot: [String: JSONValue] { store.cliStatus[session.id] ?? session.cliMetadata ?? [:] }
     private var managedRuntime: Bool {
@@ -1581,10 +1582,32 @@ struct CLIConversationView: View {
                             Text("等待审批：\(item.kind)").font(.headline)
                             Text(item.summary).font(.caption).textSelection(.enabled)
                             if item.kind == "item/tool/requestUserInput" {
-                                TextField("输入给此请求的回答", text: $userAnswer)
-                                Button("提交回答") {
-                                    Task { _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "respondApproval", payload: ["requestId": .string(item.requestId), "decision": .string("allow"), "answer": .string(userAnswer)]); userAnswer = ""; await refresh() }
-                                }.disabled(userAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                let answer = Binding<String>(
+                                    get: { approvalAnswers[item.requestId, default: ""] },
+                                    set: { approvalAnswers[item.requestId] = $0 }
+                                )
+                                TextField("输入给此请求的回答", text: answer)
+                                Button(approvalBusyIds.contains(item.requestId) ? "提交中…" : "提交回答") {
+                                    let requestId = item.requestId
+                                    let submittedAnswer = approvalAnswers[requestId, default: ""]
+                                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !submittedAnswer.isEmpty, online, !approvalBusyIds.contains(requestId) else { return }
+                                    approvalBusyIds.insert(requestId)
+                                    Task {
+                                        let succeeded = await store.cliAction(
+                                            runtime: runtime,
+                                            instance: instance,
+                                            sessionId: session.id,
+                                            action: "respondApproval",
+                                            payload: ["requestId": .string(requestId), "decision": .string("allow"), "answer": .string(submittedAnswer)]
+                                        )
+                                        if succeeded { approvalAnswers.removeValue(forKey: requestId) }
+                                        approvalBusyIds.remove(requestId)
+                                        await refresh()
+                                    }
+                                }
+                                .disabled(answer.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    || !online || approvalBusyIds.contains(item.requestId))
                             } else { HStack {
                                 Button("允许一次") { approval = item }.buttonStyle(.borderedProminent)
                                 Button("拒绝", role: .destructive) { Task { await respond(item, decision: "deny") } }.buttonStyle(.bordered)

@@ -348,11 +348,13 @@ final class CLIMobileTests: XCTestCase {
         let metadata: [String: JSONValue] = ["controlMode": .string("native-queue"), "processAlive": .bool(true), "sessionScope": .string("current"), "nativeRole": .string("primary")]
         XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: metadata))
         XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: metadata))
-        XCTAssertEqual(CLIComposerPolicy.controlLabel(metadata), "可发送 · 原进程")
-        let changes: [[String: JSONValue]] = [["processAlive": .bool(false)], ["sessionScope": .string("history")], ["nativeRole": .string("subtask")], ["controlMode": .string("read-only")]]
+        XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", metadata), "可发送 · 原进程")
+        XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", metadata), "只读")
+        let changes: [[String: JSONValue]] = [["processAlive": .bool(false)], ["sessionScope": .string("history")], ["nativeRole": .string("subtask")], ["controlMode": .string("read-only")], ["stale": .bool(true)]]
         for change in changes {
             let updated = metadata.merging(change) { _, new in new }
             XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: updated))
+            XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", updated), "只读")
         }
     }
 
