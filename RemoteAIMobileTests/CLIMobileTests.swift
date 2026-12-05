@@ -6,7 +6,9 @@ import UIKit
 final class CLIMobileTests: XCTestCase {
     func testNativeConsumptionRequiresBoundIdentityAndCannotRegress() throws {
         let command = UUID(), queue = UUID(), thread = UUID(), client = UUID(), message = UUID()
-        var record = CLISendRecord(id: command, sessionId: "exact-session", text: "same text", createdAt: Date(), nativeQueue: true, state: .completed)
+        // The wire date codec stores milliseconds; use a representable fixture
+        // so full-record equality tests receipt persistence, not clock precision.
+        var record = CLISendRecord(id: command, sessionId: "exact-session", text: "same text", createdAt: Date(timeIntervalSince1970: 1234), nativeQueue: true, state: .completed)
         let receipt = CLINativeReceipt(version: 1, commandId: command, queueId: queue, nativeThreadId: thread,
             deliveryCursor: 10, delivery: "conversation-consumed", nativeClientId: client, queuedAtMs: 1000,
             consumedAt: "1970-01-01T00:00:02Z", nativeMessageId: message, consumptionEventOffset: 20,
