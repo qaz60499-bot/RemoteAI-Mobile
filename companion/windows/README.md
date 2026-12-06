@@ -1,5 +1,24 @@
 # Native CLI consumption receipts
 
+The original-session update adds `cli_native_inbox.py` for Claude Code's native
+authenticated Windows pipe. This requires the matching Windows Agent adapter and
+discovery changes in the staged Windows build; the legacy `deploy.py` below is
+only the older Codex queue integration and cannot activate Claude input by itself.
+
+The Claude helper verifies process creation FILETIME, executable, HOME, native
+registry/session/transcript and the connected pipe's actual server PID. It saves
+an exclusive command intent before one write and never retries an uncertain
+dispatch. The sender remains a `prompting` peer: native hold/refuse policies are
+preserved. `native-inbox-dispatched` means only a completed transport write.
+Consumption requires the exact original transcript's peer `msg_id`, native
+session, sender, body hash, event offset and timestamp; equal text is insufficient.
+The phone keeps pending delivery visible and provides the original composer while
+the receiver is busy. Stop and permission approval remain owned by the terminal.
+
+Run `python -m unittest discover -s companion/windows -q` for both receipt types.
+
+## Earlier Codex queue integration
+
 This companion is versioned with the iOS consumer because the running Windows
 Agent must remain online. It adds two exact, hash-checked hunks to the existing
 short-lived queue/discovery helpers. It does not replace the Agent, start a service,

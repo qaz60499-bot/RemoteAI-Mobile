@@ -263,6 +263,7 @@ jobs:
               --only testMachineRuntimeHierarchyOnIPhone \
               --only testCLICreateAndUpstreamButtonsOpenDistinctSheets \
               --only testNativeCLISendReplyAndReopenHistoryWithoutDuplicates \
+              --only testNativeClaudeSendReplyAndReopenOriginalHistory \
               --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable \
               | tee build/ui-tests.log
           elif [[ '${{ inputs.gate }}' == 'sync' ]]; then

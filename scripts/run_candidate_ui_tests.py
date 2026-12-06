@@ -66,6 +66,7 @@ def run_test(command, evidence):
         # these three CLI cases to cover startup plus their navigation steps.
         cli_cases = ("testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat",
                      "testNativeCLISendReplyAndReopenHistoryWithoutDuplicates",
+                     "testNativeClaudeSendReplyAndReopenOriginalHistory",
                      "testCLICreateAndUpstreamButtonsOpenDistinctSheets",
                      "testCLIChatLongHistoryKeepsComposerAndNavigationUsable")
         if any(part.endswith(cli_cases) for part in command):

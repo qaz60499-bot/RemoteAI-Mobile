@@ -18,10 +18,20 @@ final class RemoteAIMobileUITests: XCTestCase {
 
     func testMachineRuntimeHierarchyOnIPhone() throws {
         let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
         XCTAssertTrue(app.staticTexts["My PC"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.staticTexts["Web"].exists)
         XCTAssertGreaterThan(app.staticTexts["My PC"].frame.minY, 50)
+        for (runtime, title) in [("web", "Web"), ("codex", "Codex"), ("antigravity", "Antigravity")] {
+            let entry = app.buttons["home-runtime-runtime.\(runtime)"]
+            XCTAssertTrue(entry.waitForExistence(timeout: 5))
+            XCTAssertTrue(entry.isHittable)
+            entry.tap()
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
+            app.navigationBars.buttons["Remote AI"].tap()
+        }
+        XCTAssertTrue(app.buttons["home-cli-runtime.cloudcode"].isHittable)
+        XCTAssertTrue(app.buttons["home-cli-runtime.codex"].isHittable)
         openMore(app)
         XCTAssertTrue(app.staticTexts["Web"].exists)
         XCTAssertTrue(app.staticTexts["Codex CLI"].exists)
@@ -141,19 +151,27 @@ final class RemoteAIMobileUITests: XCTestCase {
     }
 
     func testNativeCLISendReplyAndReopenHistoryWithoutDuplicates() throws {
+        try verifyNativeCLISend(claude: false)
+    }
+
+    func testNativeClaudeSendReplyAndReopenOriginalHistory() throws {
+        try verifyNativeCLISend(claude: true)
+    }
+
+    private func verifyNativeCLISend(claude: Bool) throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
         openMore(app)
-        let runtime = app.staticTexts["Codex CLI"]
+        let runtime = app.staticTexts[claude ? "Claude Code CLI" : "Codex CLI"]
         XCTAssertTrue(runtime.waitForExistence(timeout: 5))
         runtime.tap()
-        let row = app.buttons.containing(.staticText, identifier: "原进程同步验收").firstMatch
+        let row = app.buttons.containing(.staticText, identifier: claude ? "Claude 原进程验收" : "原进程同步验收").firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.tap()
         let composer = app.textViews["CLIMessageComposer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.navigationBars.buttons["Codex"].exists,
+        XCTAssertTrue(app.navigationBars.buttons[claude ? "Claude Code" : "Codex"].exists,
                       "Remembering the home focus must preserve the current navigation stack")
         XCTAssertTrue(app.staticTexts["原 CLI 历史已同步"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["可发送 · 原进程"].exists)

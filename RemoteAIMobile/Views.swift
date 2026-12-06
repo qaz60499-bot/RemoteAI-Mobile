@@ -52,6 +52,20 @@ struct RootView: View {
                     }.padding(.vertical, 6)
                     if !store.isPaired { Button("配对 Windows") { showingPair = true } }
                 }
+                Section("功能入口") {
+                    ForEach(store.runtimes.filter { $0.kind != .cloudcode }) { runtime in
+                        NavigationLink(destination: RuntimeView(runtime: runtime)) {
+                            Label(runtime.kind.displayName, systemImage: runtime.kind == .web ? "globe" : "desktopcomputer")
+                        }
+                        .accessibilityIdentifier("home-runtime-\(runtime.id)")
+                    }
+                    ForEach(cliRuntimes) { runtime in
+                        NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
+                            Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
+                        }
+                        .accessibilityIdentifier("home-cli-\(runtime.id)")
+                    }
+                }
                 Section("当前电脑 CLI") {
                     ForEach(currentCLISessions) { session in
                         if let instance = store.instances.first(where: { $0.id == session.instanceId }),
@@ -64,13 +78,6 @@ struct RootView: View {
                     if currentCLISessions.isEmpty {
                         Text("暂未发现运行中的 CLI，可下拉刷新或查看历史会话。")
                             .font(.footnote).foregroundColor(.secondary)
-                    }
-                }
-                Section("会话与模型") {
-                    ForEach(cliRuntimes) { runtime in
-                        NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
-                            Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
-                        }
                     }
                 }
                 if store.displayedMachineState != .online && store.isPaired {

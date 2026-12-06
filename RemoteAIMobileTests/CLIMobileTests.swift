@@ -511,6 +511,30 @@ final class CLIMobileTests: XCTestCase {
             XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: updated))
             XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", updated), "只读")
         }
+        let claude = metadata.merging(["controlMode": .string("native-inbox")]) { _, new in new }
+        XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: claude))
+        XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: claude))
+        for change in changes {
+            XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: claude.merging(change) { _, new in new }))
+        }
+    }
+
+    func testClaudeInboxDispatchIsPendingAndOnlyExactPeerProofCertifiesConsumption() throws {
+        let command = UUID(), thread = UUID()
+        var record = CLISendRecord(id: command, sessionId: "claude-original", text: "follow up", createdAt: Date(), nativeQueue: true, state: .completed)
+        record.nativeInputMode = "native-inbox"
+        XCTAssertEqual(record.label, "已投递 · 待原 CLI 接收或确认")
+        XCTAssertFalse(CLISendRecord.pendingNativeLabel(runtimeId: "runtime.cloudcode").contains("队列已接收"))
+        var receipt = CLINativeReceipt(version: 1, commandId: command, queueId: command, nativeThreadId: thread,
+            deliveryCursor: 120, delivery: "native-inbox-dispatched", nativeClientId: command, queuedAtMs: 1000)
+        XCTAssertFalse(receipt.isConsumed)
+        receipt = CLINativeReceipt(version: 1, commandId: command, queueId: command, nativeThreadId: thread,
+            deliveryCursor: 120, delivery: "conversation-consumed", nativeClientId: command, queuedAtMs: 1000,
+            consumedAt: "1970-01-01T00:00:02.000Z", nativeMessageId: UUID(), consumptionEventOffset: 121,
+            proofKind: "native-peer-message-id-v1")
+        XCTAssertTrue(receipt.isConsumed)
+        receipt.nativeClientId = UUID()
+        XCTAssertFalse(receipt.isConsumed)
     }
 
     @MainActor

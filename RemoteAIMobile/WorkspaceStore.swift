@@ -2982,6 +2982,7 @@ final class WorkspaceStore: ObservableObject {
             guard generation == lifecycleGeneration, machine.id == machineId, !isSuspended else { return false }
             record = cliSendRecords[sessionId]?.first { $0.id == commandId }
                 ?? CLISendRecord(id: commandId, sessionId: sessionId, text: text.trimmingCharacters(in: .whitespacesAndNewlines), createdAt: Date(), nativeQueue: instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai", state: .executing)
+            if record?.nativeQueue == true && runtimeId == "runtime.cloudcode" { record?.nativeInputMode = "native-inbox" }
             if let record { await saveCLISendRecord(record) }
         }
         guard generation == lifecycleGeneration, machine.id == machineId, !isSuspended else { return false }
@@ -3127,7 +3128,7 @@ final class WorkspaceStore: ObservableObject {
             if finalState == .queued {
                 cliReceipts[sessionId] = "Windows 已将指令加入队列，尚未执行。"
             } else if nativeCLI {
-                cliReceipts[sessionId] = "原 CLI 队列已接收，尚未确认对话接收；请勿重复发送。"
+                cliReceipts[sessionId] = CLISendRecord.pendingNativeLabel(runtimeId: runtimeId)
             } else {
                 // A confirmed immediate send can be active before its start event
                 // arrives. An enqueued instruction is not a new active turn.
@@ -3199,7 +3200,7 @@ final class WorkspaceStore: ObservableObject {
                         if replayedState == .queued {
                             cliReceipts[sessionId] = "Windows 已将指令加入队列，尚未执行。"
                         } else if nativeCLI {
-                            cliReceipts[sessionId] = "原 CLI 队列已接收，尚未确认对话接收；请勿重复发送。"
+                            cliReceipts[sessionId] = CLISendRecord.pendingNativeLabel(runtimeId: runtimeId)
                         }
                         if !isCLI { await recoverDelta() }
                         if replayedState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }
@@ -3395,7 +3396,7 @@ final class WorkspaceStore: ObservableObject {
             if finalState == .queued {
                 cliReceipts[message.sessionId] = "Windows 已将指令加入队列，尚未执行。"
             } else if isCLI && instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai" {
-                cliReceipts[message.sessionId] = "原 CLI 队列已接收，尚未确认对话接收；请勿重复发送。"
+                cliReceipts[message.sessionId] = CLISendRecord.pendingNativeLabel(runtimeId: runtimeId)
             } else if isCLI {
                 cliReceipts[message.sessionId] = "Windows 已接收指令。"
             }
@@ -6834,8 +6835,8 @@ final class WorkspaceStore: ObservableObject {
                         await saveCLISendRecord(record)
                     }
                     if !queued { try? await cache.remove(key: Self.pendingCommandKey(command.commandId, machineId: activeMachineId)) }
-                    let nativeQueue = outcome.result?.objectValue?["delivery"]?.stringValue == "native-queue-accepted"
-                    cliReceipts[sessionId] = nativeQueue ? "原 CLI 队列已接收，尚未确认对话接收；请勿重复发送。"
+                    let nativeQueue = ["native-queue-accepted", "native-inbox-dispatched"].contains(outcome.result?.objectValue?["delivery"]?.stringValue ?? "")
+                    cliReceipts[sessionId] = nativeQueue ? CLISendRecord.pendingNativeLabel(runtimeId: command.runtimeId)
                         : queued ? "Windows 已将指令加入队列，尚未执行。" : "已核对 Windows 回执：指令已发送至 CLI。"
                     continue
                 }

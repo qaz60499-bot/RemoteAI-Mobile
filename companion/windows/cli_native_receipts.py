@@ -119,9 +119,46 @@ def finish_capture(capture, receipt, root=None):
     atomic_save(root / 'native-queue-receipts' / (qid + '.json'), record)
 
 
+def begin_inbox_capture(target, command_id, text, root=None):
+    root = root or data_root()
+    if root is None:
+        raise ValueError('Durable RemoteAI receipt storage is unavailable')
+    source = Path(target['path']).resolve()
+    with source.open('rb') as stream:
+        header = stream.readline(256 * 1024)
+    cursor = source.stat().st_size
+    record = dict(version=SCHEMA, transport='claude-inbox', queueId=command_id,
+                  commandId=target['commandId'], nativeThreadId=target['threadId'],
+                  nativeClientId=command_id, sourcePath=str(source), configHome=target['configHome'],
+                  sourceHeaderSHA256=digest(header), deliveryCursor=cursor, scanCursor=cursor,
+                  queuedAtMs=int(time.time() * 1000), inputSHA256=digest(text.encode('utf-8')),
+                  state='dispatched', dispatchDelivery='native-inbox-dispatched')
+    # Exclusive durable intent: a crash or uncertain write never permits replay.
+    path = root / 'native-queue-receipts' / (command_id + '.json')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('x', encoding='utf-8') as stream:
+        stream.write(canonical(record)); stream.flush(); os.fsync(stream.fileno())
+    return record
+
+
 def consumption_event(record, line, offset):
     row = json.loads(line)
     if not isinstance(row, dict): return None
+    if record.get('transport') == 'claude-inbox':
+        origin = row.get('origin', {})
+        if (row.get('type') != 'user' or row.get('sessionId') != record['nativeThreadId']
+                or not isinstance(origin, dict) or origin.get('kind') != 'peer'
+                or origin.get('from') != 'remoteai:paired-user' or origin.get('fromMode') != 'prompting'
+                or origin.get('msg_id') != record.get('nativeClientId')
+                or not valid_uuid(row.get('uuid')) or offset < record['deliveryCursor']
+                or not isinstance(origin.get('body'), str)
+                or digest(origin['body'].encode('utf-8')) != record['inputSHA256']):
+            return None
+        at = datetime.fromisoformat(row['timestamp'].replace('Z', '+00:00'))
+        if at.tzinfo is None or at.timestamp() * 1000 < record['queuedAtMs']:
+            return None
+        return dict(consumedAt=row['timestamp'], nativeMessageId=row['uuid'], consumptionEventOffset=offset,
+                    consumptionEventSHA256=digest(line), proofKind='native-peer-message-id-v1')
     p = row.get('payload', {})
     if not isinstance(p, dict): return None
     item = p.get('item', {})
@@ -150,7 +187,8 @@ def scan_consumption(record):
     if record.get('state') == 'consumed' or not record.get('nativeClientId'):
         return record
     source = Path(record['sourcePath']).resolve()
-    if not source.is_relative_to(Path(record['configHome']).resolve() / 'sessions'):
+    native_directory = 'projects' if record.get('transport') == 'claude-inbox' else 'sessions'
+    if not source.is_relative_to(Path(record['configHome']).resolve() / native_directory):
         raise ValueError('Receipt source moved outside native home')
     with source.open('rb') as stream:
         header = stream.readline(256 * 1024)
@@ -193,7 +231,7 @@ def scan_consumption(record):
 def public_receipt(record, command_id):
     result = {k:record[k] for k in ('version','queueId','nativeThreadId','deliveryCursor')}
     result['commandId'] = command_id
-    result['delivery'] = 'conversation-consumed' if record['state'] == 'consumed' else 'native-queue-accepted'
+    result['delivery'] = 'conversation-consumed' if record['state'] == 'consumed' else record.get('dispatchDelivery', 'native-queue-accepted')
     for key in ('nativeClientId','queuedAtMs','consumedAt','nativeMessageId','consumptionEventOffset','proofKind'):
         if key in record: result[key] = record[key]
     result['deliveryCursorKind'] = record.get('deliveryCursorKind', 'captured-before-submission')
@@ -213,7 +251,7 @@ def enrich_outcome(root, record):
             outcome = json.loads(row[1] or '{}'); value = outcome.get('result', {})
             if (outcome.get('ok') is True and value.get('nativeQueueItemId') == record['queueId']
                     and value.get('providerSessionId') == record['nativeThreadId']
-                    and value.get('commandId') == cid and value.get('delivery') == 'native-queue-accepted'):
+                    and value.get('commandId') == cid and value.get('delivery') == record.get('dispatchDelivery', 'native-queue-accepted')):
                 matches.append((cid,row[1],outcome))
         if len(matches) != 1:
             return False

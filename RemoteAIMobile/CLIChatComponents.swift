@@ -31,6 +31,10 @@ struct CLIConversationComposer: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if runtime.kind == .cloudcode && !instance.isManagedCLI {
+                Text("发送到原会话；若原终端要求确认，请在原终端批准。")
+                    .font(.caption).foregroundColor(.secondary)
+            }
             if queuedCount > 0 {
                 Label("排队中：\(queuedCount) 条", systemImage: "clock")
                     .font(.caption).accessibilityIdentifier("CLIQueuedInstructions")

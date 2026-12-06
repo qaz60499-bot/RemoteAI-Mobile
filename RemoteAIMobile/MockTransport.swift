@@ -65,7 +65,8 @@ actor MockTransport: Transport {
         let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 * 1_000) / 1_000)
         runtimes = [
             ServerRuntime(runtimeId: "runtime.web", kind: "Web", label: "Web", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now),
-            ServerRuntime(runtimeId: "runtime.codex", kind: "Codex", label: "Codex", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now)
+            ServerRuntime(runtimeId: "runtime.codex", kind: "Codex", label: "Codex", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now),
+            ServerRuntime(runtimeId: "runtime.antigravity", kind: "Antigravity", label: "Antigravity", capabilities: ["list", "status"], status: "ready", updatedAt: now)
         ] + (cliMobile ? [ServerRuntime(runtimeId: "runtime.cloudcode", kind: "CloudCode", label: "Cloud Code", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now)] : [])
         instances = [
             ServerInstance(instanceId: "web.chatgpt", runtimeId: "runtime.web", label: "ChatGPT", kind: "chatgpt-web", config: [:], status: "ready", updatedAt: now),
@@ -76,7 +77,8 @@ actor MockTransport: Transport {
         } + (cliMobile ? [
             ServerInstance(instanceId: "cloudcode.remoteai", runtimeId: "runtime.cloudcode", label: "CloudCode", kind: "remoteai-managed-cli", config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")], status: "ready", updatedAt: now),
             ServerInstance(instanceId: "codex.remoteai", runtimeId: "runtime.codex", label: "Codex · RemoteAI", kind: "remoteai-managed-cli", config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")], status: "ready", updatedAt: now),
-            ServerInstance(instanceId: "codex.observed-fixture", runtimeId: "runtime.codex", label: "Codex · Windows", kind: "observed-cli", config: ["cliMobile": .bool(true), "activeProcessCount": .number(1)], status: "limited", updatedAt: now)
+            ServerInstance(instanceId: "codex.observed-fixture", runtimeId: "runtime.codex", label: "Codex · Windows", kind: "observed-cli", config: ["cliMobile": .bool(true), "activeProcessCount": .number(1)], status: "limited", updatedAt: now),
+            ServerInstance(instanceId: "cloudcode.observed-fixture", runtimeId: "runtime.cloudcode", label: "Claude · Windows", kind: "observed-cli", config: ["cliMobile": .bool(true), "activeProcessCount": .number(1)], status: "limited", updatedAt: now)
         ] : [])
         webProjects = [
             WebProjectDescriptor(projectAlias: "g-p-remoteai", projectId: nil, displayName: "RemoteAI", canonicalUrl: "https://chatgpt.com/g/g-p-remoteai/project", lastSeenAt: now, lastOpenedAt: now),
@@ -111,6 +113,13 @@ actor MockTransport: Transport {
                 "lastObservedAt": .string(RemoteAIDate.string(now)), "controlReason": .string("消息直接加入原 CLI 队列。")
             ], createdAt: now, updatedAt: now, lastVisited: now))
             history["native-cli"] = [ServerMessage(messageId: "cli-native-existing", sessionId: "native-cli", role: "assistant", content: "原 CLI 历史已同步", externalId: nil, createdAt: now)]
+            sessions.append(ServerSession(sessionId: "native-claude", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.observed-fixture", externalId: "22222222-2222-4222-8222-222222222222", title: "Claude 原进程验收", canonicalUrl: nil, status: "idle", metadata: [
+                "cliMobile": .bool(true), "controlMode": .string("native-inbox"), "sessionScope": .string("current"),
+                "nativeRole": .string("primary"), "processAlive": .bool(true), "cliState": .string("completed"),
+                "pid": .number(1236), "cwd": .string("D:\\CLI-Test"), "stale": .bool(false),
+                "lastObservedAt": .string(RemoteAIDate.string(now))
+            ], createdAt: now, updatedAt: now, lastVisited: now))
+            history["native-claude"] = [ServerMessage(messageId: "claude-native-existing", sessionId: "native-claude", role: "assistant", content: "原 CLI 历史已同步", externalId: nil, createdAt: now)]
         }
 
         var messages: [ServerMessage] = []
@@ -629,9 +638,10 @@ actor MockTransport: Transport {
         case "sendMessage":
             let text = command.payload["text"]?.stringValue ?? ""
             let sessionId = command.sessionId ?? ""
-            if sessionId == "native-cli" {
+            if sessionId == "native-cli" || sessionId == "native-claude" {
                 Task { await self.simulateNativeQueueResponse(for: command) }
-                response = success(["accepted": .bool(true), "delivery": .string("native-queue-accepted"), "nativeQueueItemId": .string(UUID().uuidString.lowercased()), "providerSessionId": .string("11111111-1111-4111-8111-111111111111")])
+                let claude = sessionId == "native-claude"
+                response = success(["accepted": .bool(true), "delivery": .string(claude ? "native-inbox-dispatched" : "native-queue-accepted"), "nativeQueueItemId": .string(claude ? command.commandId.uuidString.lowercased() : UUID().uuidString.lowercased()), "providerSessionId": .string(claude ? "22222222-2222-4222-8222-222222222222" : "11111111-1111-4111-8111-111111111111")])
                 break
             }
             let user = ServerMessage(messageId: command.commandId.uuidString, sessionId: sessionId, role: "user", content: text, externalId: nil, createdAt: Date())

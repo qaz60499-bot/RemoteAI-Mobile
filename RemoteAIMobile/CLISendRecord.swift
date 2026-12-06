@@ -10,6 +10,13 @@ struct CLISendRecord: Codable, Identifiable, Equatable {
     let nativeQueue: Bool
     var state: CommandState
     var nativeReceipt: CLINativeReceipt? = nil
+    var nativeInputMode: String? = nil
+
+    static func pendingNativeLabel(runtimeId: String) -> String {
+        runtimeId == "runtime.cloudcode"
+            ? "已投递到原 CLI，尚未确认接收；若原终端提示审批，请在原终端确认。请勿重复发送。"
+            : "原 CLI 队列已接收，尚未确认对话接收；请勿重复发送。"
+    }
 
     mutating func applyNativeReceipt(_ value: [String: JSONValue]) throws {
         guard nativeQueue, state == .completed,
@@ -31,6 +38,8 @@ struct CLISendRecord: Codable, Identifiable, Equatable {
         switch state {
         case .completed where nativeQueue && nativeReceipt?.isConsumed == true:
             return "原 CLI 已消费 · 已同步到对话"
+        case .completed where nativeQueue && (nativeInputMode == "native-inbox" || nativeReceipt?.delivery == "native-inbox-dispatched"):
+            return "已投递 · 待原 CLI 接收或确认"
         case .completed where nativeQueue:
             return "原 CLI 队列已接收 · 尚未确认对话接收"
         case .queued:
@@ -65,7 +74,8 @@ struct CLINativeReceipt: Codable, Equatable {
     var isConsumed: Bool {
         guard version == 1, delivery == "conversation-consumed",
               nativeClientId != nil, nativeMessageId != nil,
-              proofKind == "native-user-message-client-id-v1",
+              (proofKind == "native-user-message-client-id-v1"
+                || (proofKind == "native-peer-message-id-v1" && nativeClientId == queueId)),
               let offset = consumptionEventOffset, offset >= deliveryCursor,
               let queuedAtMs, let consumedAt, let date = RemoteAIDate.parse(consumedAt) else { return false }
         return date.timeIntervalSince1970 * 1000 >= Double(queuedAtMs)

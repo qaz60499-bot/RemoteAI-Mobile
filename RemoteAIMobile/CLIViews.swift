@@ -1310,7 +1310,8 @@ struct CLINextCallView: View {
 
 enum CLIComposerPolicy {
     static func canSendNative(runtimeId: String, metadata: [String: JSONValue]) -> Bool {
-        runtimeId == "runtime.codex" && metadata["controlMode"]?.stringValue == "native-queue"
+        ((runtimeId == "runtime.codex" && metadata["controlMode"]?.stringValue == "native-queue")
+            || (runtimeId == "runtime.cloudcode" && metadata["controlMode"]?.stringValue == "native-inbox"))
             && metadata["processAlive"]?.boolValue == true && metadata["sessionScope"]?.stringValue == "current"
             && metadata["nativeRole"]?.stringValue == "primary"
             && metadata["stale"]?.boolValue != true
@@ -1441,7 +1442,7 @@ struct CLIConversationView: View {
     private var nativeSendable: Bool { CLIComposerPolicy.canSendNative(runtimeId: runtime.id, metadata: snapshot) }
     private var sendable: Bool { controllable || nativeSendable }
     private var liveOriginal: Bool {
-        snapshot["processAlive"]?.boolValue == true && snapshot["controlMode"]?.stringValue == "read-only" && runtime.kind == .cloudcode
+        snapshot["processAlive"]?.boolValue == true && snapshot["controlMode"]?.stringValue == "read-only"
     }
     private var managedDestination: InstanceDescriptor? {
         store.instances.first { $0.runtimeId == runtime.id && $0.isManagedCLI }
@@ -1663,20 +1664,20 @@ struct CLIConversationView: View {
                     deliveryUnknown: cliState == "delivery_unknown", queuedCount: queuedCount, sending: $busy)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label(liveOriginal ? "此桌面进程的原会话仍在运行；可直接派生一份可发送的副本，不会停止或改写电脑上的原会话。" : "此桌面进程未接入手机输入。下面的操作不会向原进程发送指令。", systemImage: "lock")
+                    Label(liveOriginal ? "尚未确认原会话的输入通道。刷新后会重新核对，电脑上的原会话继续运行。" : "此桌面进程未接入手机输入。下面的操作不会向原进程发送指令。", systemImage: "lock")
                         .foregroundColor(.secondary)
                     if liveOriginal {
-                        Button("创建可发送的独立副本") { showNativeRecovery = true }
+                        Button("重新核对原会话") { Task { await refresh() } }
                             .buttonStyle(.borderedProminent)
                             .disabled(!online || recoveryBusy)
-                            .accessibilityIdentifier("CLIDeriveLiveSession")
+                            .accessibilityIdentifier("CLIRefreshOriginalSession")
                     }
                     if !liveOriginal {
                         Button("旧进程退出后恢复同一会话") {
                             if snapshot["interruptedManaged"]?.boolValue == true { confirmRecovery = true } else { showNativeRecovery = true }
                         }.disabled(!online || recoveryBusy)
                     }
-                    if managedDestination != nil {
+                    if !liveOriginal && managedDestination != nil {
                         Button(liveOriginal ? "新建独立可发送会话" : "新建可发送的独立会话") { showNewManaged = true }.disabled(!online)
                     }
                 }
