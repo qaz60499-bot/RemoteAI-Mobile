@@ -65,13 +65,22 @@ extension WorkspaceStore {
             return
         }
         do {
+            // The node inventory is local data. Publish it before asking Windows
+            // UI Automation whether its controls are currently accessible.
+            let inventory = try await networkRequest(.make(machineId: expectedMachine, runtimeId: "runtime.system", instanceId: "agent", action: "getDesktopNetwork", payload: ["inventoryOnly": .bool(true)]))
+            guard machine.id == expectedMachine, desktopNetworkContext == context, transport === activeTransport else { return }
+            desktopNetwork = inventory.objectValue ?? [:]
+            desktopNetworkMessage = desktopNetworkPending ? "有一次切换结果待核对，请先核对回执。" : nil
+            // Older Agents return the full status and do not need a second read.
+            guard desktopNetwork["capabilityPending"]?.boolValue == true else { return }
             let result = try await networkRequest(.make(machineId: expectedMachine, runtimeId: "runtime.system", instanceId: "agent", action: "getDesktopNetwork"))
             guard machine.id == expectedMachine, desktopNetworkContext == context, transport === activeTransport else { return }
             desktopNetwork = result.objectValue ?? [:]
             desktopNetworkMessage = desktopNetworkPending ? "有一次切换结果待核对，请先核对回执。" : nil
         } catch {
             guard machine.id == expectedMachine, desktopNetworkContext == context, transport === activeTransport else { return }
-            desktopNetwork = [:]
+            desktopNetwork["canSwitch"] = .bool(false)
+            desktopNetwork["capabilityPending"] = .bool(false)
             desktopNetworkMessage = error.localizedDescription
         }
     }
@@ -229,6 +238,11 @@ extension WorkspaceStore {
     }
 }
 
+private struct DesktopNetworkNode: Identifiable {
+    let id: String
+    let data: [String: JSONValue]
+}
+
 struct ComputerRecoveryView: View {
     @EnvironmentObject var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
@@ -252,9 +266,12 @@ struct ComputerRecoveryView: View {
         }
         return rows.sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
     }
-    private var nodes: [[String: JSONValue]] {
-        (store.desktopNetwork["nodes"]?.arrayValue ?? []).compactMap(\.objectValue).filter {
-            search.isEmpty || ($0["name"]?.stringValue ?? "").localizedCaseInsensitiveContains(search)
+    private var nodes: [DesktopNetworkNode] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (store.desktopNetwork["nodes"]?.arrayValue ?? []).compactMap { value in
+            guard let data = value.objectValue, let id = data["id"]?.stringValue,
+                  query.isEmpty || (data["name"]?.stringValue ?? "").localizedCaseInsensitiveContains(query) else { return nil }
+            return DesktopNetworkNode(id: id, data: data)
         }
     }
     var body: some View {
@@ -296,8 +313,11 @@ struct ComputerRecoveryView: View {
                         Text(matched ? "核心出站与当前节点一致" : "核心出站与当前节点不一致").font(.caption)
                     }
                     if let at = store.desktopNetwork["observedAt"]?.stringValue { Text("检测时间：\(at)").font(.caption2).foregroundColor(.secondary) }
-                    Button(store.desktopNetworkBusy ? "正在处理…" : "检测网络与读取节点") { Task { await store.refreshDesktopNetwork() } }
+                    Button(store.desktopNetworkBusy ? "正在检测…" : "刷新网络与节点") { Task { await store.refreshDesktopNetwork() } }
                         .disabled(store.desktopNetworkBusy)
+                    if store.desktopNetwork["capabilityPending"]?.boolValue == true {
+                        Text("节点已加载，可以搜索；正在检查切换功能…").font(.caption).foregroundColor(.secondary)
+                    }
                     if store.desktopNetworkPending {
                         Button("核对上次切换回执") { Task { await store.reconcileDesktopNodeSwitch() } }.disabled(store.desktopNetworkBusy || store.machine.state != .online)
                         if store.desktopNetwork["revision"]?.stringValue != nil {
@@ -311,8 +331,16 @@ struct ComputerRecoveryView: View {
                 }
                 Section("v2rayN 当前订阅组") {
                     TextField("搜索节点", text: $search)
-                    if nodes.isEmpty { Text("尚无可显示的节点，请先检测电脑网络。").font(.caption).foregroundColor(.secondary) }
-                    ForEach(Array(nodes.enumerated()), id: \.offset) { _, node in
+                    if nodes.isEmpty {
+                        if store.desktopNetworkBusy && store.desktopNetwork["nodes"] == nil {
+                            ProgressView("正在读取电脑节点…")
+                        } else {
+                            Text(search.isEmpty ? "当前订阅组暂无节点。" : "没有匹配的节点。")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    ForEach(nodes) { item in
+                        let node = item.data
                         Button {
                             selection = node
                         } label: {

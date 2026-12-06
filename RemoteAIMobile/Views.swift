@@ -35,10 +35,17 @@ struct RootView: View {
         let runtimeIDs = Set(cliRuntimes.map(\.id))
         let instanceIDs = Set(store.instances.filter { runtimeIDs.contains($0.runtimeId) }.map(\.id))
         return CLISessionDirectory.ordered(store.sessions.filter { session in
-            instanceIDs.contains(session.instanceId) && CLISessionDirectory.section(
+            instanceIDs.contains(session.instanceId) && CLISessionDirectory.isVisibleOnHome(
                 CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id]),
-                activeProcessCount: store.instances.first { $0.id == session.instanceId }?.config["activeProcessCount"]?.intValue) == .current
+                activeProcessCount: store.instances.first { $0.id == session.instanceId }?.config["activeProcessCount"]?.intValue)
         }, category: .current)
+    }
+    private var liveWindowCount: Int {
+        Set(currentCLISessions.compactMap { session -> String? in
+            let meta = CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
+            guard let pid = meta["pid"]?.intValue else { return nil }
+            return "\(pid):\(meta["processStartedAt"]?.stringValue ?? "")"
+        }).count
     }
     var body: some View {
         NavigationView {
@@ -56,7 +63,7 @@ struct RootView: View {
                 Section("功能入口") {
                     ForEach(store.runtimes.filter { $0.kind != .cloudcode }) { runtime in
                         NavigationLink(destination: RuntimeView(runtime: runtime)) {
-                            Label(runtime.kind.displayName, systemImage: runtime.kind == .web ? "globe" : "desktopcomputer")
+                            Label(runtime.kind == .codex ? "Codex 桌面与历史" : runtime.kind.displayName, systemImage: runtime.kind == .web ? "globe" : "desktopcomputer")
                         }
                         .accessibilityIdentifier("home-runtime-\(runtime.id)")
                     }
@@ -66,13 +73,25 @@ struct RootView: View {
                         }
                         .accessibilityIdentifier("home-cli-\(runtime.id)")
                     }
+                    Text("Claude Code / Codex 是电脑客户端分类。打开入口查看已有会话，不会新建终端。")
+                        .font(.caption).foregroundColor(.secondary)
                 }
                 Section("当前电脑 CLI") {
+                    if !currentCLISessions.isEmpty {
+                        Text("\(liveWindowCount) 个运行窗口 · \(currentCLISessions.count) 个会话")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
                     ForEach(currentCLISessions) { session in
                         if let instance = store.instances.first(where: { $0.id == session.instanceId }),
                            let runtime = cliRuntimes.first(where: { $0.id == instance.runtimeId }) {
                             NavigationLink(destination: CLIConversationView(runtime: runtime, instance: instance, session: session)) {
-                                CLISessionRowView(session: session, store: store)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    CLISessionRowView(session: session, store: store)
+                                    if CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])["sessionScope"]?.stringValue == "related" {
+                                        Text("同一窗口的关联会话 · 当前可查看")
+                                            .font(.caption).foregroundColor(.secondary)
+                                    }
+                                }
                             }.accessibilityIdentifier("cli-home-\(session.id)")
                         }
                     }

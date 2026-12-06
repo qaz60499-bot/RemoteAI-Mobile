@@ -2,6 +2,33 @@ import XCTest
 @testable import RemoteAIMobile
 
 final class DesktopNetworkTests: XCTestCase {
+    @MainActor
+    func testNodesAppearBeforeSlowControlCheckAndRemainSearchableAfterFailure() async throws {
+        let transport = DesktopNetworkTransport()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        await transport.useInventoryPhase()
+        await transport.pauseStatus()
+        await transport.failStatus()
+        let loading = Task { await store.refreshDesktopNetwork() }
+        for _ in 0..<100 {
+            if await transport.statusPaused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.desktopNetwork["nodes"]?.arrayValue?.count, 2)
+        XCTAssertTrue(store.desktopNetworkBusy)
+        XCTAssertEqual(store.desktopNetwork["canSwitch"]?.boolValue, false)
+        await store.switchDesktopNode("two")
+        await transport.releaseStatus()
+        await loading.value
+        XCTAssertEqual(store.desktopNetwork["nodes"]?.arrayValue?.count, 2)
+        XCTAssertFalse(store.desktopNetworkBusy)
+        XCTAssertEqual(store.desktopNetwork["canSwitch"]?.boolValue, false)
+        let commands = await transport.commands
+        XCTAssertEqual(commands.filter { $0.action == "getDesktopNetwork" }.count, 2)
+        XCTAssertTrue(commands.allSatisfy { $0.action != "switchDesktopProxyNode" })
+    }
+
     func testErrorProgressSurvivesCacheRoundTrip() throws {
         let record = CLIErrorRecord.fromJSON(["code": .string("HTTP_503"), "retryKind": .string("reconnect"),
             "retryAttempt": .number(1), "maxRetries": .number(5), "retrying": .bool(true)], fallbackSessionId: "fixture")
@@ -136,6 +163,8 @@ private actor DesktopNetworkTransport: Transport {
     private var wrongID = false
     private var revision = String(repeating: "a", count: 64)
     private var shouldPause = false
+    private var inventoryPhase = false
+    private var statusFails = false
     private var continuation: CheckedContinuation<Void, Never>?
     private(set) var statusPaused = false
     var isConnected: Bool { true }
@@ -144,6 +173,8 @@ private actor DesktopNetworkTransport: Transport {
     func eventStream() async -> AsyncStream<RemoteEvent> { AsyncStream { $0.finish() } }
     func healthStream() async -> AsyncStream<TransportHealthEvent> { AsyncStream { $0.finish() } }
     func pauseStatus() { shouldPause = true }
+    func useInventoryPhase() { inventoryPhase = true }
+    func failStatus() { statusFails = true }
     func releaseStatus() { continuation?.resume(); continuation = nil }
     func changeRevision() { revision = String(repeating: "b", count: 64) }
     func setReceipt(status: String, effect: String, wrongID: Bool = false) {
@@ -153,10 +184,18 @@ private actor DesktopNetworkTransport: Transport {
         commands.append(command)
         if command.action == "switchDesktopProxyNode" { throw TransportError.offline }
         if command.action == "getDesktopNetwork" {
+            if inventoryPhase, command.payload["inventoryOnly"]?.boolValue == true {
+                return CommandResponseEnvelope(ok: true, result: .object([
+                    "revision": .string(revision), "canSwitch": .bool(false), "capabilityPending": .bool(true),
+                    "nodes": .array([.object(["id": .string("one"), "name": .string("Node One")]),
+                                     .object(["id": .string("two"), "name": .string("Node Two")])])
+                ]), error: nil, idempotentReplay: nil)
+            }
             if shouldPause {
                 shouldPause = false
                 await withCheckedContinuation { continuation = $0; statusPaused = true }
             }
+            if statusFails { throw TransportError.offline }
             return CommandResponseEnvelope(ok: true, result: .object([
                 "revision": .string(revision), "canSwitch": .bool(true), "currentNodeId": .string("one"),
                 "currentNodeName": .string("Node One")

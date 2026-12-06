@@ -315,6 +315,12 @@ enum CLISessionDirectory {
     static func needsLiveRefresh(_ config: [String: JSONValue], managed: Bool) -> Bool {
         config["cliMobile"]?.boolValue == true && (managed || (config["activeProcessCount"]?.intValue ?? 1) > 0)
     }
+    static func isVisibleOnHome(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil) -> Bool {
+        guard meta["processAlive"]?.boolValue == true, meta["pid"]?.intValue != nil,
+              meta["stale"]?.boolValue != true else { return false }
+        let category = section(meta, activeProcessCount: activeProcessCount)
+        return category == .current || category == .related
+    }
     static func section(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil, managed: Bool = false) -> CLISessionSection {
         if managed, meta["controlMode"]?.stringValue == "managed",
            meta["cliState"]?.stringValue == "recovery_pending" { return .recovery }
@@ -355,7 +361,7 @@ struct CLIRuntimeView: View {
                     Text("连接：\(connectionSummary.label)")
                         .font(.subheadline).fontWeight(.semibold)
                         .foregroundColor(connectionSummary.isOnline ? .green : .orange)
-                    Text("选择会话继续交流，下拉可刷新状态。")
+                    Text("这里显示电脑上的会话，下拉可刷新。只有点击新建才会创建另一个会话。")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 ForEach(instances.filter(\.isManagedCLI)) { instance in
@@ -396,7 +402,7 @@ struct CLIRuntimeView: View {
                 let rows = sessions(in: category)
                 if !rows.isEmpty {
                     Section("\(category.rawValue) · \(rows.count)") {
-                        if category == .current || category == .recovery || category == .managed || !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if category == .current || category == .related || category == .recovery || category == .managed || !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             sessionLinks(rows)
                         } else {
                             DisclosureGroup("查看\(category.rawValue)") { sessionLinks(rows) }

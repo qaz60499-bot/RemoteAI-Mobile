@@ -224,7 +224,7 @@ jobs:
         if: inputs.gate == 'cli'
         run: |
           set -euo pipefail
-          xcodebuild test -project RemoteAIMobile.xcodeproj -scheme RemoteAIMobile -configuration Debug -destination 'platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}' -only-testing:RemoteAIMobileTests/CLIMobileTests -only-testing:RemoteAIMobileTests/AssistantStreamTests | tee build/cli-unit.log
+          xcodebuild test -project RemoteAIMobile.xcodeproj -scheme RemoteAIMobile -configuration Debug -destination 'platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}' -only-testing:RemoteAIMobileTests/CLIMobileTests -only-testing:RemoteAIMobileTests/DesktopNetworkTests -only-testing:RemoteAIMobileTests/AssistantStreamTests | tee build/cli-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'

@@ -5,6 +5,20 @@ import Combine
 @testable import RemoteAIMobile
 
 final class CLIMobileTests: XCTestCase {
+    func testHomeKeepsLiveAmbiguousWindowsVisibleWithoutGrantingNativeInput() {
+        let metadata: [String: JSONValue] = ["processAlive": .bool(true), "pid": .number(77),
+            "nativeRole": .string("primary"), "sessionScope": .string("related"), "controlMode": .string("read-only")]
+        XCTAssertTrue(CLISessionDirectory.isVisibleOnHome(metadata, activeProcessCount: 1))
+        XCTAssertEqual(CLISessionDirectory.section(metadata), .related)
+        XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(metadata, activeProcessCount: 0))
+        var exited = metadata
+        exited["processAlive"] = .bool(false)
+        XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(exited))
+        var child = metadata
+        child["nativeRole"] = .string("subtask")
+        XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(child))
+    }
+
     @MainActor
     func testCLIReconnectWaitsForRetiringReadThenLoadsOriginalSession() async throws {
         let at = Date(timeIntervalSince1970: 1_790_000_000)
