@@ -65,9 +65,11 @@ actor MockTransport: Transport {
         let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 * 1_000) / 1_000)
         runtimes = [
             ServerRuntime(runtimeId: "runtime.web", kind: "Web", label: "Web", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now),
-            ServerRuntime(runtimeId: "runtime.codex", kind: "Codex", label: "Codex", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now),
+            ServerRuntime(runtimeId: "runtime.codex", kind: "Codex", label: "Codex", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now)
+        ] + (cliMobile ? [
+            ServerRuntime(runtimeId: "runtime.cloudcode", kind: "CloudCode", label: "Cloud Code", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now),
             ServerRuntime(runtimeId: "runtime.antigravity", kind: "Antigravity", label: "Antigravity", capabilities: ["list", "status"], status: "ready", updatedAt: now)
-        ] + (cliMobile ? [ServerRuntime(runtimeId: "runtime.cloudcode", kind: "CloudCode", label: "Cloud Code", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now)] : [])
+        ] : [])
         instances = [
             ServerInstance(instanceId: "web.chatgpt", runtimeId: "runtime.web", label: "ChatGPT", kind: "chatgpt-web", config: [:], status: "ready", updatedAt: now),
             ServerInstance(instanceId: "photo", runtimeId: "runtime.web", label: "Photo SaaS", kind: "cached-project", config: [:], status: "ready", updatedAt: now),
