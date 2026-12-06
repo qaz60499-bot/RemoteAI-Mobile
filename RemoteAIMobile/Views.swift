@@ -73,14 +73,8 @@ struct RootView: View {
                         }
                         .accessibilityIdentifier("home-cli-\(runtime.id)")
                     }
-                    Text("Claude Code / Codex 是电脑客户端分类。打开入口查看已有会话，不会新建终端。")
-                        .font(.caption).foregroundColor(.secondary)
                 }
-                Section("当前电脑 CLI") {
-                    if !currentCLISessions.isEmpty {
-                        Text("\(liveWindowCount) 个运行窗口 · \(currentCLISessions.count) 个会话")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
+                Section("当前电脑 CLI · \(liveWindowCount) 窗口 / \(currentCLISessions.count) 会话") {
                     ForEach(currentCLISessions) { session in
                         if let instance = store.instances.first(where: { $0.id == session.instanceId }),
                            let runtime = cliRuntimes.first(where: { $0.id == instance.runtimeId }) {
