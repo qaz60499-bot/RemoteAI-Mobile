@@ -34,9 +34,10 @@ struct RootView: View {
     private var currentCLISessions: [SessionDescriptor] {
         let runtimeIDs = Set(cliRuntimes.map(\.id))
         let instanceIDs = Set(store.instances.filter { runtimeIDs.contains($0.runtimeId) }.map(\.id))
-        return CLISessionDirectory.ordered(store.sessions.filter {
-            instanceIDs.contains($0.instanceId) && CLISessionDirectory.section(
-                CLISessionDirectory.latestMetadata($0.cliMetadata ?? [:], cached: store.cliStatus[$0.id])) == .current
+        return CLISessionDirectory.ordered(store.sessions.filter { session in
+            instanceIDs.contains(session.instanceId) && CLISessionDirectory.section(
+                CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id]),
+                activeProcessCount: store.instances.first { $0.id == session.instanceId }?.config["activeProcessCount"]?.intValue) == .current
         }, category: .current)
     }
     var body: some View {
