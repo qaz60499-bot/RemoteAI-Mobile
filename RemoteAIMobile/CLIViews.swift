@@ -1756,7 +1756,7 @@ struct CLIConversationView: View {
             // to onAppear's visible mutation: that restarts an initial history
             // read while WorkspaceStore still coalesces the cancelled request.
             guard scenePhase == .active else { return }
-            await store.loadSession(session.id)
+            await store.loadCLIConversation(session.id)
             DiagnosticsLog.shared.record("cli_view_history_loaded", fields: [
                 "session": session.id, "rows": String(store.messagesBySession[session.id]?.count ?? 0),
                 "cancelled": String(Task.isCancelled), "online": String(online)

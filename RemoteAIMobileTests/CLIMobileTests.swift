@@ -1,9 +1,78 @@
 import XCTest
 import SwiftUI
 import UIKit
+import Combine
 @testable import RemoteAIMobile
 
 final class CLIMobileTests: XCTestCase {
+    @MainActor
+    func testCLIReconnectWaitsForRetiringReadThenLoadsOriginalSession() async throws {
+        let at = Date(timeIntervalSince1970: 1_790_000_000)
+        let message = ServerMessage(messageId: "original-reply", sessionId: "s", role: "assistant",
+            content: "original session content", externalId: nil, createdAt: at)
+        let transport = CLIReconnectHistoryTransport(page: [message], pauseFirst: true)
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        store.runtimes = [RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")]
+        store.instances = [InstanceDescriptor(id: "codex.existing", runtimeId: "runtime.codex", name: "CLI", subtitle: nil)]
+        store.sessions = [SessionDescriptor(id: "s", instanceId: "codex.existing", title: "Original", state: .idle, updatedAt: at)]
+        let old = Task { await store.loadCLIConversation("s") }
+        for _ in 0..<100 {
+            if await transport.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let paused = await transport.paused
+        XCTAssertTrue(paused)
+        old.cancel()
+        store.machine.state = .offline
+        store.machine.state = .online
+        let recovered = Task { await store.loadCLIConversation("s") }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let readsBeforeRelease = await transport.reads
+        XCTAssertEqual(readsBeforeRelease, 1)
+        await transport.release()
+        await old.value
+        await recovered.value
+        let reads = await transport.reads
+        let sessions = await transport.requestedSessions
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(sessions, ["s", "s"])
+        XCTAssertEqual(store.messagesBySession["s"]?.map(\.id), ["original-reply"])
+        XCTAssertNil(store.errors["s"])
+        await store.suspend()
+    }
+
+    @MainActor
+    func testCLIHistoryPublishesOneReplacementAndNoChangeForIdenticalToolPage() async throws {
+        let at = Date(timeIntervalSince1970: 1_790_000_000)
+        let event = RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: 1, machineId: "my-pc",
+            runtimeId: "runtime.codex", instanceId: "codex.existing", sessionId: "s", type: "TOOL_FINISHED",
+            payload: ["tool": .object(["id": .string("call-1"), "name": .string("Read"), "summary": .string("done")])], createdAt: at)
+        let canonical = try XCTUnwrap(ServerMessage.cliToolEvent(event))
+        let legacy = ChatMessage(id: "tool-s-call-1", sessionId: "s", sequence: nil,
+            role: .tool, kind: .toolEvent, text: "", toolName: "Read", toolStatus: "Running", detail: nil, createdAt: at)
+        let cache = try SQLiteStore.inMemory()
+        try await cache.upsertMessages([legacy])
+        let transport = CLIReconnectHistoryTransport(page: [canonical])
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        store.runtimes = [RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")]
+        store.instances = [InstanceDescriptor(id: "codex.existing", runtimeId: "runtime.codex", name: "CLI", subtitle: nil)]
+        store.sessions = [SessionDescriptor(id: "s", instanceId: "codex.existing", title: "Original", state: .idle, updatedAt: at)]
+        store.messagesBySession["s"] = [legacy]
+        var published: [[String]] = []
+        let observation = store.$messagesBySession.dropFirst().sink { published.append($0["s", default: []].map(\.id)) }
+        await store.loadCLIConversation("s")
+        XCTAssertEqual(published, [[canonical.messageId]], "No intermediate empty transcript")
+        published.removeAll()
+        await store.loadCLIConversation("s")
+        XCTAssertTrue(published.isEmpty, "Unchanged history must not redraw the conversation")
+        let persisted = try await cache.recentMessages(sessionId: "s", limit: 50)
+        XCTAssertEqual(persisted.map(\.id), [canonical.messageId])
+        observation.cancel()
+        await store.suspend()
+    }
+
     func testNativeConsumptionRequiresBoundIdentityAndCannotRegress() throws {
         let command = UUID(), queue = UUID(), thread = UUID(), client = UUID(), message = UUID()
         // The wire date codec stores milliseconds; use a representable fixture
@@ -1296,6 +1365,34 @@ final class CLIQueueEventTests: XCTestCase {
         let actions = await transport.receipts.actions
         XCTAssertFalse(actions.contains("sendMessage"))
         await store.suspend()
+    }
+}
+
+private actor CLIReconnectHistoryTransport: Transport {
+    let page: [ServerMessage]
+    let pauseFirst: Bool
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var paused = false
+    private(set) var reads = 0
+    private(set) var requestedSessions: [String] = []
+    init(page: [ServerMessage], pauseFirst: Bool = false) { self.page = page; self.pauseFirst = pauseFirst }
+    func release() { continuation?.resume(); continuation = nil }
+    var isConnected: Bool { true }
+    func connect() async throws {}
+    func disconnect() async {}
+    func eventStream() async -> AsyncStream<RemoteEvent> { AsyncStream { $0.finish() } }
+    func healthStream() async -> AsyncStream<TransportHealthEvent> { AsyncStream { $0.finish() } }
+    func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
+        guard command.action == "loadRecentMessages" else {
+            throw TransportError.remote("UNEXPECTED_ACTION", command.action)
+        }
+        reads += 1
+        requestedSessions.append(command.sessionId ?? "")
+        if pauseFirst && reads == 1 {
+            await withCheckedContinuation { continuation = $0; paused = true }
+            throw TransportError.disconnected
+        }
+        return CommandResponseEnvelope(ok: true, result: try JSONValue.encode(page), error: nil, idempotentReplay: nil)
     }
 }
 

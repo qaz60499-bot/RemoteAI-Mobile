@@ -2247,6 +2247,19 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    func loadCLIConversation(_ sessionId: String) async {
+        let generation = lifecycleGeneration
+        // A connection change cancels the view task, but an already dispatched
+        // read can still be completing. The new online task must follow that
+        // read instead of being silently dropped by loadSession's coalescing.
+        while sessionLoads.contains(sessionId) {
+            do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+            guard generation == lifecycleGeneration, !isSuspended else { return }
+        }
+        guard !Task.isCancelled, generation == lifecycleGeneration, !isSuspended else { return }
+        await loadSession(sessionId)
+    }
+
     func loadSession(_ sessionId: String, remoteRevision: Date? = nil, preferCache: Bool = true) async {
         guard sessionLoads.insert(sessionId).inserted else { return }
         defer { sessionLoads.remove(sessionId) }
@@ -2363,9 +2376,10 @@ final class WorkspaceStore: ObservableObject {
             }
             try? await cache.upsertMessages(authoritativeItems)
             if route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode" {
-                await removeLegacyCLIToolRows(replacedBy: authoritativeItems, sessionId: sessionId)
+                await mergeCLIHistory(authoritativeItems, sessionId: sessionId)
+            } else {
+                merge(authoritativeItems, into: sessionId)
             }
-            merge(authoritativeItems, into: sessionId)
             // A user-requested Provider resync has now reconciled actual history.
             // Discard any older coalesced delta display for this exact Chat,
             // otherwise a stale 3U1A snapshot can hide the newly fetched reply.
@@ -2467,6 +2481,7 @@ final class WorkspaceStore: ObservableObject {
             }
         } catch {
             guard generation == lifecycleGeneration, !isSuspended else { return }
+            if error is CancellationError, ["runtime.codex", "runtime.cloudcode"].contains(route.runtimeId) { return }
             if route.runtimeId == "runtime.web", !preferCache {
                 errors[sessionId] = error.localizedDescription
                 webChatRecoveryNotesBySession[sessionId] = "历史正文同步失败：\(error.localizedDescription)。本地缓存已保留。"
@@ -2896,9 +2911,10 @@ final class WorkspaceStore: ObservableObject {
             }
             try? await cache.upsertMessages(page.items)
             if let route = routeForSession(sessionId), ["runtime.codex", "runtime.cloudcode"].contains(route.runtimeId) {
-                await removeLegacyCLIToolRows(replacedBy: page.items, sessionId: sessionId)
+                await mergeCLIHistory(page.items, sessionId: sessionId)
+            } else {
+                merge(page.items, into: sessionId)
             }
-            merge(page.items, into: sessionId)
             if isWebRemoteRead && !page.items.isEmpty
                 && page.serverStartProven != true
                 && page.items.allSatisfy({ previousMessageIDs.contains($0.id) }) {
@@ -5707,8 +5723,7 @@ final class WorkspaceStore: ObservableObject {
             if event.runtimeId == "runtime.codex" || event.runtimeId == "runtime.cloudcode" {
                 guard let canonical = ServerMessage.cliToolEvent(event) else { return }
                 let message = canonical.chatMessage
-                await removeLegacyCLIToolRows(replacedBy: [message], sessionId: sessionId)
-                merge([message], into: sessionId)
+                await mergeCLIHistory([message], sessionId: sessionId)
                 try? await cache.upsertMessages([message])
                 markLiveRunActivity(sessionId: sessionId, at: event.createdAt)
                 if event.type == "TOOL_STARTED" { setSessionState(sessionId, .busy) }
@@ -6981,14 +6996,19 @@ final class WorkspaceStore: ObservableObject {
         ])
     }
 
-    private func removeLegacyCLIToolRows(replacedBy incoming: [ChatMessage], sessionId: String) async {
+    private func mergeCLIHistory(_ incoming: [ChatMessage], sessionId: String) async {
+        var legacyIDs = Set<String>()
         for message in incoming where message.id.hasPrefix("cli-tool-event-") {
             guard let raw = try? JSONSerialization.jsonObject(with: Data(message.text.utf8)),
                   let tool = raw as? [String: Any], let toolId = tool["id"] as? String else { continue }
-            let legacyId = "tool-\(sessionId)-\(toolId)"
-            messagesBySession[sessionId]?.removeAll { $0.id == legacyId }
-            try? await cache.deleteMessage(id: legacyId)
+            legacyIDs.insert("tool-\(sessionId)-\(toolId)")
         }
+        // Publish the replacement once, before yielding to cache writes. An
+        // unchanged tool page must not invalidate the whole conversation for
+        // every tool, nor briefly remove old rows before their replacements.
+        let visibleLegacyIDs = Set(messagesBySession[sessionId, default: []].map(\.id)).intersection(legacyIDs)
+        merge(incoming, into: sessionId, removing: visibleLegacyIDs)
+        for id in legacyIDs { try? await cache.deleteMessage(id: id) }
     }
 
     private func merge(_ incoming: [ChatMessage], into sessionId: String, removing removedIDs: Set<String> = []) {
