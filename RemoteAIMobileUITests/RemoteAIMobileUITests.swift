@@ -185,7 +185,11 @@ final class RemoteAIMobileUITests: XCTestCase {
         // UIKit accessibility omits the value attribute for an empty UITextView.
         // Require the editor to exist so a missing element cannot pass as empty.
         let inputCleared = NSPredicate { _, _ in
-            composer.exists && (composer.value as? String ?? "").isEmpty
+            // XCTest may retain the focused UITextView's pre-send AX snapshot.
+            // Re-query the hierarchy on every poll so the accepted-send clear is
+            // observed from the current accessibility snapshot, not the stale handle.
+            let currentComposer = app.textViews["CLIMessageComposer"]
+            return currentComposer.exists && (currentComposer.value as? String ?? "").isEmpty
         }
         expectation(for: inputCleared, evaluatedWith: composer)
         waitForExpectations(timeout: 10)
