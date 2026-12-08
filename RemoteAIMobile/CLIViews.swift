@@ -654,6 +654,11 @@ struct CLICreateView: View {
     @Environment(\.dismiss) var dismiss
     let runtime: RuntimeDescriptor
     let instance: InstanceDescriptor
+    var initialTitle: String? = nil
+    var initialProjectPath: String? = nil
+    var initialMessage: String? = nil
+    var initialCommandId: UUID? = nil
+    var onCreated: ((SessionDescriptor, Bool) -> Void)? = nil
     @State private var upstreamId = ""
     @State private var model = ""
     @State private var title = ""
@@ -698,13 +703,31 @@ struct CLICreateView: View {
                     Button(busy ? "创建中…" : "创建") {
                         busy = true
                         Task {
-                            if await store.createSession(runtime: runtime, instance: instance, title: title, model: model, codexProjectPath: projectPath, upstreamId: upstreamId, cliPermissionMode: allowProjectWrites ? "workspace-write" : "read-only", cliAccountSlot: account?.slot, cliAccountFingerprint: account?.fingerprint) { dismiss() }
+                            if let created = await store.createSessionWithResult(
+                                runtime: runtime, instance: instance, title: title, model: model,
+                                codexProjectPath: projectPath, upstreamId: upstreamId,
+                                cliPermissionMode: allowProjectWrites ? "workspace-write" : "read-only",
+                                cliAccountSlot: account?.slot, cliAccountFingerprint: account?.fingerprint
+                            ) {
+                                var sendAccepted = true
+                                if let initialMessage, !initialMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    sendAccepted = await store.send(
+                                        text: initialMessage, runtimeId: runtime.id, instanceId: instance.id,
+                                        sessionId: created.id, commandId: initialCommandId ?? UUID()
+                                    )
+                                }
+                                onCreated?(created, sendAccepted)
+                                dismiss()
+                            }
                             busy = false
                         }
                     }.disabled(busy || !selectionValid)
                 }
             }
-            .onAppear { projectPath = instance.config["projectPath"]?.stringValue ?? "" }
+            .onAppear {
+                title = initialTitle ?? ""
+                projectPath = initialProjectPath ?? instance.config["projectPath"]?.stringValue ?? ""
+            }
         }
     }
 }
@@ -1338,11 +1361,17 @@ struct CLINextCallView: View {
 
 enum CLIComposerPolicy {
     static func canSendNative(runtimeId: String, metadata: [String: JSONValue]) -> Bool {
-        ((runtimeId == "runtime.codex" && metadata["controlMode"]?.stringValue == "native-queue")
-            || (runtimeId == "runtime.cloudcode" && metadata["controlMode"]?.stringValue == "native-inbox"))
-            && metadata["processAlive"]?.boolValue == true && metadata["sessionScope"]?.stringValue == "current"
-            && metadata["nativeRole"]?.stringValue == "primary"
-            && metadata["stale"]?.boolValue != true
+        guard metadata["processAlive"]?.boolValue == true,
+              metadata["stale"]?.boolValue != true else { return false }
+        let scope = metadata["sessionScope"]?.stringValue
+        let role = metadata["nativeRole"]?.stringValue
+        if runtimeId == "runtime.codex", metadata["controlMode"]?.stringValue == "native-queue" {
+            return (scope == "current" || scope == "related") && role == "primary"
+                || (scope == "subtask" && role == "subtask")
+        }
+        return runtimeId == "runtime.cloudcode"
+            && metadata["controlMode"]?.stringValue == "native-inbox"
+            && scope == "current" && role == "primary"
     }
 
     static func controlLabel(runtimeId: String, _ metadata: [String: JSONValue]) -> String {
@@ -1351,8 +1380,8 @@ enum CLIComposerPolicy {
         return "可新建托管会话"
     }
 
-    static func canSubmit(_ text: String, controllable: Bool, online: Bool, busy: Bool, deliveryUnknown: Bool = false, hasPendingReceipt: Bool = false) -> Bool {
-        controllable && online && !busy && (!deliveryUnknown || hasPendingReceipt)
+    static func canSubmit(_ text: String, online: Bool, busy: Bool, deliveryUnknown: Bool = false, hasPendingReceipt: Bool = false) -> Bool {
+        online && !busy && (!deliveryUnknown || hasPendingReceipt)
             && (hasPendingReceipt || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
@@ -1441,11 +1470,17 @@ struct CLIConversationView: View {
     let runtime: RuntimeDescriptor
     let instance: InstanceDescriptor
     let session: SessionDescriptor
+    var initialDraft: String? = nil
     @State private var search = ""
     @State private var confirmStop = false
     @State private var confirmRecovery = false
     @State private var approval: CLIApproval?
     @State private var busy = false
+    @State private var composerDraft = ""
+    @State private var continuationDraft: String?
+    @State private var pendingContinuation: (id: UUID, text: String)?
+    @State private var continuationSessionId: String?
+    @State private var openContinuation = false
     @State private var stopping = false
     @State private var recoveryBusy = false
     @State private var showProcessDetails = false
@@ -1469,8 +1504,9 @@ struct CLIConversationView: View {
     private var controllable: Bool { managedRuntime && snapshot["controlMode"]?.stringValue == "managed" }
     private var nativeSendable: Bool { CLIComposerPolicy.canSendNative(runtimeId: runtime.id, metadata: snapshot) }
     private var sendable: Bool { controllable || nativeSendable }
-    private var liveOriginal: Bool {
-        snapshot["processAlive"]?.boolValue == true && snapshot["controlMode"]?.stringValue == "read-only"
+    private var continuationSession: SessionDescriptor? {
+        guard let continuationSessionId else { return nil }
+        return store.sessions.first { $0.id == continuationSessionId }
     }
     private var managedDestination: InstanceDescriptor? {
         store.instances.first { $0.runtimeId == runtime.id && $0.isManagedCLI }
@@ -1696,44 +1732,25 @@ struct CLIConversationView: View {
                 Text(CLIErrorRecord.redactSensitiveText(error)).font(.caption)
                     .foregroundColor(.red).lineLimit(2).padding(6)
             }
-            if sendable {
-                CLIConversationComposer(runtime: runtime, instance: instance, session: session,
-                    active: active, online: online, stopping: stopping,
-                    deliveryUnknown: cliState == "delivery_unknown", queuedCount: queuedCount, sending: $busy)
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label(liveOriginal ? "此会话仍在运行。创建托管副本后即可从手机继续发送，原进程会保持运行。" : "此记录尚未连接手机发送入口。可以恢复此会话，或新建托管会话后发送。", systemImage: "arrow.turn.down.right")
-                        .foregroundColor(.secondary)
-                    if liveOriginal {
-                        Button("重新核对原会话") { Task { await refresh() } }
-                            .buttonStyle(.bordered)
-                            .disabled(!online || recoveryBusy)
-                            .accessibilityIdentifier("CLIRefreshOriginalSession")
-                    }
-                    if !liveOriginal {
-                        Button("恢复会话以继续发送") {
-                            if snapshot["interruptedManaged"]?.boolValue == true { confirmRecovery = true } else { showNativeRecovery = true }
-                        }.disabled(!online || recoveryBusy)
-                    }
-                    if liveOriginal && runtime.kind == .cloudcode {
-                        Button("创建可发送副本") { showNativeRecovery = true }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!online || recoveryBusy)
-                            .accessibilityIdentifier("CLICreateSendableCopy")
-                    } else if managedDestination != nil {
-                        Button("新建可发送会话") { showNewManaged = true }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!online)
-                            .accessibilityIdentifier("CLICreateSendableSession")
-                    } else {
-                        NavigationLink("前往会话列表创建可发送会话", destination: CLIRuntimeView(runtime: runtime))
-                    }
-                }
-                .font(.footnote)
-                .frame(maxWidth: .infinity, alignment: .leading).padding()
-                .accessibilityIdentifier("CLIManagedSendOptions")
+            if !sendable && continuationSessionId == nil {
+                Text("发送时会创建一个托管会话，并沿用当前项目路径。")
+                    .font(.caption).foregroundColor(.secondary).padding(.horizontal)
+                    .accessibilityIdentifier("CLIManagedSendRouteNotice")
             }
+            if !sendable && managedDestination == nil {
+                NavigationLink("前往会话列表创建托管会话", destination: CLIRuntimeView(runtime: runtime))
+                    .font(.caption).padding(.horizontal)
+            }
+            CLIConversationComposer(runtime: runtime,
+                instance: continuationSession.flatMap { target in store.instances.first { $0.id == target.instanceId } } ?? instance,
+                session: continuationSession ?? session,
+                active: continuationSession?.state == .busy || active,
+                online: online, stopping: stopping,
+                deliveryUnknown: continuationSessionId == nil && cliState == "delivery_unknown",
+                queuedCount: continuationSession?.cliMetadata?["queuedInstructionCount"]?.intValue ?? queuedCount,
+                sending: $busy, text: $composerDraft, sendInstruction: sendFromConversation)
         }
+        .background(continuationNavigation)
         .navigationTitle(session.title).navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "搜索当前输出")
         .toolbar {
@@ -1749,6 +1766,9 @@ struct CLIConversationView: View {
                 Toggle("显示技术日志", isOn: $showTechnicalLogs)
                 NavigationLink("切换对话", destination: CLIRuntimeView(runtime: runtime))
                 Button("处理故障") { showComputerRecovery = true }
+                if !sendable && (runtime.kind == .cloudcode || snapshot["processAlive"]?.boolValue != true) {
+                    Button("复制或恢复原会话历史") { showNativeRecovery = true }
+                }
                 if controllable && !active { Button("模型与中转站") { showNextCall = true } }
                 if controllable {
                     Button("停止", role: .destructive) { confirmStop = true }
@@ -1782,9 +1802,28 @@ struct CLIConversationView: View {
             CLINativeRecoveryView(runtime: runtime, instance: instance, session: session).environmentObject(store)
         }
         .sheet(isPresented: $showComputerRecovery) { ComputerRecoveryView(session: session).environmentObject(store) }
-        .sheet(isPresented: $showNewManaged) {
+        .sheet(isPresented: $showNewManaged, onDismiss: {
+            if continuationSessionId != nil { openContinuation = true }
+        }) {
             if let managedDestination {
-                CLICreateView(runtime: runtime, instance: managedDestination).environmentObject(store)
+                CLICreateView(runtime: runtime, instance: managedDestination,
+                    initialTitle: "继续 · \(session.title)",
+                    initialProjectPath: session.workingDirectory,
+                    initialMessage: pendingContinuation?.text,
+                    initialCommandId: pendingContinuation?.id,
+                    onCreated: { created, accepted in
+                        continuationSessionId = created.id
+                        let deliveryUnknown = pendingContinuation.map { store.commandStates[$0.id] == .unknown } ?? false
+                        if accepted || deliveryUnknown {
+                            composerDraft = ""
+                            continuationDraft = nil
+                        } else {
+                            continuationDraft = pendingContinuation?.text
+                        }
+                        pendingContinuation = nil
+                    }).environmentObject(store)
+            } else {
+                CLIRuntimeView(runtime: runtime).environmentObject(store)
             }
         }
         .sheet(isPresented: $showNextCall) { CLINextCallView(runtime: runtime, instance: instance, session: session).environmentObject(store) }
@@ -1797,7 +1836,11 @@ struct CLIConversationView: View {
             Button("取消", role: .cancel) { approval = nil }
             Button("允许一次") { if let item = approval { Task { await respond(item, decision: "allow") } }; approval = nil }
         } message: { Text(approval?.summary ?? "") }
-        .onAppear { visible = true; store.focusCLISession(session.id) }
+        .onAppear {
+            visible = true
+            store.focusCLISession(session.id)
+            if composerDraft.isEmpty, let initialDraft { composerDraft = initialDraft }
+        }
         .onDisappear { visible = false }
         .task(id: "\(scenePhase == .active)-\(online)") {
             // SwiftUI cancels this task when the view disappears. Do not key it
@@ -1827,6 +1870,41 @@ struct CLIConversationView: View {
                 }
             }
         }
+    }
+    @ViewBuilder
+    private var continuationNavigation: some View {
+        if let continuationSession,
+           let targetInstance = store.instances.first(where: { $0.id == continuationSession.instanceId }),
+           let targetRuntime = store.runtimes.first(where: { $0.id == targetInstance.runtimeId }) {
+            NavigationLink(
+                destination: CLIConversationView(runtime: targetRuntime, instance: targetInstance, session: continuationSession, initialDraft: continuationDraft).environmentObject(store),
+                isActive: $openContinuation
+            ) { EmptyView() }.hidden()
+        }
+    }
+    private func sendFromConversation(_ text: String, commandId: UUID) async -> Bool {
+        if let continuationSession, let targetInstance = store.instances.first(where: { $0.id == continuationSession.instanceId }) {
+            let accepted = await store.send(text: text, runtimeId: runtime.id, instanceId: targetInstance.id,
+                sessionId: continuationSession.id, commandId: commandId)
+            openContinuation = true
+            return accepted
+        }
+        if sendable {
+            return await store.send(text: text, runtimeId: runtime.id, instanceId: instance.id,
+                sessionId: session.id, commandId: commandId)
+        }
+        var destination = managedDestination
+        if destination == nil {
+            await store.refreshCLIWorkbench()
+            destination = managedDestination
+        }
+        guard destination != nil else {
+            store.errors[session.id] = "托管发送入口正在同步；消息仍保留在输入框中，请稍候重试。"
+            return false
+        }
+        pendingContinuation = (id: commandId, text: text)
+        showNewManaged = true
+        return false
     }
     private func recordHistoryLoad(startedAt: Date) {
         let durationMs = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))

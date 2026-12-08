@@ -3526,7 +3526,28 @@ final class WorkspaceStore: ObservableObject {
         cliAccountSlot: Int? = nil,
         cliAccountFingerprint: String? = nil
     ) async -> Bool {
-        guard creatingSessions.insert(instance.id).inserted else { return false }
+        await createSessionWithResult(
+            runtime: runtime, instance: instance, title: title, model: model,
+            reasoningEffort: reasoningEffort, projectAlias: projectAlias, codexProjectPath: codexProjectPath,
+            upstreamId: upstreamId, cliPermissionMode: cliPermissionMode,
+            cliAccountSlot: cliAccountSlot, cliAccountFingerprint: cliAccountFingerprint
+        ) != nil
+    }
+
+    func createSessionWithResult(
+        runtime: RuntimeDescriptor,
+        instance: InstanceDescriptor,
+        title: String,
+        model: String = "",
+        reasoningEffort: String = "",
+        projectAlias: String? = nil,
+        codexProjectPath: String? = nil,
+        upstreamId: String? = nil,
+        cliPermissionMode: String? = nil,
+        cliAccountSlot: Int? = nil,
+        cliAccountFingerprint: String? = nil
+    ) async -> SessionDescriptor? {
+        guard creatingSessions.insert(instance.id).inserted else { return nil }
         defer { creatingSessions.remove(instance.id) }
         let generation = lifecycleGeneration
         let effectiveTitle = title.isEmpty ? "New Session" : title
@@ -3559,7 +3580,7 @@ final class WorkspaceStore: ObservableObject {
         }
         guard machine.state == .online else {
             errors[instance.id] = "PC Offline — new sessions are not queued automatically."
-            return false
+            return nil
         }
         let activeTransport = transport
         let activeMachineId = machine.id
@@ -3567,9 +3588,9 @@ final class WorkspaceStore: ObservableObject {
         let operationKey = "createSession.\(runtime.id).\(instance.id).\(effectiveTitle).\(model).\(reasoningEffort).\(projectAlias ?? codexProjectPath ?? "")"
         do {
             let commandId = await pendingOperationCommandId(key: operationKey, machineId: activeMachineId)
-            guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
+            guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
             if let created = try await activeTransport.createSession(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, payload: payload, commandId: commandId) {
-                guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, machine.state == .online, !isSuspended else { return false }
+                guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, machine.state == .online, !isSuspended else { return nil }
                 await finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
                 sessionRevisions[instance.id, default: 0] &+= 1
                 sessions.removeAll { $0.id == created.id }
@@ -3577,30 +3598,30 @@ final class WorkspaceStore: ObservableObject {
                 if instance.isManagedCLI { focusCLISession(created.id) }
                 errors[instance.id] = nil
                 await persistMetadata()
-                return true
+                return created
             } else if activeTransport is MockTransport {
-                guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
+                guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
                 await finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
                 sessionRevisions[instance.id, default: 0] &+= 1
                 let local = SessionDescriptor(id: UUID().uuidString, instanceId: instance.id, title: title.isEmpty ? (runtime.kind == .web || runtime.kind == .antigravity ? "New Chat" : "New Session") : title, state: .idle, updatedAt: Date())
                 sessions.insert(local, at: 0)
                 errors[instance.id] = nil
                 await persistMetadata()
-                return true
+                return local
             } else {
-                guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
+                guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
                 // The command may have reached Windows even if the transport
                 // cannot decode a Session. Do not claim success or discard the
                 // original idempotency key; an explicit retry must reuse it.
                 errors[instance.id] = "Chat creation outcome is unverified. No Chat identity returned; Retry uses the original command ID."
-                return false
+                return nil
             }
         } catch {
             if generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended {
                 if !isUnknownDelivery(error) { await finishPendingOperation(key: operationKey, machineId: activeMachineId) }
                 errors[instance.id] = error.localizedDescription
             }
-            return false
+            return nil
         }
     }
 

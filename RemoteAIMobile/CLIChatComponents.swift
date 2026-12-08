@@ -15,7 +15,8 @@ struct CLIConversationComposer: View {
     let deliveryUnknown: Bool
     let queuedCount: Int64
     @Binding var sending: Bool
-    @State private var text = ""
+    @Binding var text: String
+    let sendInstruction: (String, UUID) async -> Bool
     @State private var pendingSend: (id: UUID, text: String)?
     @StateObject private var speech = SpeechInputController()
     @State private var speechPrefix = ""
@@ -25,7 +26,7 @@ struct CLIConversationComposer: View {
         pendingSend.map { store.commandStates[$0.id] == .unknown } ?? false
     }
     private var canSubmit: Bool {
-        CLIComposerPolicy.canSubmit(text, controllable: true, online: online,
+        CLIComposerPolicy.canSubmit(text, online: online,
             busy: sending || stopping || speech.isRecording || speech.isStarting,
             deliveryUnknown: deliveryUnknown, hasPendingReceipt: unknownReceipt)
     }
@@ -88,7 +89,7 @@ struct CLIConversationComposer: View {
         pendingSend = attempt
         sending = true
         Task {
-            let accepted = await store.send(text: attempt.text, runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id, commandId: attempt.id)
+            let accepted = await sendInstruction(attempt.text, attempt.id)
             if accepted, text == attempt.text {
                 text = ""
                 if visible, scenePhase == .active {
@@ -97,8 +98,10 @@ struct CLIConversationComposer: View {
             }
             if store.commandStates[attempt.id] != .unknown { pendingSend = nil }
             sending = false
-            if accepted {
-                await store.loadSession(session.id, preferCache: false)
+            if accepted, !instance.isManagedCLI {
+                // Native desktop sends have no RemoteAI message event until the
+                // original CLI accepts the instruction. One status refresh imports
+                // that echo; managed sends already arrive through the live event stream.
                 _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "getSessionStatus")
             }
         }
@@ -109,19 +112,53 @@ struct CLIMessageBody: View, Equatable {
     let text: String
     var monospaced = false
     @State private var showFullText = false
+    @State private var expandedSource: String?
+    @State private var expandedText: String?
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.text == rhs.text && lhs.monospaced == rhs.monospaced }
     var body: some View {
-        let clean = CLIConversationFormatter.cleanNaturalText(text)
-        let large = MessageRenderingPolicy.isLarge(clean) || clean.count > 2000
+        // Streaming transcripts can grow to many megabytes. Keep body evaluation
+        // bounded; full cleanup is deferred off the main actor until explicitly opened.
+        let preview = CLIMessageRenderPolicy.preview(text)
+        let large = preview.isLarge
+        let fullText = expandedSource != nil ? (expandedText ?? preview) : preview
         VStack(alignment: .leading, spacing: 6) {
-            Text(large ? String(clean.prefix(2000)) : clean)
+            Text(large ? String(preview.suffix(2000)) : preview)
                 .font(monospaced ? .system(.caption, design: .monospaced) : .body)
                 .lineLimit(large ? 12 : nil).textSelection(.enabled)
-            if large {
-                Button("查看全文") { showFullText = true }.font(.caption).buttonStyle(.borderless)
+            if large && !showFullText {
+                Button("查看全文") {
+                    expandedSource = nil
+                    expandedText = nil
+                    showFullText = true
+                }.font(.caption).buttonStyle(.borderless)
             }
         }
-        .sheet(isPresented: $showFullText) { TextSelectionSheet(text: clean, monospaced: monospaced) }
+        .task(id: showFullText) {
+            guard showFullText else { return }
+            let source = text
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            let rendered = await Task.detached(priority: .userInitiated) {
+                CLIConversationFormatter.cleanNaturalText(source)
+            }.value
+            guard !Task.isCancelled, text == source, showFullText else { return }
+            expandedSource = source
+            expandedText = rendered
+        }
+        .sheet(isPresented: $showFullText) { TextSelectionSheet(text: fullText, monospaced: monospaced) }
+    }
+}
+
+enum CLIMessageRenderPolicy {
+    struct Preview {
+        let text: String
+        let isLarge: Bool
+    }
+
+    static func preview(_ source: String, characterLimit: Int = 6000) -> Preview {
+        let bounded = String(source.suffix(max(1, characterLimit)))
+        let cleaned = CLIConversationFormatter.cleanNaturalText(bounded)
+        return Preview(text: cleaned, isLarge: source.utf8.prefix(4001).count > 4000 || cleaned.count > 2000)
     }
 }
 

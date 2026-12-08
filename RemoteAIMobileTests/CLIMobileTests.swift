@@ -267,6 +267,15 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertTrue(window.hasMore)
     }
 
+    func testCLIMessagePreviewBoundsLargeTranscriptWorkAndKeepsRecentTail() {
+        let source = String(repeating: "early output ", count: 200_000) + "REMOTEAI_RECENT_TAIL"
+        let preview = CLIMessageRenderPolicy.preview(source)
+        XCTAssertTrue(preview.isLarge)
+        XCTAssertTrue(preview.text.hasSuffix("REMOTEAI_RECENT_TAIL"))
+        XCTAssertLessThanOrEqual(preview.text.count, 6_000)
+        XCTAssertFalse(preview.text.contains("early output"))
+    }
+
     @MainActor
     func testDismissKeyboardCommitsCompositionAndPreservesDraftWithoutSending() {
         var draft = ""
@@ -599,13 +608,19 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertFalse(pending.contains { $0.commandId == id })
     }
 
-    func testNativeSendCapabilityRequiresLivePrimaryCurrentCodex() {
+    func testNativeSendCapabilityRequiresExactLiveNonHistorySession() {
         let metadata: [String: JSONValue] = ["controlMode": .string("native-queue"), "processAlive": .bool(true), "sessionScope": .string("current"), "nativeRole": .string("primary")]
         XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: metadata))
         XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: metadata))
         XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", metadata), "可发送 · 原进程")
         XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", metadata), "可新建托管会话")
-        let changes: [[String: JSONValue]] = [["processAlive": .bool(false)], ["sessionScope": .string("history")], ["nativeRole": .string("subtask")], ["controlMode": .string("read-only")], ["stale": .bool(true)]]
+        let subtask = metadata.merging(["sessionScope": .string("subtask"), "nativeRole": .string("subtask")]) { _, new in new }
+        XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: subtask))
+        let related = metadata.merging(["sessionScope": .string("related"), "nativeRole": .string("primary")]) { _, new in new }
+        XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: related))
+        let wrongSubtask = metadata.merging(["sessionScope": .string("subtask"), "nativeRole": .string("primary")]) { _, new in new }
+        XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: wrongSubtask))
+        let changes: [[String: JSONValue]] = [["processAlive": .bool(false)], ["sessionScope": .string("history")], ["controlMode": .string("continuation")], ["stale": .bool(true)]]
         for change in changes {
             let updated = metadata.merging(change) { _, new in new }
             XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: updated))
@@ -688,9 +703,9 @@ final class CLIMobileTests: XCTestCase {
     }
 
     func testUnknownDeliveryAllowsReceiptCheckButBlocksNewInstruction() {
-        XCTAssertTrue(CLIComposerPolicy.canSubmit("", controllable: true, online: true, busy: false, deliveryUnknown: true, hasPendingReceipt: true))
-        XCTAssertFalse(CLIComposerPolicy.canSubmit("new instruction", controllable: true, online: true, busy: false, deliveryUnknown: true))
-        XCTAssertFalse(CLIComposerPolicy.canSubmit("original", controllable: true, online: false, busy: false, deliveryUnknown: true, hasPendingReceipt: true))
+        XCTAssertTrue(CLIComposerPolicy.canSubmit("", online: true, busy: false, deliveryUnknown: true, hasPendingReceipt: true))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("new instruction", online: true, busy: false, deliveryUnknown: true))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("original", online: false, busy: false, deliveryUnknown: true, hasPendingReceipt: true))
     }
 
     @MainActor
@@ -754,16 +769,16 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(actions.last, "getCommandOutcome")
     }
 
-    func testCLIComposerAllowsActiveSubmissionAndDisallowsReadOnlyOfflineOrEmpty() {
+    func testCLIComposerKeepsManagedFallbackAvailableAndDisablesOnlyUnavailableOrEmptySubmission() {
         for state in ["initializing", "running", "calling_tool", "waiting_approval", "waiting_user"] {
             XCTAssertTrue(CLIComposerPolicy.isActive(state))
-            XCTAssertTrue(CLIComposerPolicy.canSubmit("instruction", controllable: true, online: true, busy: false))
+            XCTAssertTrue(CLIComposerPolicy.canSubmit("instruction", online: true, busy: false))
         }
         XCTAssertFalse(CLIComposerPolicy.isActive("recovery_pending"))
-        XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", controllable: false, online: true, busy: false))
-        XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", controllable: true, online: false, busy: false))
-        XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", controllable: true, online: true, busy: true))
-        XCTAssertFalse(CLIComposerPolicy.canSubmit(" \n", controllable: true, online: true, busy: false))
+        XCTAssertTrue(CLIComposerPolicy.canSubmit("instruction", online: true, busy: false), "Fallback managed-session route keeps unsupported original sessions sendable")
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", online: false, busy: false))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", online: true, busy: true))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit(" \n", online: true, busy: false))
     }
 
     @MainActor
