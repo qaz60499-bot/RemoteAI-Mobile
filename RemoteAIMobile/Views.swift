@@ -2601,7 +2601,10 @@ struct AssistantStreamRow: View, Equatable {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(visibleText)
+                    // Live deltas are intentionally plain text. Parsing Markdown on
+                    // every 90 ms presentation tick scales main-thread work with the
+                    // reply length; the finalized MessageRow restores rich formatting.
+                    Text(verbatim: visibleText)
                         .accessibilityHidden(true)
                     HStack(spacing: 12) {
                         Button {

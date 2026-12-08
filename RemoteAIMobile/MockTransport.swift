@@ -160,15 +160,16 @@ actor MockTransport: Transport {
         await emit(runtimeId: "runtime.web", instanceId: "photo", sessionId: sessionId, type: "GENERATION_STARTED", payload: [:])
         let startSequence = sequence + 1
         await emit(runtimeId: "runtime.web", instanceId: "photo", sessionId: sessionId, type: "MESSAGE_UPDATED", payload: ["streamId": .string(streamId), "revision": .number(0), "content": .string(""), "partial": .bool(true)])
-        var full = ""
+        var fullChunks: [String] = []
+        fullChunks.reserveCapacity(stressChars / 100)
         for n in 0..<(stressChars / 100) {
             let marker = n == 0 ? "STRESS_BEGIN_\(stressChars)\n" : "\n[\(n)] "
             let chunk = String((marker + String(repeating: "中文🙂 e\u{301} **bold** `code` tail ", count: 10)).prefix(100))
-            full += chunk
+            fullChunks.append(chunk)
             await emit(runtimeId: "runtime.web", instanceId: "photo", sessionId: sessionId, type: "MESSAGE_UPDATED", payload: ["streamId": .string(streamId), "revision": .number(Double(n + 1)), "baseRevision": .number(Double(n)), "streamStartSequence": .number(Double(startSequence)), "contentDelta": .string(chunk), "partial": .bool(true)])
             do { try await Task.sleep(nanoseconds: stressChunkDelayNanoseconds) } catch { return }
         }
-        let final = ServerMessage(messageId: "stress-final-\(stressChars)", sessionId: sessionId, role: "assistant", content: full, externalId: nil, createdAt: Date())
+        let final = ServerMessage(messageId: "stress-final-\(stressChars)", sessionId: sessionId, role: "assistant", content: fullChunks.joined(), externalId: nil, createdAt: Date())
         history[sessionId, default: []].append(final)
         await emit(runtimeId: "runtime.web", instanceId: "photo", sessionId: sessionId, type: "MESSAGE_ADDED", payload: (try? JSONValue.encode(final).objectValue) ?? [:])
         await emit(runtimeId: "runtime.web", instanceId: "photo", sessionId: sessionId, type: "GENERATION_STOPPED", payload: [:])
