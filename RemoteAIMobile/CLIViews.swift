@@ -195,6 +195,11 @@ enum CLIStateLabel {
 }
 
 enum CLIConversationFormatter {
+    struct TranscriptWindow {
+        let rows: [ChatMessage]
+        let hasMore: Bool
+    }
+
     enum DisplayEntry: Identifiable, Equatable {
         case message(ChatMessage)
         case toolGroup(id: String, items: [ChatMessage])
@@ -211,6 +216,23 @@ enum CLIConversationFormatter {
     // A burst of tool events must not evict the user's message and reply.
     static func transcriptRows(_ rows: [ChatMessage], includeTools: Bool) -> [ChatMessage] {
         includeTools ? rows : rows.filter { $0.role != .tool && $0.kind != .toolEvent }
+    }
+
+    static func transcriptWindow(_ rows: [ChatMessage], includeTools: Bool, limit: Int) -> TranscriptWindow {
+        let limit = max(0, limit)
+        var visible: [ChatMessage] = []
+        visible.reserveCapacity(min(limit, rows.count))
+        var hasMore = false
+
+        for row in rows.reversed() {
+            if !includeTools && (row.role == .tool || row.kind == .toolEvent) { continue }
+            if visible.count == limit {
+                hasMore = true
+                break
+            }
+            visible.append(row)
+        }
+        return TranscriptWindow(rows: Array(visible.reversed()), hasMore: hasMore)
     }
 
     static func groupMessages(_ rows: [ChatMessage], search: String, showTechnicalLogs: Bool) -> [DisplayEntry] {
@@ -1324,9 +1346,9 @@ enum CLIComposerPolicy {
     }
 
     static func controlLabel(runtimeId: String, _ metadata: [String: JSONValue]) -> String {
-        if metadata["controlMode"]?.stringValue == "managed" { return "可控制" }
+        if metadata["controlMode"]?.stringValue == "managed" { return "可发送 · RemoteAI" }
         if canSendNative(runtimeId: runtimeId, metadata: metadata) { return "可发送 · 原进程" }
-        return "只读"
+        return "可新建托管会话"
     }
 
     static func canSubmit(_ text: String, controllable: Bool, online: Bool, busy: Bool, deliveryUnknown: Bool = false, hasPendingReceipt: Bool = false) -> Bool {
@@ -1512,12 +1534,20 @@ struct CLIConversationView: View {
         let metadata = CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
         return CLISessionDirectory.isInactiveFailure(metadata) ? [] : combinedErrors.filter { !$0.recovered }
     }
-    private var transcriptRows: [ChatMessage] {
-        CLIConversationFormatter.transcriptRows(store.messagesBySession[session.id] ?? [],
-            includeTools: showTechnicalLogs || !search.isEmpty)
+    private func makeDisplayWindow(from messages: [ChatMessage]) -> CLIConversationFormatter.TranscriptWindow {
+        if !search.isEmpty {
+            return CLIConversationFormatter.TranscriptWindow(
+                rows: CLIConversationFormatter.transcriptRows(messages, includeTools: true),
+                hasMore: false
+            )
+        }
+        return CLIConversationFormatter.transcriptWindow(
+            messages,
+            includeTools: showTechnicalLogs,
+            limit: visibleMessageLimit
+        )
     }
-    private var rawMessages: [ChatMessage] {
-        let rows = search.isEmpty ? Array(transcriptRows.suffix(visibleMessageLimit)) : transcriptRows
+    private func rawMessages(from rows: [ChatMessage]) -> [ChatMessage] {
         let canonicalTools = Set(rows.filter { $0.id.hasPrefix("cli-tool-") }.map { "tool-\(session.id)-\($0.id)" })
         return rows.filter { !canonicalTools.contains($0.id) }.map { row in
             if row.role == .tool, row.id.hasPrefix("cli-tool-"), row.kind != .toolEvent {
@@ -1527,7 +1557,9 @@ struct CLIConversationView: View {
         }
     }
     var body: some View {
-        let rows = rawMessages
+        let sourceMessages = store.messagesBySession[session.id] ?? []
+        let displayWindow = makeDisplayWindow(from: sourceMessages)
+        let rows = rawMessages(from: displayWindow.rows)
         let entries = CLIConversationFormatter.groupMessages(rows, search: search, showTechnicalLogs: showTechnicalLogs)
         let errorRecords = combinedErrors
         VStack(spacing: 0) {
@@ -1536,7 +1568,7 @@ struct CLIConversationView: View {
                     Text(connectionInfo.label).foregroundColor(connectionInfo.isOnline ? .green : .orange)
                     Text("· \(CLIStateLabel.taskText(cliState))")
                     Spacer()
-                    Text(controllable ? "可控制" : nativeSendable ? "可发送 · 原进程" : "只读")
+                    Text(CLIComposerPolicy.controlLabel(runtimeId: runtime.id, snapshot))
                         .foregroundColor(sendable ? .blue : .secondary)
                 }.font(.caption)
                 if let latestActive = activeErrors.first {
@@ -1548,11 +1580,11 @@ struct CLIConversationView: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 8)
             ScrollViewReader { proxy in
             List {
-                if rows.count < transcriptRows.count || store.hasMoreBySession[session.id] != false {
+                if displayWindow.hasMore || store.hasMoreBySession[session.id] != false {
                     Button("加载更早记录") {
                         followsLatest = false
                         visibleMessageLimit += 80
-                        if visibleMessageLimit > transcriptRows.count { Task { await store.loadOlder(session.id) } }
+                        if visibleMessageLimit > displayWindow.rows.count { Task { await store.loadOlder(session.id) } }
                     }
                 }
                 ForEach(entries) { entry in
@@ -1637,9 +1669,9 @@ struct CLIConversationView: View {
                 } else if !approvals.isEmpty {
                     ForEach(approvals) { item in
                         VStack(alignment: .leading) {
-                            Text("只读会话中的待审批请求").font(.headline)
+                            Text("当前会话中的待审批请求").font(.headline)
                             Text(item.summary).font(.caption).textSelection(.enabled)
-                            Text("此会话未开放远程控制。").font(.caption2).foregroundColor(.secondary)
+                            Text("此会话尚未接入远程审批操作。").font(.caption2).foregroundColor(.secondary)
                         }.padding(.vertical, 5)
                     }
                 }
@@ -1670,26 +1702,36 @@ struct CLIConversationView: View {
                     deliveryUnknown: cliState == "delivery_unknown", queuedCount: queuedCount, sending: $busy)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label(liveOriginal ? "尚未确认原会话的输入通道。刷新后会重新核对，电脑上的原会话继续运行。" : "此桌面进程未接入手机输入。下面的操作不会向原进程发送指令。", systemImage: "lock")
+                    Label(liveOriginal ? "此会话仍在运行。创建托管副本后即可从手机继续发送，原进程会保持运行。" : "此记录尚未连接手机发送入口。可以恢复此会话，或新建托管会话后发送。", systemImage: "arrow.turn.down.right")
                         .foregroundColor(.secondary)
                     if liveOriginal {
                         Button("重新核对原会话") { Task { await refresh() } }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .disabled(!online || recoveryBusy)
                             .accessibilityIdentifier("CLIRefreshOriginalSession")
                     }
                     if !liveOriginal {
-                        Button("旧进程退出后恢复同一会话") {
+                        Button("恢复会话以继续发送") {
                             if snapshot["interruptedManaged"]?.boolValue == true { confirmRecovery = true } else { showNativeRecovery = true }
                         }.disabled(!online || recoveryBusy)
                     }
-                    if !liveOriginal && managedDestination != nil {
-                        Button(liveOriginal ? "新建独立可发送会话" : "新建可发送的独立会话") { showNewManaged = true }.disabled(!online)
+                    if liveOriginal && runtime.kind == .cloudcode {
+                        Button("创建可发送副本") { showNativeRecovery = true }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!online || recoveryBusy)
+                            .accessibilityIdentifier("CLICreateSendableCopy")
+                    } else if managedDestination != nil {
+                        Button("新建可发送会话") { showNewManaged = true }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!online)
+                            .accessibilityIdentifier("CLICreateSendableSession")
+                    } else {
+                        NavigationLink("前往会话列表创建可发送会话", destination: CLIRuntimeView(runtime: runtime))
                     }
                 }
                 .font(.footnote)
                 .frame(maxWidth: .infinity, alignment: .leading).padding()
-                .accessibilityIdentifier("CLIReadOnlyNotice")
+                .accessibilityIdentifier("CLIManagedSendOptions")
             }
         }
         .navigationTitle(session.title).navigationBarTitleDisplayMode(.inline)
@@ -1762,14 +1804,18 @@ struct CLIConversationView: View {
             // to onAppear's visible mutation: that restarts an initial history
             // read while WorkspaceStore still coalesces the cancelled request.
             guard scenePhase == .active else { return }
-            await store.loadCLIConversation(session.id)
-            DiagnosticsLog.shared.record("cli_view_history_loaded", fields: [
-                "session": session.id, "rows": String(store.messagesBySession[session.id]?.count ?? 0),
-                "cancelled": String(Task.isCancelled), "online": String(online)
-            ])
+            let historyLoadStartedAt = Date()
+            if online {
+                async let statusRefresh: Void = refresh()
+                await store.loadCLIConversation(session.id)
+                recordHistoryLoad(startedAt: historyLoadStartedAt)
+                await statusRefresh
+            } else {
+                await store.loadCLIConversation(session.id)
+                recordHistoryLoad(startedAt: historyLoadStartedAt)
+            }
             guard !Task.isCancelled else { return }
             guard online else { return }
-            await refresh()
             var lastRequestedAt = Date()
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
@@ -1781,6 +1827,13 @@ struct CLIConversationView: View {
                 }
             }
         }
+    }
+    private func recordHistoryLoad(startedAt: Date) {
+        let durationMs = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))
+        DiagnosticsLog.shared.record("cli_view_history_loaded", fields: [
+            "session": session.id, "rows": String(store.messagesBySession[session.id]?.count ?? 0),
+            "durationMs": String(durationMs), "cancelled": String(Task.isCancelled), "online": String(online)
+        ])
     }
     private var conversationDetails: some View {
         NavigationView {

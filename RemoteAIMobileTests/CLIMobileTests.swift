@@ -248,6 +248,23 @@ final class CLIMobileTests: XCTestCase {
         let rows = [user] + tools
         XCTAssertEqual(Array(CLIConversationFormatter.transcriptRows(rows, includeTools: false).suffix(80)).map(\.id), ["u"])
         XCTAssertEqual(CLIConversationFormatter.transcriptRows(rows, includeTools: true), rows)
+        let window = CLIConversationFormatter.transcriptWindow(rows, includeTools: false, limit: 80)
+        XCTAssertEqual(window.rows.map(\.id), ["u"])
+        XCTAssertFalse(window.hasMore)
+    }
+
+    func testVisibleTranscriptWindowBoundsLargeHistoryToNewestRows() {
+        let rows = (0..<1200).map { index in
+            ChatMessage(id: "message-\(index)", sessionId: "s", sequence: Int64(index),
+                role: index.isMultiple(of: 2) ? .user : .assistant, kind: .text,
+                text: "Message \(index)", createdAt: Date())
+        }
+
+        let window = CLIConversationFormatter.transcriptWindow(rows, includeTools: false, limit: 80)
+
+        XCTAssertEqual(window.rows.count, 80)
+        XCTAssertEqual(window.rows.map(\.id), (1120..<1200).map { "message-\($0)" })
+        XCTAssertTrue(window.hasMore)
     }
 
     @MainActor
@@ -587,13 +604,16 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: metadata))
         XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: metadata))
         XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", metadata), "可发送 · 原进程")
-        XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", metadata), "只读")
+        XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", metadata), "可新建托管会话")
         let changes: [[String: JSONValue]] = [["processAlive": .bool(false)], ["sessionScope": .string("history")], ["nativeRole": .string("subtask")], ["controlMode": .string("read-only")], ["stale": .bool(true)]]
         for change in changes {
             let updated = metadata.merging(change) { _, new in new }
             XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: updated))
-            XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", updated), "只读")
+            XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", updated), "可新建托管会话")
+            XCTAssertFalse(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", updated).contains("只读"))
         }
+        let managed = metadata.merging(["controlMode": .string("managed")]) { _, new in new }
+        XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", managed), "可发送 · RemoteAI")
         let claude = metadata.merging(["controlMode": .string("native-inbox")]) { _, new in new }
         XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: claude))
         XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: claude))
