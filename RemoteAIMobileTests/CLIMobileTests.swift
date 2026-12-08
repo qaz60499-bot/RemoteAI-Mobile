@@ -268,12 +268,12 @@ final class CLIMobileTests: XCTestCase {
     }
 
     func testCLIMessagePreviewBoundsLargeTranscriptWorkAndKeepsRecentTail() {
-        let source = String(repeating: "early output ", count: 200_000) + "REMOTEAI_RECENT_TAIL"
+        let source = "REMOTEAI_EARLY_SENTINEL" + String(repeating: "middle output ", count: 30_000) + "REMOTEAI_RECENT_TAIL"
         let preview = CLIMessageRenderPolicy.preview(source)
         XCTAssertTrue(preview.isLarge)
         XCTAssertTrue(preview.text.hasSuffix("REMOTEAI_RECENT_TAIL"))
         XCTAssertLessThanOrEqual(preview.text.count, 6_000)
-        XCTAssertFalse(preview.text.contains("early output"))
+        XCTAssertFalse(preview.text.contains("REMOTEAI_EARLY_SENTINEL"))
     }
 
     @MainActor
