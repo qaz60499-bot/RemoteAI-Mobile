@@ -120,9 +120,9 @@ struct CLIMessageBody: View, Equatable {
         // bounded; full cleanup is deferred off the main actor until explicitly opened.
         let preview = CLIMessageRenderPolicy.preview(text)
         let large = preview.isLarge
-        let fullText = expandedSource != nil ? (expandedText ?? preview) : preview
+        let fullText = expandedSource != nil ? (expandedText ?? preview.text) : preview.text
         VStack(alignment: .leading, spacing: 6) {
-            Text(large ? String(preview.suffix(2000)) : preview)
+            Text(large ? String(preview.text.suffix(2000)) : preview.text)
                 .font(monospaced ? .system(.caption, design: .monospaced) : .body)
                 .lineLimit(large ? 12 : nil).textSelection(.enabled)
             if large && !showFullText {
