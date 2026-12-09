@@ -351,7 +351,8 @@ final class CLIMobileTests: XCTestCase {
         let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id,
             kind: .cloudcode, name: "Cloud Code")
         let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id,
-            name: "Cloud Code", config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+            name: "Cloud Code", subtitle: nil,
+            config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
         store.runtimes = [runtime]
         store.instances = [instance]
 
