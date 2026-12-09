@@ -341,14 +341,22 @@ enum CLISessionDirectory {
     static func isVisibleOnHome(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil) -> Bool {
         guard meta["processAlive"]?.boolValue == true, meta["pid"]?.intValue != nil,
               meta["stale"]?.boolValue != true else { return false }
-        let category = section(meta, activeProcessCount: activeProcessCount)
+        // A phone-created managed process can have a live PID without owning a
+        // Windows Terminal window. Keep those sessions out of "当前电脑 CLI".
+        let category = section(meta, activeProcessCount: activeProcessCount,
+                               managed: meta["controlMode"]?.stringValue == "managed")
         return category == .current || category == .related
     }
     static func section(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil, managed: Bool = false) -> CLISessionSection {
         if managed, meta["controlMode"]?.stringValue == "managed",
            meta["cliState"]?.stringValue == "recovery_pending" { return .recovery }
         if managed, isInactiveFailure(meta) { return .history }
-        if managed, meta["controlMode"]?.stringValue == "managed" { return .managed }
+        if managed, meta["controlMode"]?.stringValue == "managed" {
+            // Older phone-created sessions are retained as history. Only a
+            // session explicitly bound to the desktop launcher is a live
+            // desktop-managed conversation.
+            return meta["desktopNative"]?.boolValue == true ? .managed : .history
+        }
         if activeProcessCount == 0 { return .history }
         if meta["sessionScope"]?.stringValue == "history" || meta["processAlive"]?.boolValue == false || meta["cliState"]?.stringValue == "process_exited" { return .history }
         if meta["nativeRole"]?.stringValue == "subtask" || meta["sessionScope"]?.stringValue == "subtask" { return .subtask }

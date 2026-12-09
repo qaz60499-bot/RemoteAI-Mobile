@@ -48,6 +48,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["历史任务 0"].exists)
         let cloud = app.buttons["cli-home-cloud-workbench"]
         XCTAssertTrue(cloud.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["cli-home-legacy-managed-cloud"].exists,
+                       "An older mobile-managed session must not masquerade as a Windows Terminal window")
         XCTAssertTrue(app.buttons["cli-home-native-cli"].exists)
         XCTAssertTrue(cloud.label.contains("Claude Code"))
         XCTAssertTrue(app.buttons["cli-home-native-cli"].label.contains("Codex"))
@@ -62,6 +64,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(home.waitForExistence(timeout: 10))
         XCTAssertFalse(app.textViews["CLIMessageComposer"].exists)
+        XCTAssertFalse(app.buttons["cli-home-legacy-managed-cloud"].exists)
         XCTAssertTrue(cloud.waitForExistence(timeout: 10))
     }
 

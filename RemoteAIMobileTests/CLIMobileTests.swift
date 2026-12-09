@@ -895,10 +895,22 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
     }
 
-    func testIdleManagedConversationIsVisibleAndNotCountedAsALiveProcess() {
+    func testLegacyManagedConversationIsHistoricalNotACurrentDesktopWindow() {
         let meta: [String: JSONValue] = ["controlMode": .string("managed"), "cliState": .string("idle"), "processAlive": .bool(false)]
-        XCTAssertEqual(CLISessionDirectory.section(meta, managed: true), .managed)
+        XCTAssertEqual(CLISessionDirectory.section(meta, managed: true), .history)
         XCTAssertEqual(CLISessionDirectory.section(meta), .history)
+        let runningLegacy: [String: JSONValue] = [
+            "controlMode": .string("managed"), "cliState": .string("completed"),
+            "processAlive": .bool(true), "pid": .number(1237), "stale": .bool(false),
+        ]
+        XCTAssertEqual(CLISessionDirectory.section(runningLegacy, managed: true), .history)
+        XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(runningLegacy))
+        var desktopNative = runningLegacy
+        desktopNative["controlMode"] = .string("native-queue")
+        desktopNative["desktopNative"] = .bool(true)
+        desktopNative["nativeRole"] = .string("primary")
+        desktopNative["sessionScope"] = .string("current")
+        XCTAssertTrue(CLISessionDirectory.isVisibleOnHome(desktopNative))
         let observed: [String: JSONValue] = ["controlMode": .string("read-only"), "pid": .number(42)]
         XCTAssertEqual(CLISessionDirectory.section(observed, managed: true), .history)
         XCTAssertEqual(CLISessionDirectory.section(observed.merging(["processAlive": .bool(true)]) { _, new in new }, managed: true), .current)
@@ -909,7 +921,7 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(CLISessionDirectory.section(stopped, managed: true), .history)
         XCTAssertEqual(CLISessionSection.allCases.first, .current)
         let live = stopped.merging(["processAlive": .bool(true), "pid": .number(42)]) { _, new in new }
-        XCTAssertEqual(CLISessionDirectory.section(live, managed: true), .managed)
+        XCTAssertEqual(CLISessionDirectory.section(live, managed: true), .history)
         XCTAssertEqual(CLISessionDirectory.latestMetadata(live, cached: stopped), live)
         XCTAssertEqual(CLIStateLabel.syncDimension(cliState: "failed", stale: false, machineOnline: true, automaticRetry: true, synchronizing: false).code, "Synced")
     }
