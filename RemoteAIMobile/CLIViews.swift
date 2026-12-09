@@ -40,6 +40,7 @@ struct CLIUpstream: Codable, Identifiable, Hashable {
     let removable: Bool?
     let availabilityReason: String?
     var cliKind: String? = nil
+    var desktopKind: String? = nil
     var compatibleProtocols: [String]? = nil
     var enabled: Bool? = nil
     var keySet: Bool? = nil
@@ -575,6 +576,8 @@ private struct CLIUpstreamPicker: View {
     @Binding var model: String
     @Binding var valid: Bool
     @Binding var account: CLIAccount?
+    var desktopCreation = false
+    var onSelection: ((CLIUpstream?) -> Void)? = nil
     @State private var catalog: [CLIUpstream] = []
     @State private var loading = true
     @State private var errorMessage: String?
@@ -611,7 +614,7 @@ private struct CLIUpstreamPicker: View {
                         ForEach(accounts.filter { $0.models.contains(model) }) { Text($0.label).tag($0.fingerprint) }
                     }
                 }
-                if selected.relayState == "on-demand" { Text("发送首条指令时由电脑启动此中转站。账户密钥保留在电脑。").font(.caption) }
+                if !desktopCreation && selected.relayState == "on-demand" { Text("发送首条指令时由电脑启动此中转站。账户密钥保留在电脑。").font(.caption) }
                 if let detail = selected.healthDetail, !detail.isEmpty {
                     Text(detail).font(.caption2).foregroundColor(.secondary)
                 }
@@ -630,19 +633,24 @@ private struct CLIUpstreamPicker: View {
         if account == nil, eligible.count == 1 { account = eligible.first }
         valid = !loading && errorMessage == nil && selected?.models.contains(model) == true
             && (selected?.accounts?.isEmpty != false || account != nil)
+        onSelection?(selected)
     }
     @MainActor private func load() async {
         valid = false
         loading = true
         errorMessage = nil
-        let outcome = await store.cliUpstreamAction(runtime: runtime, instance: instance, action: "listCLIUpstreams")
-        guard !Task.isCancelled else { return }
-        let value = outcome.result?.objectValue?["upstreams"] ?? outcome.result
-        if outcome.succeeded, let values = try? value?.decode([CLIUpstream].self) {
-            catalog = values
-        } else {
-            catalog = []
-            errorMessage = outcome.errorMessage ?? "读取模型配置失败。"
+        catalog = []
+        let targets = desktopCreation ? store.instances.filter { $0.isManagedCLI } : [instance]
+        for target in targets {
+            guard let targetRuntime = store.runtimes.first(where: { $0.id == target.runtimeId }) else { continue }
+            let outcome = await store.cliUpstreamAction(runtime: targetRuntime, instance: target, action: "listCLIUpstreams")
+            guard !Task.isCancelled else { return }
+            let value = outcome.result?.objectValue?["upstreams"] ?? outcome.result
+            if outcome.succeeded, let values = try? value?.decode([CLIUpstream].self) {
+                catalog += values.filter { !desktopCreation || ($0.source == "nativecloud" && $0.desktopKind == $0.cliKind) }
+            } else {
+                errorMessage = outcome.errorMessage ?? "读取模型配置失败。"
+            }
         }
         loading = false
         validate()
@@ -667,8 +675,21 @@ struct CLICreateView: View {
     @State private var allowProjectWrites = false
     @State private var selectionValid = false
     @State private var account: CLIAccount?
+    @State private var selectedUpstream: CLIUpstream?
+    @State private var reasoningEffort = "high"
+    @State private var createdSession: SessionDescriptor?
+    private var targetRuntime: RuntimeDescriptor {
+        store.runtimes.first { $0.id == "runtime.\(selectedUpstream?.desktopKind ?? "")" } ?? runtime
+    }
+    private var targetInstance: InstanceDescriptor {
+        store.instances.first { $0.isManagedCLI && $0.runtimeId == targetRuntime.id } ?? instance
+    }
     var body: some View {
         NavigationView {
+            if let createdSession {
+                CLIConversationView(runtime: targetRuntime, instance: targetInstance, session: createdSession)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
+            } else {
             Form {
                 Section("Windows 会话") {
                     TextField("会话名称", text: $title)
@@ -686,15 +707,26 @@ struct CLICreateView: View {
                             }
                         }
                     }
-                    Toggle("授权此项目文件修改与测试", isOn: $allowProjectWrites)
-                    Text("授权仅作用于所选项目；工具审批仍保留。Windows 会检查项目是否在已授权范围内。").font(.caption)
+                    Text("在电脑上打开原来的 Cloud Code 窗口，沿用桌面权限、工具和网关配置。").font(.caption)
                 }
                 Section("模型 API 中转站") {
-                    CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid, account: $account)
-                    Text("仅用于此会话的新调用。Cloudflare RemoteAI Relay 负责加密传输，与这里的模型 API 中转站独立。")
-                        .font(.footnote).foregroundColor(.secondary)
+                    CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid, account: $account, desktopCreation: true) { selected in
+                        selectedUpstream = selected
+                        if selected?.desktopKind != "codex" && reasoningEffort == "ultra" { reasoningEffort = "high" }
+                    }
+                    if selectedUpstream != nil {
+                        Text("打开：\(targetRuntime.kind.displayName)")
+                        Picker("思考强度", selection: $reasoningEffort) {
+                            Text("Low / 低").tag("low")
+                            Text("Medium / 中").tag("medium")
+                            Text("High / 高").tag("high")
+                            Text("SuperHigh / 超高").tag("xhigh")
+                            Text("Max / 最大").tag("max")
+                            if targetRuntime.kind == .codex { Text("Ultra / 极高").tag("ultra") }
+                        }
+                    }
                 }
-                if let error = store.errors[instance.id] { Text(error).foregroundColor(.red) }
+                if let error = store.errors[targetInstance.id] { Text(error).foregroundColor(.red) }
             }
             .navigationTitle("新建 CLI 会话")
             .toolbar {
@@ -704,20 +736,20 @@ struct CLICreateView: View {
                         busy = true
                         Task {
                             if let created = await store.createSessionWithResult(
-                                runtime: runtime, instance: instance, title: title, model: model,
+                                runtime: targetRuntime, instance: targetInstance, title: title, model: model, reasoningEffort: reasoningEffort,
                                 codexProjectPath: projectPath, upstreamId: upstreamId,
-                                cliPermissionMode: allowProjectWrites ? "workspace-write" : "read-only",
+                                cliPermissionMode: "desktop",
                                 cliAccountSlot: account?.slot, cliAccountFingerprint: account?.fingerprint
                             ) {
                                 var sendAccepted = true
                                 if let initialMessage, !initialMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     sendAccepted = await store.send(
-                                        text: initialMessage, runtimeId: runtime.id, instanceId: instance.id,
+                                        text: initialMessage, runtimeId: targetRuntime.id, instanceId: targetInstance.id,
                                         sessionId: created.id, commandId: initialCommandId ?? UUID()
                                     )
                                 }
                                 onCreated?(created, sendAccepted)
-                                dismiss()
+                                if onCreated != nil { dismiss() } else { createdSession = created }
                             }
                             busy = false
                         }
@@ -727,6 +759,7 @@ struct CLICreateView: View {
             .onAppear {
                 title = initialTitle ?? ""
                 projectPath = initialProjectPath ?? instance.config["projectPath"]?.stringValue ?? ""
+            }
             }
         }
     }

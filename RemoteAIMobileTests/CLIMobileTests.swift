@@ -343,6 +343,39 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testManagedCloudCodeCreationForwardsDesktopEffortAndSelection() async throws {
+        let transport = WorkbenchProbeTransport()
+        try await transport.connect()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id,
+            kind: .cloudcode, name: "Cloud Code")
+        let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id,
+            name: "Cloud Code", config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+
+        let accountFingerprint = String(repeating: "a", count: 64)
+        let created = await store.createSessionWithResult(
+            runtime: runtime, instance: instance, title: "Native desktop draft",
+            model: "deepseek-v4.1-flash-free", reasoningEffort: "max",
+            codexProjectPath: "D:\\CLI-Test", upstreamId: "nativecloud-provider",
+            cliPermissionMode: "desktop", cliAccountSlot: 1,
+            cliAccountFingerprint: accountFingerprint)
+
+        XCTAssertNotNil(created)
+        let commands = await transport.commands
+        let command = try XCTUnwrap(commands.first { $0.action == "createSession" })
+        XCTAssertEqual(command.payload["upstreamId"]?.stringValue, "nativecloud-provider")
+        XCTAssertEqual(command.payload["model"]?.stringValue, "deepseek-v4.1-flash-free")
+        XCTAssertEqual(command.payload["reasoningEffort"]?.stringValue, "max")
+        XCTAssertEqual(command.payload["permissionMode"]?.stringValue, "desktop")
+        XCTAssertEqual(command.payload["accountSlot"]?.intValue, 1)
+        XCTAssertEqual(command.payload["accountFingerprint"]?.stringValue, accountFingerprint)
+        await store.suspend()
+    }
+
+    @MainActor
     func testSparseInstanceRefreshPreservesLoadedCatalogOnlyAtSameRevision() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = CLISparseCatalogTransport()

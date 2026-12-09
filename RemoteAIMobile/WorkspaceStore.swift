@@ -3562,6 +3562,7 @@ final class WorkspaceStore: ObservableObject {
             payload["accountFingerprint"] = .string(cliAccountFingerprint)
         }
         if instance.isManagedCLI {
+            if !reasoningEffort.isEmpty { payload["reasoningEffort"] = .string(reasoningEffort) }
             if let cliPermissionMode { payload["permissionMode"] = .string(cliPermissionMode) }
             if let codexProjectPath, !codexProjectPath.isEmpty { payload["projectPath"] = .string(codexProjectPath) }
         }
