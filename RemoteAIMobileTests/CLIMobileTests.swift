@@ -387,9 +387,14 @@ final class CLIMobileTests: XCTestCase {
         await store.refreshRuntime(runtime)
         let instance = try XCTUnwrap(store.instances.first)
         XCTAssertNil(instance.config["upstreamCatalog"])
+        let actionsBeforeCatalogRead = await transport.actions
         let loaded = await store.cliUpstreamAction(runtime: runtime, instance: instance, action: "listCLIUpstreams")
         XCTAssertTrue(loaded.succeeded)
         XCTAssertEqual(store.instances.first?.cliUpstreams.first?.models, ["existing-model"])
+        let actionsAfterCatalogRead = await transport.actions
+        XCTAssertEqual(actionsAfterCatalogRead.filter { $0 == "listInstances" }.count,
+                       actionsBeforeCatalogRead.filter { $0 == "listInstances" }.count,
+                       "A catalog read must not trigger a redundant full runtime refresh")
         await store.refreshRuntime(runtime)
         XCTAssertEqual(store.instances.first?.cliUpstreams.first?.id, "existing-station")
         await transport.setRevision(2)

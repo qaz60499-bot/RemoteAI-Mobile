@@ -636,24 +636,71 @@ private struct CLIUpstreamPicker: View {
         onSelection?(selected)
     }
     @MainActor private func load() async {
+        let startedAt = Date()
         valid = false
         loading = true
         errorMessage = nil
-        catalog = []
         let targets = desktopCreation ? store.instances.filter { $0.isManagedCLI } : [instance]
-        for target in targets {
-            guard let targetRuntime = store.runtimes.first(where: { $0.id == target.runtimeId }) else { continue }
-            let outcome = await store.cliUpstreamAction(runtime: targetRuntime, instance: target, action: "listCLIUpstreams")
-            guard !Task.isCancelled else { return }
-            let value = outcome.result?.objectValue?["upstreams"] ?? outcome.result
-            if outcome.succeeded, let values = try? value?.decode([CLIUpstream].self) {
-                catalog += values.filter { !desktopCreation || ($0.source == "nativecloud" && $0.desktopKind == $0.cliKind) }
-            } else {
-                errorMessage = outcome.errorMessage ?? "读取模型配置失败。"
+        let requests: [(instance: InstanceDescriptor, runtime: RuntimeDescriptor)] = targets.compactMap { target in
+            guard let targetRuntime = store.runtimes.first(where: { $0.id == target.runtimeId }) else { return nil }
+            return (target, targetRuntime)
+        }
+
+        // Show the last verified directory immediately while the authoritative
+        // refresh runs. Create remains disabled until every request completes.
+        var loadedByTargetId: [String: [CLIUpstream]] = [:]
+        for request in requests {
+            let latest = store.instances.first(where: { $0.id == request.instance.id }) ?? request.instance
+            loadedByTargetId[request.instance.id] = latest.cliUpstreams.filter {
+                !desktopCreation || ($0.source == "nativecloud" && $0.desktopKind == $0.cliKind)
             }
         }
+        let cachedCount = loadedByTargetId.values.reduce(0) { $0 + $1.count }
+        catalog = requests.flatMap { loadedByTargetId[$0.instance.id] ?? [] }
+
+        // The Claude and Codex catalogs are independent. Start their read-only
+        // requests together instead of making the picker wait for them in series.
+        let pending = requests.map { request in
+            Task { @MainActor in
+                let outcome = await store.cliUpstreamAction(
+                    runtime: request.runtime,
+                    instance: request.instance,
+                    action: "listCLIUpstreams"
+                )
+                let value = outcome.result?.objectValue?["upstreams"] ?? outcome.result
+                let decoded: [CLIUpstream]?
+                if outcome.succeeded {
+                    decoded = try? value?.decode([CLIUpstream].self)
+                } else {
+                    decoded = nil
+                }
+                return (request.instance.id, outcome.succeeded, decoded, outcome.errorMessage)
+            }
+        }
+
+        var failures: [String] = []
+        for task in pending {
+            let (targetId, succeeded, decoded, error) = await task.value
+            guard !Task.isCancelled else { return }
+            if succeeded, let decoded {
+                loadedByTargetId[targetId] = decoded.filter {
+                    !desktopCreation || ($0.source == "nativecloud" && $0.desktopKind == $0.cliKind)
+                }
+            } else {
+                failures.append(error ?? "读取模型配置失败。")
+            }
+            catalog = requests.flatMap { loadedByTargetId[$0.instance.id] ?? [] }
+        }
+        errorMessage = failures.first
         loading = false
         validate()
+        DiagnosticsLog.shared.record("cli_upstream_catalog_load", fields: [
+            "targetCount": String(requests.count),
+            "cachedCount": String(cachedCount),
+            "resultCount": String(catalog.count),
+            "failedCount": String(failures.count),
+            "durationMs": String(Int(Date().timeIntervalSince(startedAt) * 1000)),
+        ])
     }
 }
 

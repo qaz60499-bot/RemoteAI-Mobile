@@ -4293,9 +4293,11 @@ final class WorkspaceStore: ObservableObject {
                 await persistMetadata()
             }
             upstreamCatalogRevision &+= 1
-            // The public result refreshes the sheet, and the runtime refresh
-            // updates the instance metadata used by the session creation flow.
-            await refreshRuntime(runtime)
+            // listCLIUpstreams already returns and persists its authoritative
+            // catalog above. Re-listing every instance adds another relay round
+            // trip to each picker read; reserve runtime refreshes for mutations,
+            // where related instance metadata may have changed.
+            if !isRead { await refreshRuntime(runtime) }
             return CLIUpstreamActionOutcome(result: response.result, errorMessage: nil, deliveryUnknown: false)
         } catch {
             guard generation == lifecycleGeneration else {
