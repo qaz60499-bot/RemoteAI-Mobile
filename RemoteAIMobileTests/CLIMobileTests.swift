@@ -590,6 +590,33 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testConfirmedNativeSendReturnsBeforeConsumptionReceiptRead() async throws {
+        for kind in ["codex", "cloudcode"] {
+            let transport = CLIReceiptTransport(status: "COMPLETED", queryError: .timeout)
+            let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+            let runtimeId = "runtime.\(kind)", instanceId = "\(kind).observed"
+            store.machine.state = .online
+            store.runtimes = [RuntimeDescriptor(id: runtimeId, machineId: store.machine.id,
+                kind: kind == "codex" ? .codex : .cloudcode, name: kind)]
+            store.instances = [InstanceDescriptor(id: instanceId, runtimeId: runtimeId, name: kind, subtitle: nil)]
+            store.sessions = [SessionDescriptor(id: "s", instanceId: instanceId, title: "Original", state: .idle, updatedAt: Date())]
+            let id = UUID()
+            let accepted = await store.send(text: "one instruction", runtimeId: runtimeId,
+                instanceId: instanceId, sessionId: "s", commandId: id)
+            XCTAssertTrue(accepted)
+            XCTAssertEqual(store.commandStates[id], .completed)
+            let submissionActions = await transport.actions
+            XCTAssertEqual(submissionActions, ["sendMessage"], "Consumption reads must not delay confirmed submission")
+            await store.refreshCLISendReceipts("s")
+            let refreshedActions = await transport.actions
+            XCTAssertEqual(refreshedActions, ["sendMessage", "getCommandOutcome"])
+            XCTAssertEqual(store.cliSendRecords["s"]?.first?.state, .completed)
+            XCTAssertNil(store.cliSendRecords["s"]?.first?.nativeReceipt)
+            XCTAssertTrue(store.messagesBySession["s", default: []].isEmpty)
+        }
+    }
+
+    @MainActor
     func testNativeQueueReceiptDoesNotInventUserEchoOrActiveTurn() async throws {
         let transport = CLIReceiptTransport(status: "COMPLETED")
         let cache = try SQLiteStore.inMemory()

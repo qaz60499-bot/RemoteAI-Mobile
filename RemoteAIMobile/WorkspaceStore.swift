@@ -3006,7 +3006,9 @@ final class WorkspaceStore: ObservableObject {
         if var record, generation == lifecycleGeneration, machine.id == machineId, !isSuspended {
             record.state = commandStates[commandId] ?? .failed
             await saveCLISendRecord(record)
-            if accepted { await refreshCLISendReceipts(sessionId) }
+            // Return the confirmed submission before reading native consumption
+            // receipts. The composer's post-send status refresh and history load
+            // already reconcile them; a slow read must not keep Send disabled.
         }
         return accepted
     }

@@ -180,24 +180,18 @@ final class RemoteAIMobileUITests: XCTestCase {
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.isEnabled)
         send.tap()
-        // The editor clears only after the asynchronous delivery receipt. Start
-        // the keyboard animation deadline after acceptance, not after the tap.
-        // UIKit accessibility omits the value attribute for an empty UITextView.
-        // Require the editor to exist so a missing element cannot pass as empty.
-        let inputCleared = NSPredicate { _, _ in
-            // XCTest may retain the focused UITextView's pre-send AX snapshot.
-            // Re-query the hierarchy on every poll so the accepted-send clear is
-            // observed from the current accessibility snapshot, not the stale handle.
-            let currentComposer = app.textViews["CLIMessageComposer"]
-            return currentComposer.exists && (currentComposer.value as? String ?? "").isEmpty
-        }
-        expectation(for: inputCleared, evaluatedWith: composer)
-        waitForExpectations(timeout: 10)
+        // Observe the synchronized reply before inspecting the editor's final
+        // state. A nested AX query inside a predicate captured the focused view
+        // during its keyboard transition and consumed the polling deadline even
+        // though the recording showed the reply, empty editor and hidden keyboard.
+        let reply = app.staticTexts["原 CLI 回复：native-sync-once"]
+        XCTAssertTrue(reply.waitForExistence(timeout: 10))
         let keyboardHidden = NSPredicate(format: "exists == false")
         expectation(for: keyboardHidden, evaluatedWith: app.keyboards.firstMatch)
         waitForExpectations(timeout: 5)
-        let reply = app.staticTexts["原 CLI 回复：native-sync-once"]
-        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        let currentComposer = app.textViews["CLIMessageComposer"]
+        XCTAssertTrue(currentComposer.exists)
+        XCTAssertEqual(currentComposer.value as? String ?? "", "")
         XCTAssertTrue(reply.isHittable)
         XCTAssertEqual(app.staticTexts.matching(identifier: "native-sync-once").count, 1)
         XCTAssertEqual(app.staticTexts.matching(identifier: "原 CLI 回复：native-sync-once").count, 1)
