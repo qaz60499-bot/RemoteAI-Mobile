@@ -177,7 +177,11 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(attachmentMenu.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["CLISendInstruction"].isEnabled,
                        "The empty composer stays disabled until text or an attachment is selected")
-        attachmentMenu.tap()
+        XCTAssertGreaterThan(attachmentMenu.frame.width, 0)
+        XCTAssertGreaterThan(attachmentMenu.frame.height, 0)
+        // The bottom-row Menu reports an AX scroll failure on the iOS 18.5 hosted simulator.
+        // Tap the element's current frame directly, as the existing conversation-menu test does.
+        attachmentMenu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.buttons["从照片选择"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["选择文件"].exists)
     }
