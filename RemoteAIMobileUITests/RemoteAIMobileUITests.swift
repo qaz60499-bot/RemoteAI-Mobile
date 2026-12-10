@@ -161,6 +161,27 @@ final class RemoteAIMobileUITests: XCTestCase {
         try verifyNativeCLISend(claude: true)
     }
 
+    func testCLIComposerOffersPhotoAndFileAttachments() throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launch()
+        openMore(app)
+        let runtime = app.staticTexts["Codex CLI"]
+        XCTAssertTrue(runtime.waitForExistence(timeout: 5))
+        runtime.tap()
+        let row = app.buttons.containing(.staticText, identifier: "原进程同步验收").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+
+        let attachmentMenu = app.buttons["CLIAttachments"]
+        XCTAssertTrue(attachmentMenu.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["CLISendInstruction"].isEnabled,
+                       "The empty composer stays disabled until text or an attachment is selected")
+        attachmentMenu.tap()
+        XCTAssertTrue(app.buttons["从照片选择"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["选择文件"].exists)
+    }
+
     private func verifyNativeCLISend(claude: Bool) throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"

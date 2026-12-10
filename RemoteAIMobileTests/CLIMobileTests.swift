@@ -774,6 +774,16 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertFalse(CLIComposerPolicy.canSubmit("original", online: false, busy: false, deliveryUnknown: true, hasPendingReceipt: true))
     }
 
+    func testImageAttachmentEnablesCLIComposerSendWithoutText() {
+        XCTAssertTrue(CLIComposerPolicy.canSubmit("", online: true, busy: false, hasAttachments: true),
+                      "A selected drawing must enable Send even when the text field is empty")
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("", online: false, busy: false, hasAttachments: true))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("", online: true, busy: true, hasAttachments: true))
+        XCTAssertFalse(CLIComposerPolicy.canSubmit("", online: true, busy: false,
+                                                   deliveryUnknown: true, hasAttachments: true),
+                       "An uncertain previous send must not unlock a second attachment operation")
+    }
+
     @MainActor
     func testDelayedQueuedReceiptCannotOverwriteConfirmedDelivery() async throws {
         let transport = CLIReceiptTransport(status: "COMPLETED", queued: true)

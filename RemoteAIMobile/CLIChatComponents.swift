@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // Keystrokes and speech partials stay local to this view. They must not trigger
 // history conversion/grouping and long-message layout in CLIConversationView.
@@ -16,8 +17,13 @@ struct CLIConversationComposer: View {
     let queuedCount: Int64
     @Binding var sending: Bool
     @Binding var text: String
-    let sendInstruction: (String, UUID) async -> Bool
+    @Binding var attachments: [PendingAttachment]
+    let sendInstruction: (String, [PendingAttachment], UUID) async -> Bool
+    var initialCommandId: UUID? = nil
     @State private var pendingSend: (id: UUID, text: String)?
+    @State private var showPhotoPicker = false
+    @State private var showFilePicker = false
+    @State private var attachmentError: String?
     @StateObject private var speech = SpeechInputController()
     @State private var speechPrefix = ""
     @State private var visible = false
@@ -28,7 +34,8 @@ struct CLIConversationComposer: View {
     private var canSubmit: Bool {
         CLIComposerPolicy.canSubmit(text, online: online,
             busy: sending || stopping || speech.isRecording || speech.isStarting,
-            deliveryUnknown: deliveryUnknown, hasPendingReceipt: unknownReceipt)
+            deliveryUnknown: deliveryUnknown, hasPendingReceipt: unknownReceipt,
+            hasAttachments: !attachments.isEmpty)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -44,7 +51,46 @@ struct CLIConversationComposer: View {
                 Text(speech.isStarting ? "正在准备语音输入…" : "正在听写，结束后可编辑并发送")
                     .font(.caption).foregroundColor(.secondary)
             }
+            if let attachmentError {
+                Text(attachmentError).font(.caption).foregroundColor(.red)
+            }
+            if !attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(attachments) { attachment in
+                            HStack(spacing: 5) {
+                                Image(systemName: attachment.contentType.hasPrefix("image/") ? "photo" : "doc")
+                                Text(attachment.name).font(.caption).lineLimit(1)
+                                Button {
+                                    attachments.removeAll { $0.id == attachment.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(sending)
+                                .accessibilityLabel("Remove \(attachment.name)")
+                            }
+                            .padding(.horizontal, 9).padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color(.secondarySystemBackground)))
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+            }
             HStack(alignment: .bottom) {
+                Menu {
+                    Button { showPhotoPicker = true } label: {
+                        Label("从照片选择", systemImage: "photo.on.rectangle")
+                    }
+                    Button { showFilePicker = true } label: {
+                        Label("选择文件", systemImage: "folder")
+                    }
+                } label: {
+                    Image(systemName: "plus.circle").font(.title2).frame(width: 40, height: 44)
+                }
+                .disabled(sending || stopping || attachments.count >= 8)
+                .accessibilityLabel("附件")
+                .accessibilityIdentifier("CLIAttachments")
                 Button {
                     if !speech.isRecording && !speech.isStarting { speechPrefix = text }
                     speech.toggle { transcript in
@@ -58,7 +104,7 @@ struct CLIConversationComposer: View {
                 .accessibilityIdentifier("CLIVoiceInput")
                 .disabled(sending || stopping)
                 CLIComposerInput(text: $text, submit: submitInstruction).frame(height: 64)
-                    .disabled(speech.isRecording || speech.isStarting)
+                    .disabled(sending || stopping || speech.isRecording || speech.isStarting)
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
                             Text("发送到当前会话").foregroundColor(.secondary)
@@ -74,10 +120,26 @@ struct CLIConversationComposer: View {
         .alert("语音输入", isPresented: Binding(get: { speech.errorMessage != nil }, set: { if !$0 { speech.dismissError() } })) {
             Button("好") { speech.dismissError() }
         } message: { Text(speech.errorMessage ?? "") }
+        .sheet(isPresented: $showPhotoPicker) {
+            PhotoLibraryAttachmentPicker(maxSelection: max(1, 8 - attachments.count)) { picked in
+                appendAttachments(picked)
+                showPhotoPicker = false
+            }
+        }
+        .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): appendFileURLs(urls)
+            case .failure(let error): attachmentError = error.localizedDescription
+            }
+        }
         .onAppear { visible = true }
         .onDisappear { visible = false; speech.stop() }
         .onChange(of: scenePhase) { if $0 != .active { speech.stop() } }
         .task {
+            if let initialCommandId, store.commandStates[initialCommandId] == .unknown {
+                pendingSend = (initialCommandId, text)
+                return
+            }
             if let command = await store.pendingCLIReceipt(runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id) {
                 pendingSend = (command.commandId, command.payload["text"]?.stringValue ?? "")
             }
@@ -86,12 +148,14 @@ struct CLIConversationComposer: View {
     private func submitInstruction() {
         guard canSubmit else { return }
         let attempt = unknownReceipt ? pendingSend! : (id: UUID(), text: text)
+        let attemptAttachments = attachments
         pendingSend = attempt
         sending = true
         Task {
-            let accepted = await sendInstruction(attempt.text, attempt.id)
+            let accepted = await sendInstruction(attempt.text, attemptAttachments, attempt.id)
             if accepted, text == attempt.text {
                 text = ""
+                attachments.removeAll()
                 if visible, scenePhase == .active {
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 }
@@ -105,6 +169,44 @@ struct CLIConversationComposer: View {
                 _ = await store.cliAction(runtime: runtime, instance: instance, sessionId: session.id, action: "getSessionStatus")
             }
         }
+    }
+
+    private func appendAttachments(_ incoming: [PendingAttachment]) {
+        var merged = attachments
+        for attachment in incoming {
+            guard merged.count < 8 else { attachmentError = "一次最多添加 8 个附件。"; break }
+            guard attachment.sizeBytes > 0 && attachment.sizeBytes <= 20 * 1024 * 1024 else {
+                attachmentError = "附件 \(attachment.name) 超过 20MB，未添加。"
+                continue
+            }
+            merged.append(attachment)
+        }
+        attachments = merged
+        if !incoming.isEmpty { attachmentError = nil }
+    }
+
+    private func appendFileURLs(_ urls: [URL]) {
+        var loaded: [PendingAttachment] = []
+        for url in urls.prefix(max(0, 8 - attachments.count)) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let values = try url.resourceValues(forKeys: [.fileSizeKey, .nameKey, .contentTypeKey])
+                if let size = values.fileSize, size > 20 * 1024 * 1024 {
+                    attachmentError = "附件 \(values.name ?? url.lastPathComponent) 超过 20MB，未添加。"
+                    continue
+                }
+                let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+                let contentType = values.contentType?.preferredMIMEType
+                    ?? UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+                    ?? "application/octet-stream"
+                loaded.append(PendingAttachment(name: values.name ?? url.lastPathComponent,
+                                                contentType: contentType, data: data))
+            } catch {
+                attachmentError = "读取文件失败：\(url.lastPathComponent)"
+            }
+        }
+        appendAttachments(loaded)
     }
 }
 

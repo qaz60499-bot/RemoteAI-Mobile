@@ -721,6 +721,7 @@ struct CLICreateView: View {
     var initialProjectPath: String? = nil
     var initialMessage: String? = nil
     var initialCommandId: UUID? = nil
+    var initialAttachments: [PendingAttachment] = []
     var onCreated: ((SessionDescriptor, Bool) -> Void)? = nil
     @State private var upstreamId = ""
     @State private var model = ""
@@ -797,10 +798,12 @@ struct CLICreateView: View {
                                 cliAccountSlot: account?.slot, cliAccountFingerprint: account?.fingerprint
                             ) {
                                 var sendAccepted = true
-                                if let initialMessage, !initialMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                if (initialMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                                    || !initialAttachments.isEmpty) {
                                     sendAccepted = await store.send(
-                                        text: initialMessage, runtimeId: targetRuntime.id, instanceId: targetInstance.id,
-                                        sessionId: created.id, commandId: initialCommandId ?? UUID()
+                                        text: initialMessage ?? "", runtimeId: targetRuntime.id, instanceId: targetInstance.id,
+                                        sessionId: created.id, attachments: initialAttachments,
+                                        commandId: initialCommandId ?? UUID()
                                     )
                                 }
                                 onCreated?(created, sendAccepted)
@@ -1468,9 +1471,10 @@ enum CLIComposerPolicy {
         return "可新建托管会话"
     }
 
-    static func canSubmit(_ text: String, online: Bool, busy: Bool, deliveryUnknown: Bool = false, hasPendingReceipt: Bool = false) -> Bool {
+    static func canSubmit(_ text: String, online: Bool, busy: Bool, deliveryUnknown: Bool = false,
+                          hasPendingReceipt: Bool = false, hasAttachments: Bool = false) -> Bool {
         online && !busy && (!deliveryUnknown || hasPendingReceipt)
-            && (hasPendingReceipt || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            && (hasPendingReceipt || hasAttachments || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     static func isActive(_ state: String?) -> Bool {
@@ -1559,14 +1563,20 @@ struct CLIConversationView: View {
     let instance: InstanceDescriptor
     let session: SessionDescriptor
     var initialDraft: String? = nil
+    var initialAttachments: [PendingAttachment] = []
+    var initialCommandId: UUID? = nil
     @State private var search = ""
     @State private var confirmStop = false
     @State private var confirmRecovery = false
     @State private var approval: CLIApproval?
     @State private var busy = false
     @State private var composerDraft = ""
+    @State private var composerAttachments: [PendingAttachment] = []
+    @State private var didApplyInitialAttachments = false
     @State private var continuationDraft: String?
-    @State private var pendingContinuation: (id: UUID, text: String)?
+    @State private var continuationAttachments: [PendingAttachment] = []
+    @State private var continuationCommandId: UUID?
+    @State private var pendingContinuation: (id: UUID, text: String, attachments: [PendingAttachment])?
     @State private var continuationSessionId: String?
     @State private var openContinuation = false
     @State private var stopping = false
@@ -1836,7 +1846,8 @@ struct CLIConversationView: View {
                 online: online, stopping: stopping,
                 deliveryUnknown: continuationSessionId == nil && cliState == "delivery_unknown",
                 queuedCount: continuationSession?.cliMetadata?["queuedInstructionCount"]?.intValue ?? queuedCount,
-                sending: $busy, text: $composerDraft, sendInstruction: sendFromConversation)
+                sending: $busy, text: $composerDraft, attachments: $composerAttachments,
+                sendInstruction: sendFromConversation, initialCommandId: initialCommandId)
         }
         .background(continuationNavigation)
         .navigationTitle(session.title).navigationBarTitleDisplayMode(.inline)
@@ -1899,14 +1910,20 @@ struct CLIConversationView: View {
                     initialProjectPath: session.workingDirectory,
                     initialMessage: pendingContinuation?.text,
                     initialCommandId: pendingContinuation?.id,
+                    initialAttachments: pendingContinuation?.attachments ?? [],
                     onCreated: { created, accepted in
                         continuationSessionId = created.id
                         let deliveryUnknown = pendingContinuation.map { store.commandStates[$0.id] == .unknown } ?? false
-                        if accepted || deliveryUnknown {
+                        if accepted {
                             composerDraft = ""
+                            composerAttachments = []
                             continuationDraft = nil
+                            continuationAttachments = []
+                            continuationCommandId = nil
                         } else {
                             continuationDraft = pendingContinuation?.text
+                            continuationAttachments = pendingContinuation?.attachments ?? []
+                            continuationCommandId = deliveryUnknown ? pendingContinuation?.id : nil
                         }
                         pendingContinuation = nil
                     }).environmentObject(store)
@@ -1928,6 +1945,10 @@ struct CLIConversationView: View {
             visible = true
             store.focusCLISession(session.id)
             if composerDraft.isEmpty, let initialDraft { composerDraft = initialDraft }
+            if !didApplyInitialAttachments {
+                composerAttachments = initialAttachments
+                didApplyInitialAttachments = true
+            }
         }
         .onDisappear { visible = false }
         .task(id: "\(scenePhase == .active)-\(online)") {
@@ -1965,21 +1986,24 @@ struct CLIConversationView: View {
            let targetInstance = store.instances.first(where: { $0.id == continuationSession.instanceId }),
            let targetRuntime = store.runtimes.first(where: { $0.id == targetInstance.runtimeId }) {
             NavigationLink(
-                destination: CLIConversationView(runtime: targetRuntime, instance: targetInstance, session: continuationSession, initialDraft: continuationDraft).environmentObject(store),
+                destination: CLIConversationView(runtime: targetRuntime, instance: targetInstance,
+                    session: continuationSession, initialDraft: continuationDraft,
+                    initialAttachments: continuationAttachments,
+                    initialCommandId: continuationCommandId).environmentObject(store),
                 isActive: $openContinuation
             ) { EmptyView() }.hidden()
         }
     }
-    private func sendFromConversation(_ text: String, commandId: UUID) async -> Bool {
+    private func sendFromConversation(_ text: String, attachments: [PendingAttachment], commandId: UUID) async -> Bool {
         if let continuationSession, let targetInstance = store.instances.first(where: { $0.id == continuationSession.instanceId }) {
             let accepted = await store.send(text: text, runtimeId: runtime.id, instanceId: targetInstance.id,
-                sessionId: continuationSession.id, commandId: commandId)
+                sessionId: continuationSession.id, attachments: attachments, commandId: commandId)
             openContinuation = true
             return accepted
         }
         if sendable {
             return await store.send(text: text, runtimeId: runtime.id, instanceId: instance.id,
-                sessionId: session.id, commandId: commandId)
+                sessionId: session.id, attachments: attachments, commandId: commandId)
         }
         var destination = managedDestination
         if destination == nil {
@@ -1990,7 +2014,7 @@ struct CLIConversationView: View {
             store.errors[session.id] = "托管发送入口正在同步；消息仍保留在输入框中，请稍候重试。"
             return false
         }
-        pendingContinuation = (id: commandId, text: text)
+        pendingContinuation = (id: commandId, text: text, attachments: attachments)
         showNewManaged = true
         return false
     }
