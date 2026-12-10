@@ -2993,11 +2993,13 @@ final class WorkspaceStore: ObservableObject {
         let generation = lifecycleGeneration
         let machineId = machine.id
         var record: CLISendRecord?
-        if isCLI, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isCLI, (!trimmed.isEmpty || !attachments.isEmpty) {
             await loadCLISendRecords(sessionId)
             guard generation == lifecycleGeneration, machine.id == machineId, !isSuspended else { return false }
+            let recordText = trimmed.isEmpty ? "附件（\(attachments.count) 个）" : trimmed
             record = cliSendRecords[sessionId]?.first { $0.id == commandId }
-                ?? CLISendRecord(id: commandId, sessionId: sessionId, text: text.trimmingCharacters(in: .whitespacesAndNewlines), createdAt: Date(), nativeQueue: instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai", state: .executing)
+                ?? CLISendRecord(id: commandId, sessionId: sessionId, text: recordText, createdAt: Date(), nativeQueue: instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai", state: .executing)
             if record?.nativeQueue == true && runtimeId == "runtime.cloudcode" { record?.nativeInputMode = "native-inbox" }
             if let record { await saveCLISendRecord(record) }
         }
@@ -3017,9 +3019,23 @@ final class WorkspaceStore: ObservableObject {
         let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
         let nativeCLI = isCLI && instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai"
         if isCLI, commandStates[commandId] == .unknown {
-            let draft = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: text, toolName: nil, toolStatus: nil, detail: nil, createdAt: Date())
-            await retry(message: draft, runtimeId: runtimeId, instanceId: instanceId)
-            return commandStates[commandId] == .completed || commandStates[commandId] == .queued
+            let sendCommandKey = Self.pendingCommandKey(commandId, machineId: machine.id)
+            let pendingSendCommand: RemoteCommand? = try? await cache.get(RemoteCommand.self, key: sendCommandKey)
+            if pendingSendCommand != nil || attachments.isEmpty {
+                let draft = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: text, toolName: nil, toolStatus: nil, detail: nil, createdAt: Date())
+                await retry(message: draft, runtimeId: runtimeId, instanceId: instanceId)
+                return commandStates[commandId] == .completed || commandStates[commandId] == .queued
+            }
+            // No final send command was persisted. The interruption happened while
+            // uploading the attachment, so replay the deterministic chunk IDs below
+            // with this same commandId instead of reconciling a text-only draft.
+            DiagnosticsLog.shared.record("cli_attachment_upload_replay_before_send", fields: [
+                "runtime": runtimeId,
+                "instance": instanceId,
+                "session": sessionId,
+                "commandId": commandId.uuidString,
+                "attachmentCount": String(attachments.count),
+            ])
         }
         guard commandSendsInFlight.insert(commandId).inserted else { return false }
         defer { commandSendsInFlight.remove(commandId) }
