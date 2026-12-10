@@ -722,6 +722,7 @@ struct CLICreateView: View {
     var initialMessage: String? = nil
     var initialCommandId: UUID? = nil
     var initialAttachments: [PendingAttachment] = []
+    var nativeDesktopCreation = true
     var onCreated: ((SessionDescriptor, Bool) -> Void)? = nil
     @State private var upstreamId = ""
     @State private var model = ""
@@ -763,10 +764,13 @@ struct CLICreateView: View {
                             }
                         }
                     }
-                    Text("在电脑上打开原来的 Cloud Code 窗口，沿用桌面权限、工具和网关配置。").font(.caption)
+                    Text(nativeDesktopCreation
+                        ? "在电脑上打开新的 Cloud Code 窗口，沿用桌面权限、工具和网关配置。"
+                        : "创建独立托管会话并沿用所选模型和项目目录；此会话与原桌面窗口分开。")
+                        .font(.caption)
                 }
                 Section("模型 API 中转站") {
-                    CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid, account: $account, desktopCreation: true) { selected in
+                    CLIUpstreamPicker(runtime: runtime, instance: instance, upstreamId: $upstreamId, model: $model, valid: $selectionValid, account: $account, desktopCreation: nativeDesktopCreation) { selected in
                         selectedUpstream = selected
                         if selected?.desktopKind != "codex" && reasoningEffort == "ultra" { reasoningEffort = "high" }
                     }
@@ -794,8 +798,9 @@ struct CLICreateView: View {
                             if let created = await store.createSessionWithResult(
                                 runtime: targetRuntime, instance: targetInstance, title: title, model: model, reasoningEffort: reasoningEffort,
                                 codexProjectPath: projectPath, upstreamId: upstreamId,
-                                cliPermissionMode: "desktop",
-                                cliAccountSlot: account?.slot, cliAccountFingerprint: account?.fingerprint
+                                cliPermissionMode: nativeDesktopCreation ? "desktop" : "read-only",
+                                cliAccountSlot: account?.slot, cliAccountFingerprint: account?.fingerprint,
+                                nativeDesktop: nativeDesktopCreation
                             ) {
                                 var sendAccepted = true
                                 if (initialMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -1911,6 +1916,7 @@ struct CLIConversationView: View {
                     initialMessage: pendingContinuation?.text,
                     initialCommandId: pendingContinuation?.id,
                     initialAttachments: pendingContinuation?.attachments ?? [],
+                    nativeDesktopCreation: false,
                     onCreated: { created, accepted in
                         continuationSessionId = created.id
                         let deliveryUnknown = pendingContinuation.map { store.commandStates[$0.id] == .unknown } ?? false

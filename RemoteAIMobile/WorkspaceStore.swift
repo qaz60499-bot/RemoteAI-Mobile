@@ -3542,13 +3542,15 @@ final class WorkspaceStore: ObservableObject {
         upstreamId: String? = nil,
         cliPermissionMode: String? = nil,
         cliAccountSlot: Int? = nil,
-        cliAccountFingerprint: String? = nil
+        cliAccountFingerprint: String? = nil,
+        nativeDesktop: Bool = true
     ) async -> Bool {
         await createSessionWithResult(
             runtime: runtime, instance: instance, title: title, model: model,
             reasoningEffort: reasoningEffort, projectAlias: projectAlias, codexProjectPath: codexProjectPath,
             upstreamId: upstreamId, cliPermissionMode: cliPermissionMode,
-            cliAccountSlot: cliAccountSlot, cliAccountFingerprint: cliAccountFingerprint
+            cliAccountSlot: cliAccountSlot, cliAccountFingerprint: cliAccountFingerprint,
+            nativeDesktop: nativeDesktop
         ) != nil
     }
 
@@ -3563,7 +3565,8 @@ final class WorkspaceStore: ObservableObject {
         upstreamId: String? = nil,
         cliPermissionMode: String? = nil,
         cliAccountSlot: Int? = nil,
-        cliAccountFingerprint: String? = nil
+        cliAccountFingerprint: String? = nil,
+        nativeDesktop: Bool = true
     ) async -> SessionDescriptor? {
         guard creatingSessions.insert(instance.id).inserted else { return nil }
         defer { creatingSessions.remove(instance.id) }
@@ -3582,6 +3585,7 @@ final class WorkspaceStore: ObservableObject {
             if let cliPermissionMode { payload["permissionMode"] = .string(cliPermissionMode) }
             if let codexProjectPath, !codexProjectPath.isEmpty { payload["projectPath"] = .string(codexProjectPath) }
         }
+        if runtime.kind == .cloudcode { payload["nativeDesktop"] = .bool(nativeDesktop) }
         if (runtime.kind == .codex || runtime.kind == .cloudcode || runtime.kind == .antigravity), !model.isEmpty {
             payload["model"] = .string(model)
         }
@@ -3604,7 +3608,8 @@ final class WorkspaceStore: ObservableObject {
         let activeTransport = transport
         let activeMachineId = machine.id
         sessionRevisions[instance.id, default: 0] &+= 1
-        let operationKey = "createSession.\(runtime.id).\(instance.id).\(effectiveTitle).\(model).\(reasoningEffort).\(projectAlias ?? codexProjectPath ?? "")"
+        let creationMode = nativeDesktop ? "desktop" : "managed"
+        let operationKey = "createSession.\(runtime.id).\(instance.id).\(effectiveTitle).\(model).\(reasoningEffort).\(creationMode).\(projectAlias ?? codexProjectPath ?? "")"
         do {
             let commandId = await pendingOperationCommandId(key: operationKey, machineId: activeMachineId)
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
