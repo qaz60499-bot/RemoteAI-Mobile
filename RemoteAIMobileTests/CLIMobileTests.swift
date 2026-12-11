@@ -357,6 +357,7 @@ final class CLIMobileTests: XCTestCase {
             ServerSession(sessionId: id, runtimeId: runtimeId, instanceId: instanceId, externalId: nil,
                 title: id, canonicalUrl: nil, status: "idle", metadata: [
                     "processAlive": .bool(true), "pid": .number(Double(pid)), "stale": .bool(false),
+                    "cliMobile": .bool(true),
                     "sessionScope": .string("current"), "nativeRole": .string("primary"),
                     "controlMode": .string(runtimeId == "runtime.codex" ? "native-queue" : "native-inbox"),
                     "lastObservedAt": .string(RemoteAIDate.string(now))
@@ -421,9 +422,12 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(cliCount, SQLiteStore.cliMessageRetentionLimit)
         XCTAssertEqual(webCount, webMessages.count)
         let retained = try await cache.recentMessages(sessionId: "cli-session", limit: 500)
-        XCTAssertEqual(retained.first?.id, "cli-30")
+        XCTAssertEqual(retained.first?.id, "cli-50")
         XCTAssertEqual(retained.last?.id, "cli-\(SQLiteStore.cliMessageRetentionLimit + 29)")
-        XCTAssertEqual(retained.count, SQLiteStore.cliMessageRetentionLimit)
+        XCTAssertEqual(retained.count, 100)
+        let oldest = try XCTUnwrap(retained.first)
+        let older = try await cache.messagesBefore(sessionId: "cli-session", before: oldest.cursor, limit: 500)
+        XCTAssertEqual(older.map(\.id), (30..<50).map { "cli-\($0)" })
     }
 
     @MainActor
