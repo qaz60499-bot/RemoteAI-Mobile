@@ -264,6 +264,7 @@ jobs:
               --only testCLICreateAndUpstreamButtonsOpenDistinctSheets \
               --only testNativeCLISendReplyAndReopenHistoryWithoutDuplicates \
               --only testNativeClaudeSendReplyAndReopenOriginalHistory \
+              --only testCLIComposerOffersPhotoAndFileAttachments \
               --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable \
               | tee build/ui-tests.log
           elif [[ '${{ inputs.gate }}' == 'sync' ]]; then

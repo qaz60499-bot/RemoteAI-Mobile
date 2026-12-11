@@ -281,6 +281,10 @@ enum CLIConversationFormatter {
         }
     }
 
+    static func isOutgoingMessage(_ role: MessageRole) -> Bool {
+        role == .user
+    }
+
     static func readableTime(_ date: Date?) -> String {
         guard let date else { return "未知" }
         let formatter = DateFormatter()
@@ -341,14 +345,22 @@ enum CLISessionDirectory {
     static func isVisibleOnHome(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil) -> Bool {
         guard meta["processAlive"]?.boolValue == true, meta["pid"]?.intValue != nil,
               meta["stale"]?.boolValue != true else { return false }
-        let category = section(meta, activeProcessCount: activeProcessCount)
+        // A phone-created managed process can have a live PID without owning a
+        // Windows Terminal window. Keep those sessions out of "当前电脑 CLI".
+        let category = section(meta, activeProcessCount: activeProcessCount,
+                               managed: meta["controlMode"]?.stringValue == "managed")
         return category == .current || category == .related
     }
     static func section(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil, managed: Bool = false) -> CLISessionSection {
         if managed, meta["controlMode"]?.stringValue == "managed",
            meta["cliState"]?.stringValue == "recovery_pending" { return .recovery }
         if managed, isInactiveFailure(meta) { return .history }
-        if managed, meta["controlMode"]?.stringValue == "managed" { return .managed }
+        if managed, meta["controlMode"]?.stringValue == "managed" {
+            // Older phone-created sessions are retained as history. Only a
+            // session explicitly bound to the desktop launcher is a live
+            // desktop-managed conversation.
+            return meta["desktopNative"]?.boolValue == true ? .managed : .history
+        }
         if activeProcessCount == 0 { return .history }
         if meta["sessionScope"]?.stringValue == "history" || meta["processAlive"]?.boolValue == false || meta["cliState"]?.stringValue == "process_exited" { return .history }
         if meta["nativeRole"]?.stringValue == "subtask" || meta["sessionScope"]?.stringValue == "subtask" { return .subtask }
@@ -606,13 +618,15 @@ private struct CLIUpstreamPicker: View {
                     ForEach(selected.models, id: \.self) { Text($0).tag($0) }
                 }.disabled(loading)
                 if let accounts = selected.accounts, !accounts.isEmpty {
-                    Picker("账号", selection: Binding(get: { account?.fingerprint ?? "" }, set: { fingerprint in
+                    Picker("API Key", selection: Binding(get: { account?.fingerprint ?? "" }, set: { fingerprint in
                         account = accounts.first { $0.fingerprint == fingerprint }
                         validate()
                     })) {
                         Text("请选择").tag("")
-                        ForEach(accounts.filter { $0.models.contains(model) }) { Text($0.label).tag($0.fingerprint) }
+                        ForEach(accounts.filter { $0.models.contains(model) }) { Text("Key \($0.slot)").tag($0.fingerprint) }
                     }
+                    Text("密钥正文保存在电脑；手机只选择对应的 Key 槽位。")
+                        .font(.caption).foregroundColor(.secondary)
                 }
                 if !desktopCreation && selected.relayState == "on-demand" { Text("发送首条指令时由电脑启动此中转站。账户密钥保留在电脑。").font(.caption) }
                 if let detail = selected.healthDetail, !detail.isEmpty {
@@ -636,24 +650,71 @@ private struct CLIUpstreamPicker: View {
         onSelection?(selected)
     }
     @MainActor private func load() async {
+        let startedAt = Date()
         valid = false
         loading = true
         errorMessage = nil
-        catalog = []
         let targets = desktopCreation ? store.instances.filter { $0.isManagedCLI } : [instance]
-        for target in targets {
-            guard let targetRuntime = store.runtimes.first(where: { $0.id == target.runtimeId }) else { continue }
-            let outcome = await store.cliUpstreamAction(runtime: targetRuntime, instance: target, action: "listCLIUpstreams")
-            guard !Task.isCancelled else { return }
-            let value = outcome.result?.objectValue?["upstreams"] ?? outcome.result
-            if outcome.succeeded, let values = try? value?.decode([CLIUpstream].self) {
-                catalog += values.filter { !desktopCreation || ($0.source == "nativecloud" && $0.desktopKind == $0.cliKind) }
-            } else {
-                errorMessage = outcome.errorMessage ?? "读取模型配置失败。"
+        let requests: [(instance: InstanceDescriptor, runtime: RuntimeDescriptor)] = targets.compactMap { target in
+            guard let targetRuntime = store.runtimes.first(where: { $0.id == target.runtimeId }) else { return nil }
+            return (target, targetRuntime)
+        }
+
+        // Show the last verified directory immediately while the authoritative
+        // refresh runs. Create remains disabled until every request completes.
+        var loadedByTargetId: [String: [CLIUpstream]] = [:]
+        for request in requests {
+            let latest = store.instances.first(where: { $0.id == request.instance.id }) ?? request.instance
+            loadedByTargetId[request.instance.id] = latest.cliUpstreams.filter {
+                !desktopCreation || ($0.source == "nativecloud" && $0.desktopKind == $0.cliKind)
             }
         }
+        let cachedCount = loadedByTargetId.values.reduce(0) { $0 + $1.count }
+        catalog = requests.flatMap { loadedByTargetId[$0.instance.id] ?? [] }
+
+        // The Claude and Codex catalogs are independent. Start their read-only
+        // requests together instead of making the picker wait for them in series.
+        let pending = requests.map { request in
+            Task { @MainActor in
+                let outcome = await store.cliUpstreamAction(
+                    runtime: request.runtime,
+                    instance: request.instance,
+                    action: "listCLIUpstreams"
+                )
+                let value = outcome.result?.objectValue?["upstreams"] ?? outcome.result
+                let decoded: [CLIUpstream]?
+                if outcome.succeeded {
+                    decoded = try? value?.decode([CLIUpstream].self)
+                } else {
+                    decoded = nil
+                }
+                return (request.instance.id, outcome.succeeded, decoded, outcome.errorMessage)
+            }
+        }
+
+        var failures: [String] = []
+        for task in pending {
+            let (targetId, succeeded, decoded, error) = await task.value
+            guard !Task.isCancelled else { return }
+            if succeeded, let decoded {
+                loadedByTargetId[targetId] = decoded.filter {
+                    !desktopCreation || ($0.source == "nativecloud" && $0.desktopKind == $0.cliKind)
+                }
+            } else {
+                failures.append(error ?? "读取模型配置失败。")
+            }
+            catalog = requests.flatMap { loadedByTargetId[$0.instance.id] ?? [] }
+        }
+        errorMessage = failures.first
         loading = false
         validate()
+        DiagnosticsLog.shared.record("cli_upstream_catalog_load", fields: [
+            "targetCount": String(requests.count),
+            "cachedCount": String(cachedCount),
+            "resultCount": String(catalog.count),
+            "failedCount": String(failures.count),
+            "durationMs": String(Int(Date().timeIntervalSince(startedAt) * 1000)),
+        ])
     }
 }
 
@@ -666,6 +727,7 @@ struct CLICreateView: View {
     var initialProjectPath: String? = nil
     var initialMessage: String? = nil
     var initialCommandId: UUID? = nil
+    var initialAttachments: [PendingAttachment] = []
     var onCreated: ((SessionDescriptor, Bool) -> Void)? = nil
     @State private var upstreamId = ""
     @State private var model = ""
@@ -678,6 +740,9 @@ struct CLICreateView: View {
     @State private var selectedUpstream: CLIUpstream?
     @State private var reasoningEffort = "high"
     @State private var createdSession: SessionDescriptor?
+    @State private var createdInitialDraft: String?
+    @State private var createdInitialAttachments: [PendingAttachment] = []
+    @State private var createdInitialCommandId: UUID?
     private var targetRuntime: RuntimeDescriptor {
         store.runtimes.first { $0.id == "runtime.\(selectedUpstream?.desktopKind ?? "")" } ?? runtime
     }
@@ -687,7 +752,9 @@ struct CLICreateView: View {
     var body: some View {
         NavigationView {
             if let createdSession {
-                CLIConversationView(runtime: targetRuntime, instance: targetInstance, session: createdSession)
+                CLIConversationView(runtime: targetRuntime, instance: targetInstance, session: createdSession,
+                    initialDraft: createdInitialDraft, initialAttachments: createdInitialAttachments,
+                    initialCommandId: createdInitialCommandId)
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
             } else {
             Form {
@@ -742,14 +809,39 @@ struct CLICreateView: View {
                                 cliAccountSlot: account?.slot, cliAccountFingerprint: account?.fingerprint
                             ) {
                                 var sendAccepted = true
-                                if let initialMessage, !initialMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    sendAccepted = await store.send(
-                                        text: initialMessage, runtimeId: targetRuntime.id, instanceId: targetInstance.id,
-                                        sessionId: created.id, commandId: initialCommandId ?? UUID()
-                                    )
+                                if (initialMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                                    || !initialAttachments.isEmpty) {
+                                    let nativeStartup = created.cliMetadata?["desktopNative"]?.boolValue == true
+                                        && created.cliMetadata?["controlMode"]?.stringValue == "native-starting"
+                                    var inputReady = true
+                                    if nativeStartup {
+                                        inputReady = await store.waitForNativeCLIInputReady(
+                                            runtime: targetRuntime, instance: targetInstance, sessionId: created.id)
+                                    }
+                                    if inputReady {
+                                        sendAccepted = await store.send(
+                                            text: initialMessage ?? "", runtimeId: targetRuntime.id, instanceId: targetInstance.id,
+                                            sessionId: created.id, attachments: initialAttachments,
+                                            commandId: initialCommandId ?? UUID()
+                                        )
+                                    } else {
+                                        sendAccepted = false
+                                        store.errors[created.id] = "Windows CLI 输入通道尚未就绪。会话已创建，首条消息保留在输入框中；就绪后可在此重试。"
+                                    }
                                 }
                                 onCreated?(created, sendAccepted)
-                                if onCreated != nil { dismiss() } else { createdSession = created }
+                                if onCreated != nil {
+                                    dismiss()
+                                } else {
+                                    if !sendAccepted {
+                                        createdInitialDraft = initialMessage
+                                        createdInitialAttachments = initialAttachments
+                                        if let initialCommandId, store.commandStates[initialCommandId] == .unknown {
+                                            createdInitialCommandId = initialCommandId
+                                        }
+                                    }
+                                    createdSession = created
+                                }
                             }
                             busy = false
                         }
@@ -1413,9 +1505,10 @@ enum CLIComposerPolicy {
         return "可新建托管会话"
     }
 
-    static func canSubmit(_ text: String, online: Bool, busy: Bool, deliveryUnknown: Bool = false, hasPendingReceipt: Bool = false) -> Bool {
+    static func canSubmit(_ text: String, online: Bool, busy: Bool, deliveryUnknown: Bool = false,
+                          hasPendingReceipt: Bool = false, hasAttachments: Bool = false) -> Bool {
         online && !busy && (!deliveryUnknown || hasPendingReceipt)
-            && (hasPendingReceipt || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            && (hasPendingReceipt || hasAttachments || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     static func isActive(_ state: String?) -> Bool {
@@ -1504,14 +1597,20 @@ struct CLIConversationView: View {
     let instance: InstanceDescriptor
     let session: SessionDescriptor
     var initialDraft: String? = nil
+    var initialAttachments: [PendingAttachment] = []
+    var initialCommandId: UUID? = nil
     @State private var search = ""
     @State private var confirmStop = false
     @State private var confirmRecovery = false
     @State private var approval: CLIApproval?
     @State private var busy = false
     @State private var composerDraft = ""
+    @State private var composerAttachments: [PendingAttachment] = []
+    @State private var didApplyInitialAttachments = false
     @State private var continuationDraft: String?
-    @State private var pendingContinuation: (id: UUID, text: String)?
+    @State private var continuationAttachments: [PendingAttachment] = []
+    @State private var continuationCommandId: UUID?
+    @State private var pendingContinuation: (id: UUID, text: String, attachments: [PendingAttachment])?
     @State private var continuationSessionId: String?
     @State private var openContinuation = false
     @State private var stopping = false
@@ -1677,17 +1776,41 @@ struct CLIConversationView: View {
                         }
                         .id(entry.id)
                     case .message(let message):
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("\(CLIConversationFormatter.roleDisplayName(message.role, runtimeKind: runtime.kind)) · \(CLIConversationFormatter.readableTime(message.createdAt))")
-                                .font(.caption2).foregroundColor(.secondary)
-                            if message.kind == .toolEvent {
-                                DisclosureGroup("\(message.toolName ?? "工具记录") · \(message.toolStatus ?? "Recorded")") {
-                                    CLIMessageBody(text: message.toolCardCopyText, monospaced: true).equatable()
+                        let outgoing = CLIConversationFormatter.isOutgoingMessage(message.role)
+                        HStack(alignment: .top, spacing: 0) {
+                            if outgoing { Spacer(minLength: 28) }
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: outgoing ? "person.fill" : (message.role == .assistant ? "sparkles" : "terminal"))
+                                        .font(.caption2)
+                                    Text(CLIConversationFormatter.roleDisplayName(message.role, runtimeKind: runtime.kind))
+                                        .font(.caption.weight(.semibold))
+                                    Text(CLIConversationFormatter.readableTime(message.createdAt))
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
                                 }
-                            } else {
-                                CLIMessageBody(text: message.text).equatable()
+                                .foregroundColor(outgoing ? .accentColor : .secondary)
+                                if message.kind == .toolEvent {
+                                    DisclosureGroup("\(message.toolName ?? "工具记录") · \(message.toolStatus ?? "Recorded")") {
+                                        CLIMessageBody(text: message.toolCardCopyText, monospaced: true).equatable()
+                                    }
+                                } else {
+                                    CLIMessageBody(text: message.text).equatable()
+                                }
                             }
-                        }.id(entry.id).contextMenu {
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: 330, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(outgoing ? Color.accentColor.opacity(0.12) : Color(.secondarySystemGroupedBackground))
+                            )
+                            if !outgoing { Spacer(minLength: 28) }
+                        }
+                        .accessibilityIdentifier("CLIMessageRow.\(message.role.rawValue)")
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .id(entry.id).contextMenu {
                             Button("复制") {
                                 UIPasteboard.general.string = message.kind == .toolEvent
                                     ? CLIConversationFormatter.cleanNaturalText(message.toolCardCopyText)
@@ -1781,7 +1904,8 @@ struct CLIConversationView: View {
                 online: online, stopping: stopping,
                 deliveryUnknown: continuationSessionId == nil && cliState == "delivery_unknown",
                 queuedCount: continuationSession?.cliMetadata?["queuedInstructionCount"]?.intValue ?? queuedCount,
-                sending: $busy, text: $composerDraft, sendInstruction: sendFromConversation)
+                sending: $busy, text: $composerDraft, attachments: $composerAttachments,
+                sendInstruction: sendFromConversation, initialCommandId: initialCommandId)
         }
         .background(continuationNavigation)
         .navigationTitle(session.title).navigationBarTitleDisplayMode(.inline)
@@ -1844,14 +1968,20 @@ struct CLIConversationView: View {
                     initialProjectPath: session.workingDirectory,
                     initialMessage: pendingContinuation?.text,
                     initialCommandId: pendingContinuation?.id,
+                    initialAttachments: pendingContinuation?.attachments ?? [],
                     onCreated: { created, accepted in
                         continuationSessionId = created.id
                         let deliveryUnknown = pendingContinuation.map { store.commandStates[$0.id] == .unknown } ?? false
-                        if accepted || deliveryUnknown {
+                        if accepted {
                             composerDraft = ""
+                            composerAttachments = []
                             continuationDraft = nil
+                            continuationAttachments = []
+                            continuationCommandId = nil
                         } else {
                             continuationDraft = pendingContinuation?.text
+                            continuationAttachments = pendingContinuation?.attachments ?? []
+                            continuationCommandId = deliveryUnknown ? pendingContinuation?.id : nil
                         }
                         pendingContinuation = nil
                     }).environmentObject(store)
@@ -1873,6 +2003,10 @@ struct CLIConversationView: View {
             visible = true
             store.focusCLISession(session.id)
             if composerDraft.isEmpty, let initialDraft { composerDraft = initialDraft }
+            if !didApplyInitialAttachments {
+                composerAttachments = initialAttachments
+                didApplyInitialAttachments = true
+            }
         }
         .onDisappear { visible = false }
         .task(id: "\(scenePhase == .active)-\(online)") {
@@ -1910,21 +2044,38 @@ struct CLIConversationView: View {
            let targetInstance = store.instances.first(where: { $0.id == continuationSession.instanceId }),
            let targetRuntime = store.runtimes.first(where: { $0.id == targetInstance.runtimeId }) {
             NavigationLink(
-                destination: CLIConversationView(runtime: targetRuntime, instance: targetInstance, session: continuationSession, initialDraft: continuationDraft).environmentObject(store),
+                destination: CLIConversationView(runtime: targetRuntime, instance: targetInstance,
+                    session: continuationSession, initialDraft: continuationDraft,
+                    initialAttachments: continuationAttachments,
+                    initialCommandId: continuationCommandId).environmentObject(store),
                 isActive: $openContinuation
             ) { EmptyView() }.hidden()
         }
     }
-    private func sendFromConversation(_ text: String, commandId: UUID) async -> Bool {
+    private func sendFromConversation(_ text: String, attachments: [PendingAttachment], commandId: UUID) async -> Bool {
+        if snapshot["desktopNative"]?.boolValue == true,
+           snapshot["providerError"]?.objectValue?["code"]?.stringValue == "NATIVE_LAUNCH_UNCONFIRMED" {
+            store.errors[session.id] = "Windows 尚未确认原生 CLI 已启动。此会话没有重复创建，消息和附件保留在输入框中。"
+            return false
+        }
+        if snapshot["desktopNative"]?.boolValue == true
+            && snapshot["controlMode"]?.stringValue == "native-starting" {
+            guard await store.waitForNativeCLIInputReady(runtime: runtime, instance: instance, sessionId: session.id) else {
+                store.errors[session.id] = "Windows CLI 输入通道仍未就绪。此会话没有重复创建，消息和附件保留在输入框中。"
+                return false
+            }
+            return await store.send(text: text, runtimeId: runtime.id, instanceId: instance.id,
+                sessionId: session.id, attachments: attachments, commandId: commandId)
+        }
         if let continuationSession, let targetInstance = store.instances.first(where: { $0.id == continuationSession.instanceId }) {
             let accepted = await store.send(text: text, runtimeId: runtime.id, instanceId: targetInstance.id,
-                sessionId: continuationSession.id, commandId: commandId)
+                sessionId: continuationSession.id, attachments: attachments, commandId: commandId)
             openContinuation = true
             return accepted
         }
         if sendable {
             return await store.send(text: text, runtimeId: runtime.id, instanceId: instance.id,
-                sessionId: session.id, commandId: commandId)
+                sessionId: session.id, attachments: attachments, commandId: commandId)
         }
         var destination = managedDestination
         if destination == nil {
@@ -1935,7 +2086,7 @@ struct CLIConversationView: View {
             store.errors[session.id] = "托管发送入口正在同步；消息仍保留在输入框中，请稍候重试。"
             return false
         }
-        pendingContinuation = (id: commandId, text: text)
+        pendingContinuation = (id: commandId, text: text, attachments: attachments)
         showNewManaged = true
         return false
     }

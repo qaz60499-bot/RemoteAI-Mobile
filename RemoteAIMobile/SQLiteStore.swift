@@ -4,6 +4,7 @@ import SQLite3
 actor SQLiteStore {
     static let maxKVBytes = 256 * 1024
     static let maxMessageBytes = 512 * 1024
+    static let cliMessageRetentionLimit = 120
     static let fileProtection = FileProtectionType.complete
 
     private var db: OpaquePointer?
@@ -102,11 +103,26 @@ actor SQLiteStore {
     }
 
     func upsertMessages(_ messages: [ChatMessage]) throws {
+        try upsertMessages(messages, retentionLimitPerSession: nil)
+    }
+
+    func upsertCLIMessages(_ messages: [ChatMessage]) throws {
+        try upsertMessages(messages, retentionLimitPerSession: Self.cliMessageRetentionLimit)
+    }
+
+    private func upsertMessages(_ messages: [ChatMessage], retentionLimitPerSession: Int?) throws {
         guard !messages.isEmpty else { return }
         let sql = "INSERT OR REPLACE INTO messages(id,session_id,sequence,created_at,json) VALUES(?,?,?,?,?)"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw StoreError.prepareFailed }
         defer { sqlite3_finalize(stmt) }
+
+        var trim: OpaquePointer?
+        if retentionLimitPerSession != nil {
+            let trimSQL = "DELETE FROM messages WHERE session_id=? AND id NOT IN (SELECT id FROM messages WHERE session_id=? ORDER BY created_at DESC,id DESC LIMIT ?)"
+            guard sqlite3_prepare_v2(db, trimSQL, -1, &trim, nil) == SQLITE_OK else { throw StoreError.prepareFailed }
+        }
+        defer { if let trim { sqlite3_finalize(trim) } }
 
         try exec("BEGIN IMMEDIATE;")
         do {
@@ -123,6 +139,16 @@ actor SQLiteStore {
                     _ = sqlite3_bind_blob(stmt, 5, ptr.baseAddress, Int32(data.count), transient)
                 }
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.stepFailed }
+            }
+            if let retentionLimitPerSession, let trim {
+                for sessionId in Set(messages.map(\.sessionId)) {
+                    sqlite3_reset(trim)
+                    sqlite3_clear_bindings(trim)
+                    bindText(trim, 1, sessionId)
+                    bindText(trim, 2, sessionId)
+                    sqlite3_bind_int(trim, 3, Int32(max(1, retentionLimitPerSession)))
+                    guard sqlite3_step(trim) == SQLITE_DONE else { throw StoreError.stepFailed }
+                }
             }
             try exec("COMMIT;")
             protectDatabaseFiles()

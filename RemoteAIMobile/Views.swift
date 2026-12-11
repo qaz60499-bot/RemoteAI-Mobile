@@ -29,16 +29,10 @@ struct RootView: View {
     @State private var visible = false
     @State private var showingPair = false
     private var cliRuntimes: [RuntimeDescriptor] {
-        store.runtimes.filter { $0.kind == .cloudcode || $0.kind == .codex }
+        store.cliWorkbenchRuntimes
     }
     private var currentCLISessions: [SessionDescriptor] {
-        let runtimeIDs = Set(cliRuntimes.map(\.id))
-        let instanceIDs = Set(store.instances.filter { runtimeIDs.contains($0.runtimeId) }.map(\.id))
-        return CLISessionDirectory.ordered(store.sessions.filter { session in
-            instanceIDs.contains(session.instanceId) && CLISessionDirectory.isVisibleOnHome(
-                CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id]),
-                activeProcessCount: store.instances.first { $0.id == session.instanceId }?.config["activeProcessCount"]?.intValue)
-        }, category: .current)
+        store.currentCLIWorkbenchSessions
     }
     private var liveWindowCount: Int {
         Set(currentCLISessions.compactMap { session -> String? in
@@ -46,6 +40,14 @@ struct RootView: View {
             guard let pid = meta["pid"]?.intValue else { return nil }
             return "\(pid):\(meta["processStartedAt"]?.stringValue ?? "")"
         }).count
+    }
+    private var cliSectionTitle: String {
+        switch store.cliWorkbenchInventory {
+        case .unverified: return "当前电脑 CLI · 等待确认"
+        case .checking: return "当前电脑 CLI · 正在确认"
+        case .unavailable: return "当前电脑 CLI · 暂时无法确认"
+        case .verified: return "当前电脑 CLI · \(liveWindowCount) 窗口 / \(currentCLISessions.count) 会话"
+        }
     }
     var body: some View {
         NavigationView {
@@ -74,7 +76,7 @@ struct RootView: View {
                         .accessibilityIdentifier("home-cli-\(runtime.id)")
                     }
                 }
-                Section("当前电脑 CLI · \(liveWindowCount) 窗口 / \(currentCLISessions.count) 会话") {
+                Section(cliSectionTitle) {
                     ForEach(currentCLISessions) { session in
                         if let instance = store.instances.first(where: { $0.id == session.instanceId }),
                            let runtime = cliRuntimes.first(where: { $0.id == instance.runtimeId }) {
@@ -90,7 +92,7 @@ struct RootView: View {
                         }
                     }
                     if currentCLISessions.isEmpty {
-                        Text("暂未发现运行中的 CLI，可下拉刷新或查看历史会话。")
+                        Text(homeDirectoryStatus)
                             .font(.footnote).foregroundColor(.secondary)
                     }
                 }
@@ -119,6 +121,15 @@ struct RootView: View {
             .refreshable { await store.refreshCLIWorkbench() }
             .sheet(isPresented: $showingPair) { PairingView().environmentObject(store) }
         }.navigationViewStyle(.stack)
+    }
+    private var homeDirectoryStatus: String {
+        switch store.cliWorkbenchInventory {
+        case .unverified: return store.displayedMachineState == .online
+            ? "正在等待电脑会话目录。" : "电脑连接后将核对当前运行的 CLI；历史会话可在对应 CLI 中查看。"
+        case .checking: return "正在读取电脑上的实时会话目录…"
+        case .unavailable: return "暂时无法确认运行中的 CLI，可下拉重试或查看历史会话。"
+        case .verified: return "暂未发现运行中的 CLI，可下拉刷新或查看历史会话。"
+        }
     }
 }
 

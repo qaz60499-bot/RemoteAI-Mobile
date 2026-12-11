@@ -48,6 +48,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["历史任务 0"].exists)
         let cloud = app.buttons["cli-home-cloud-workbench"]
         XCTAssertTrue(cloud.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["cli-home-legacy-managed-cloud"].exists,
+                       "An older mobile-managed session must not masquerade as a Windows Terminal window")
         XCTAssertTrue(app.buttons["cli-home-native-cli"].exists)
         XCTAssertTrue(cloud.label.contains("Claude Code"))
         XCTAssertTrue(app.buttons["cli-home-native-cli"].label.contains("Codex"))
@@ -62,6 +64,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(home.waitForExistence(timeout: 10))
         XCTAssertFalse(app.textViews["CLIMessageComposer"].exists)
+        XCTAssertFalse(app.buttons["cli-home-legacy-managed-cloud"].exists)
         XCTAssertTrue(cloud.waitForExistence(timeout: 10))
     }
 
@@ -156,6 +159,27 @@ final class RemoteAIMobileUITests: XCTestCase {
 
     func testNativeClaudeSendReplyAndReopenOriginalHistory() throws {
         try verifyNativeCLISend(claude: true)
+    }
+
+    func testCLIComposerOffersPhotoAndFileAttachments() throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launch()
+        openMore(app)
+        let runtime = app.staticTexts["Codex CLI"]
+        XCTAssertTrue(runtime.waitForExistence(timeout: 5))
+        runtime.tap()
+        let row = app.buttons.containing(.staticText, identifier: "原进程同步验收").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+
+        let attachmentMenu = app.buttons["CLIAttachments"]
+        XCTAssertTrue(attachmentMenu.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["CLISendInstruction"].isEnabled,
+                       "The empty composer stays disabled until text or an attachment is selected")
+        attachmentMenu.tap()
+        XCTAssertTrue(app.buttons["从照片选择"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["选择文件"].exists)
     }
 
     private func verifyNativeCLISend(claude: Bool) throws {

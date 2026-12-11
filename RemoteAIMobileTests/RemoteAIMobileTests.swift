@@ -3302,6 +3302,54 @@ final class RemoteAIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testCLIAttachmentChunkDisconnectReplaysTheUploadInsteadOfDroppingTheImage() async throws {
+        let mock = MockTransport(scenario: .disconnectAfterAttachmentChunk, historyCount: 0)
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: mock, cache: cache)
+        await store.start()
+        let operationId = UUID()
+        let payload = Data((0..<220_000).map { UInt8($0 % 251) })
+        let attachment = PendingAttachment(name: "drawing.png", contentType: "image/png", data: payload)
+
+        let first = await store.send(text: "Please review this drawing", runtimeId: "runtime.codex", instanceId: "codex.1", sessionId: "photo-upload", attachments: [attachment], commandId: operationId)
+        XCTAssertFalse(first)
+        XCTAssertEqual(store.commandStates[operationId], .unknown)
+        let interruptedCommand: RemoteCommand? = try await cache.get(RemoteCommand.self, key: "pending.command.\(store.machine.id).\(operationId.uuidString.lowercased())")
+        XCTAssertNil(interruptedCommand, "An interrupted chunk upload has not persisted the final send command")
+
+        await mock.setScenario(.normal)
+        try await mock.connect()
+        let second = await store.send(text: "Please review this drawing", runtimeId: "runtime.codex", instanceId: "codex.1", sessionId: "photo-upload", attachments: [attachment], commandId: operationId)
+        XCTAssertTrue(second)
+        XCTAssertEqual(store.commandStates[operationId], .completed)
+        let finishedCount = await mock.finishedAttachmentCount()
+        let finishedPayloads = await mock.finishedAttachmentPayloads()
+        let userMessageCount = await mock.userMessageCount(sessionId: "photo-upload", text: "Please review this drawing")
+        XCTAssertEqual(finishedCount, 1)
+        XCTAssertEqual(finishedPayloads, [payload], "The same command ID must recover the exact uploaded drawing bytes")
+        XCTAssertEqual(userMessageCount, 1)
+        await store.suspend()
+    }
+
+    @MainActor
+    func testCLIAllowsAttachmentOnlySendAndRecordsItsPendingItem() async throws {
+        let mock = MockTransport(historyCount: 0)
+        let store = WorkspaceStore(transport: mock, cache: try SQLiteStore.inMemory())
+        await store.start()
+        let commandId = UUID()
+        let attachment = PendingAttachment(name: "drawing.png", contentType: "image/png", data: Data("fixture image".utf8))
+
+        let sent = await store.send(text: "", runtimeId: "runtime.codex", instanceId: "codex.1", sessionId: "photo-upload", attachments: [attachment], commandId: commandId)
+
+        XCTAssertTrue(sent)
+        XCTAssertEqual(store.commandStates[commandId], .completed)
+        XCTAssertEqual(store.cliSendRecords["photo-upload"]?.first(where: { $0.id == commandId })?.text, "附件（1 个）")
+        let finishedCount = await mock.finishedAttachmentCount()
+        XCTAssertEqual(finishedCount, 1)
+        await store.suspend()
+    }
+
+    @MainActor
     func testTransportDisconnectAutoReconnectsAndReplaysExactCommandWithoutDuplicateSideEffect() async throws {
         let cache = try SQLiteStore.inMemory()
         let mock = MockTransport(scenario: .disconnectImmediatelyAfterSend, historyCount: 0)

@@ -28,6 +28,13 @@ struct CLIUpstreamActionOutcome {
     var succeeded: Bool { errorMessage == nil }
 }
 
+enum CLIWorkbenchInventory: Equatable {
+    case unverified
+    case checking
+    case unavailable
+    case verified([String: Set<String>])
+}
+
 @MainActor
 final class WorkspaceStore: ObservableObject {
     @Published var desktopNetwork: [String: JSONValue] = [:]
@@ -36,11 +43,25 @@ final class WorkspaceStore: ObservableObject {
     @Published var desktopNetworkPending = false
     var desktopNetworkContext = UUID()
     @Published var machine = MachineMetadata(id: "my-pc", name: "My PC", state: .connecting) {
-        didSet { if machine.id != oldValue.id { resetDesktopNetworkState(); cliSendRecords.removeAll() } }
+        didSet {
+            if machine.id != oldValue.id || (oldValue.state == .online && machine.state != .online) {
+                invalidateCLIWorkbench()
+            }
+            if machine.id != oldValue.id { resetDesktopNetworkState(); cliSendRecords.removeAll() }
+        }
     }
-    @Published var runtimes: [RuntimeDescriptor] = []
+    @Published var runtimes: [RuntimeDescriptor] = [] {
+        didSet {
+            let previous = Self.workbenchRuntimes(oldValue).map { "\($0.id):\($0.kind.rawValue):\($0.machineId)" }
+            let current = cliWorkbenchRuntimes.map { "\($0.id):\($0.kind.rawValue):\($0.machineId)" }
+            if previous != current {
+                invalidateCLIWorkbench()
+            }
+        }
+    }
     @Published var instances: [InstanceDescriptor] = []
     @Published var sessions: [SessionDescriptor] = []
+    @Published private(set) var cliWorkbenchInventory: CLIWorkbenchInventory = .unverified
     @Published var focusedCLISessionId: String?
     @Published private(set) var codexSessionLimits: [String: Int] = [:]
     @Published private(set) var codexSessionsMayHaveMore: [String: Bool] = [:]
@@ -174,7 +195,9 @@ final class WorkspaceStore: ObservableObject {
     private var projectConversationLastRefreshAttemptAt: [String: Date] = [:]
     private static let projectConversationAutomaticRefreshMinimumInterval: TimeInterval = 8
     private var projectConversationPageLoads = Set<String>()
-    private var runtimeRefreshes = Set<String>()
+    private var runtimeRefreshes: [String: (id: UUID, task: Task<Bool, Never>)] = [:]
+    private var cliWorkbenchRefreshTask: Task<Void, Never>?
+    private var cliWorkbenchRequestID: UUID?
     private var sessionRefreshes = Set<String>()
     private var sessionLoads = Set<String>()
     private var visibleSessionSyncAt: [String: Date] = [:]
@@ -573,6 +596,8 @@ final class WorkspaceStore: ObservableObject {
         guard !isSuspended else { return }
         wasOnlineBeforeBackground = machine.state == .online
         isSuspended = true
+        invalidateCLIWorkbench()
+        cancelRuntimeRefreshes()
         endTransientConnectionPresentation()
         lifecycleGeneration &+= 1
         restartAfterStart = false
@@ -2079,47 +2104,143 @@ final class WorkspaceStore: ObservableObject {
         UserDefaults.standard.set(id, forKey: "remoteai.focusedCLI.\(machine.id)")
     }
 
+    private static func workbenchRuntimes(_ runtimes: [RuntimeDescriptor]) -> [RuntimeDescriptor] {
+        runtimes.filter { $0.kind == .cloudcode || $0.kind == .codex }
+    }
+
+    var cliWorkbenchRuntimes: [RuntimeDescriptor] { Self.workbenchRuntimes(runtimes) }
+
+    var currentCLIWorkbenchSessions: [SessionDescriptor] {
+        guard machine.state == .online, case let .verified(confirmed) = cliWorkbenchInventory else { return [] }
+        let processCounts = Dictionary(instances.compactMap { instance in
+            instance.config["activeProcessCount"]?.intValue.map { (instance.id, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        return CLISessionDirectory.ordered(sessions.filter { row in
+            confirmed[row.instanceId]?.contains(row.id) == true && CLISessionDirectory.isVisibleOnHome(
+                CLISessionDirectory.latestMetadata(row.cliMetadata ?? [:], cached: cliStatus[row.id]),
+                activeProcessCount: processCounts[row.instanceId])
+        }, category: .current)
+    }
+
+    private func invalidateCLIWorkbench() {
+        cliWorkbenchRefreshTask?.cancel()
+        cliWorkbenchRefreshTask = nil
+        cliWorkbenchRequestID = nil
+        if cliWorkbenchInventory != .unverified { cliWorkbenchInventory = .unverified }
+    }
+
     func refreshCLIWorkbench() async {
-        guard machine.state == .online else { return }
+        guard machine.state == .online, !isSuspended else { return }
+        if let task = cliWorkbenchRefreshTask { await task.value; return }
+        let targets = cliWorkbenchRuntimes
+        // An empty cached runtime catalog during startup cannot prove there are no CLI windows.
+        guard !targets.isEmpty || connectionPhase == .online else { return }
+        let requestID = UUID()
+        cliWorkbenchRequestID = requestID
+        switch cliWorkbenchInventory {
+        case .unverified, .unavailable: cliWorkbenchInventory = .checking
+        case .checking, .verified: break
+        }
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.loadCLIWorkbench(runtimes: targets, requestID: requestID)
+        }
+        cliWorkbenchRefreshTask = task
+        await task.value
+    }
+
+    private func loadCLIWorkbench(runtimes: [RuntimeDescriptor], requestID: UUID) async {
         let generation = lifecycleGeneration
         let activeTransport = transport
         let activeMachineId = machine.id
-        for runtime in runtimes.filter({ $0.kind == .cloudcode || $0.kind == .codex }) {
-            guard !Task.isCancelled, generation == lifecycleGeneration else { return }
-            await refreshRuntime(runtime)
-            for instance in instances.filter({ $0.runtimeId == runtime.id && CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }) {
-                guard !Task.isCancelled, generation == lifecycleGeneration else { return }
-                guard sessionRefreshes.insert(instance.id).inserted else { continue }
-                defer {
-                    sessionRefreshes.remove(instance.id)
-                    scheduleCLIDirectoryRefresh(instance.id)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && cliWorkbenchRequestID == requestID && generation == lifecycleGeneration
+                && transport === activeTransport && machine.id == activeMachineId && machine.state == .online && !isSuspended
+        }
+        defer {
+            if cliWorkbenchRequestID == requestID {
+                cliWorkbenchRefreshTask = nil
+                cliWorkbenchRequestID = nil
+            }
+        }
+
+        let instancesVerified = await withTaskGroup(of: Bool.self) { group in
+            for runtime in runtimes {
+                group.addTask { @MainActor in await self.refreshRuntime(runtime) }
+            }
+            var verified = true
+            for await result in group { if !result { verified = false } }
+            return verified
+        }
+        guard isCurrent() else { return }
+        guard instancesVerified else { cliWorkbenchInventory = .unavailable; return }
+
+        let runtimeIDs = Set(runtimes.map(\.id))
+        let targets = instances.filter {
+            runtimeIDs.contains($0.runtimeId) && CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI)
+        }
+        var lockedInstanceIDs: [String] = []
+        defer {
+            for instanceID in lockedInstanceIDs {
+                sessionRefreshes.remove(instanceID)
+                scheduleCLIDirectoryRefresh(instanceID)
+            }
+        }
+        for instance in targets {
+            while !sessionRefreshes.insert(instance.id).inserted {
+                do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+                guard isCurrent() else { return }
+            }
+            lockedInstanceIDs.append(instance.id)
+        }
+        do {
+            // Read only the live slices and wait for all runtimes before publishing the count.
+            let directories = try await withThrowingTaskGroup(of: (String, Date, [SessionDescriptor]).self) { group in
+                for instance in targets {
+                    group.addTask { @MainActor in
+                        let startedAt = Date()
+                        let rows = try await activeTransport.listSessions(machineId: activeMachineId,
+                            runtimeId: instance.runtimeId, instanceId: instance.id, limit: 50, liveOnly: true)
+                        return (instance.id, startedAt, rows.filter { $0.instanceId == instance.id })
+                    }
                 }
-                let requestStartedAt = Date()
-                do {
-                    // Home is a live directory. Keep history in its existing pages,
-                    // and never select or resume a session merely by opening home.
-                    let rows = try await activeTransport.listSessions(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, limit: 50, liveOnly: true)
-                    guard !Task.isCancelled, generation == lifecycleGeneration,
-                          transport === activeTransport, machine.id == activeMachineId,
-                          machine.state == .online, !isSuspended else { return }
-                    let current = sessions.filter { $0.instanceId == instance.id }
-                    let merged = CLIDirectoryMerge.rows(rows, current: current, statuses: cliStatus,
-                        tombstones: Set(cliDirectoryTombstones.keys),
-                        changedDuringRequest: Set(cliDirectoryChanges.filter { $0.value >= requestStartedAt }.keys), liveOnly: true)
-                    if merged != current {
-                        sessions = sessions.filter { $0.instanceId != instance.id } + merged
-                        sortSessionsCanonical()
-                    }
-                    for row in merged {
-                        cliMissingDirectoryRows.remove(row.id)
-                        if let metadata = row.cliMetadata { await syncCLIStatusMetadata(metadata, for: row.id) }
-                    }
-                    await persistMetadata()
-                } catch {
-                    guard !Task.isCancelled, generation == lifecycleGeneration else { return }
-                    errors["runtime.\(runtime.id)"] = error.localizedDescription
+                var result: [(String, Date, [SessionDescriptor])] = []
+                for try await directory in group { result.append(directory) }
+                return result
+            }
+            guard isCurrent() else { return }
+            var confirmed: [String: Set<String>] = [:]
+            var updated = sessions
+            var refreshedRows: [SessionDescriptor] = []
+            let tombstones = Set(cliDirectoryTombstones.keys)
+            for (instanceID, startedAt, rows) in directories {
+                let current = updated.filter { $0.instanceId == instanceID }
+                let merged = CLIDirectoryMerge.rows(rows, current: current, statuses: cliStatus,
+                    tombstones: tombstones,
+                    changedDuringRequest: Set(cliDirectoryChanges.filter { $0.value >= startedAt }.keys), liveOnly: true)
+                let remoteIDs = Set(rows.map(\.id)).subtracting(tombstones)
+                confirmed[instanceID] = remoteIDs
+                cliMissingDirectoryRows.subtract(remoteIDs)
+                refreshedRows.append(contentsOf: merged)
+                if merged != current {
+                    updated.removeAll { $0.instanceId == instanceID }
+                    updated.append(contentsOf: merged)
                 }
             }
+            updated.sort(by: Self.sessionOrdersBefore)
+            let catalogChanged = updated != sessions
+            if catalogChanged { sessions = updated }
+            for row in refreshedRows {
+                if let metadata = row.cliMetadata { await syncCLIStatusMetadata(metadata, for: row.id) }
+            }
+            guard isCurrent() else { return }
+            let inventory = CLIWorkbenchInventory.verified(confirmed)
+            if cliWorkbenchInventory != inventory { cliWorkbenchInventory = inventory }
+            if catalogChanged { await persistMetadata() }
+        } catch {
+            guard isCurrent() else { return }
+            cliWorkbenchInventory = .unavailable
+            DiagnosticsLog.shared.record("cli_workbench_refresh_failed", fields: Self.diagnosticFields(for: error), level: "WARN")
         }
     }
 
@@ -2211,6 +2332,18 @@ final class WorkspaceStore: ObservableObject {
                 merged.append(contentsOf: remoteRows)
                 merged.sort(by: Self.sessionOrdersBefore)
                 sessions = merged
+            }
+            // An authenticated directory refresh after a desktop session event can
+            // update an already verified home. It cannot certify a cold inventory.
+            if isCLI, case var .verified(confirmed) = cliWorkbenchInventory {
+                let fresh = Set(remote.filter { row in
+                    row.instanceId == instance.id && cliDirectoryTombstones[row.id] == nil
+                        && CLISessionDirectory.isVisibleOnHome(row.cliMetadata ?? [:])
+                }.map(\.id))
+                if confirmed[instance.id] != fresh {
+                    confirmed[instance.id] = fresh
+                    cliWorkbenchInventory = .verified(confirmed)
+                }
             }
 
             // CLI rows render cliStatus before descriptor metadata. Reconcile that
@@ -2310,7 +2443,7 @@ final class WorkspaceStore: ObservableObject {
                     && isTransientWebProcessDetail($0.detail)
             }
             if !normalizedCachedAssistantMessages.isEmpty {
-                try? await cache.upsertMessages(normalizedCachedAssistantMessages)
+                await persistTranscriptMessages(normalizedCachedAssistantMessages)
             }
             if sessions.first(where: { $0.id == sessionId })?.state != .busy {
                 var changed = false
@@ -2319,7 +2452,7 @@ final class WorkspaceStore: ObservableObject {
                     if local[index].detail == nil { local[index].detail = "Previous app/connection lifecycle ended before a terminal tool event." }
                     changed = true
                 }
-                if changed { try? await cache.upsertMessages(local) }
+                if changed { await persistTranscriptMessages(local) }
             }
             messagesBySession[sessionId] = local
         }
@@ -2374,7 +2507,7 @@ final class WorkspaceStore: ObservableObject {
                sessions.first(where: { $0.id == sessionId })?.state != .busy {
                 await reconcileAntigravityAuthoritativeAssistantWindow(authoritativeItems, sessionId: sessionId)
             }
-            try? await cache.upsertMessages(authoritativeItems)
+            await persistTranscriptMessages(authoritativeItems, runtimeId: route.runtimeId)
             if route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode" {
                 await mergeCLIHistory(authoritativeItems, sessionId: sessionId)
             } else {
@@ -2909,7 +3042,7 @@ final class WorkspaceStore: ObservableObject {
                 let local = try await cache.messagesBefore(sessionId: sessionId, before: firstVisible.cursor, limit: 40)
                 page = Page(items: local, beforeCursor: local.first?.cursor, hasMore: local.count == 40)
             }
-            try? await cache.upsertMessages(page.items)
+            await persistTranscriptMessages(page.items)
             if let route = routeForSession(sessionId), ["runtime.codex", "runtime.cloudcode"].contains(route.runtimeId) {
                 await mergeCLIHistory(page.items, sessionId: sessionId)
             } else {
@@ -2993,11 +3126,13 @@ final class WorkspaceStore: ObservableObject {
         let generation = lifecycleGeneration
         let machineId = machine.id
         var record: CLISendRecord?
-        if isCLI, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isCLI, (!trimmed.isEmpty || !attachments.isEmpty) {
             await loadCLISendRecords(sessionId)
             guard generation == lifecycleGeneration, machine.id == machineId, !isSuspended else { return false }
+            let recordText = trimmed.isEmpty ? "附件（\(attachments.count) 个）" : trimmed
             record = cliSendRecords[sessionId]?.first { $0.id == commandId }
-                ?? CLISendRecord(id: commandId, sessionId: sessionId, text: text.trimmingCharacters(in: .whitespacesAndNewlines), createdAt: Date(), nativeQueue: instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai", state: .executing)
+                ?? CLISendRecord(id: commandId, sessionId: sessionId, text: recordText, createdAt: Date(), nativeQueue: instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai", state: .executing)
             if record?.nativeQueue == true && runtimeId == "runtime.cloudcode" { record?.nativeInputMode = "native-inbox" }
             if let record { await saveCLISendRecord(record) }
         }
@@ -3017,9 +3152,23 @@ final class WorkspaceStore: ObservableObject {
         let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
         let nativeCLI = isCLI && instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai"
         if isCLI, commandStates[commandId] == .unknown {
-            let draft = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: text, toolName: nil, toolStatus: nil, detail: nil, createdAt: Date())
-            await retry(message: draft, runtimeId: runtimeId, instanceId: instanceId)
-            return commandStates[commandId] == .completed || commandStates[commandId] == .queued
+            let sendCommandKey = Self.pendingCommandKey(commandId, machineId: machine.id)
+            let pendingSendCommand: RemoteCommand? = try? await cache.get(RemoteCommand.self, key: sendCommandKey)
+            if pendingSendCommand != nil || attachments.isEmpty {
+                let draft = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: text, toolName: nil, toolStatus: nil, detail: nil, createdAt: Date())
+                await retry(message: draft, runtimeId: runtimeId, instanceId: instanceId)
+                return commandStates[commandId] == .completed || commandStates[commandId] == .queued
+            }
+            // No final send command was persisted. The interruption happened while
+            // uploading the attachment, so replay the deterministic chunk IDs below
+            // with this same commandId instead of reconciling a text-only draft.
+            DiagnosticsLog.shared.record("cli_attachment_upload_replay_before_send", fields: [
+                "runtime": runtimeId,
+                "instance": instanceId,
+                "session": sessionId,
+                "commandId": commandId.uuidString,
+                "attachmentCount": String(attachments.count),
+            ])
         }
         guard commandSendsInFlight.insert(commandId).inserted else { return false }
         defer { commandSendsInFlight.remove(commandId) }
@@ -3126,7 +3275,7 @@ final class WorkspaceStore: ObservableObject {
             if !isCLI {
                 let optimistic = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: trimmed, toolName: nil, toolStatus: nil, detail: nil, attachments: optimisticAttachments, createdAt: Date())
                 merge([optimistic], into: sessionId)
-                try? await cache.upsertMessages([optimistic])
+                await persistTranscriptMessages([optimistic], runtimeId: runtimeId)
             }
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
 
@@ -3303,7 +3452,7 @@ final class WorkspaceStore: ObservableObject {
                         for remoteUser in page.items where remoteUser.role == .user {
                             await reconcileOptimisticUserEcho(remoteUser, sessionId: sessionId)
                         }
-                        try? await cache.upsertMessages(page.items)
+                        await persistTranscriptMessages(page.items, runtimeId: runtimeId)
                         merge(page.items, into: sessionId)
                         ensureSessionDescriptorExists(sessionId: sessionId, instanceId: instanceId, updatedAt: page.items.last?.createdAt ?? Date())
                         await settleRunStateIfAuthoritativeFinalExists(page.items, sessionId: sessionId)
@@ -3588,7 +3737,24 @@ final class WorkspaceStore: ObservableObject {
         let activeTransport = transport
         let activeMachineId = machine.id
         sessionRevisions[instance.id, default: 0] &+= 1
-        let operationKey = "createSession.\(runtime.id).\(instance.id).\(effectiveTitle).\(model).\(reasoningEffort).\(projectAlias ?? codexProjectPath ?? "")"
+        // A selected API-key slot is part of the create intent. If the caller
+        // changes keys after an ambiguous reply, it must not replay a different
+        // payload under the previous request's idempotency key. Keep the legacy
+        // key unchanged when no account identity was supplied so old pending
+        // create retries remain recoverable.
+        let accountSelectionIdentity: String
+        if cliAccountSlot != nil || cliAccountFingerprint != nil {
+            let fields = [
+                upstreamId ?? "",
+                cliAccountSlot.map { String($0) } ?? "",
+                cliAccountFingerprint ?? "",
+                cliPermissionMode ?? "",
+            ]
+            accountSelectionIdentity = ".selection." + fields.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+        } else {
+            accountSelectionIdentity = ""
+        }
+        let operationKey = "createSession.\(runtime.id).\(instance.id).\(effectiveTitle).\(model).\(reasoningEffort).\(projectAlias ?? codexProjectPath ?? "")\(accountSelectionIdentity)"
         do {
             let commandId = await pendingOperationCommandId(key: operationKey, machineId: activeMachineId)
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
@@ -3707,7 +3873,8 @@ final class WorkspaceStore: ObservableObject {
         projectConversationRefreshes.removeAll()
         projectConversationRefreshQueued.removeAll()
         projectConversationPageLoads.removeAll()
-        runtimeRefreshes.removeAll()
+        cancelRuntimeRefreshes()
+        invalidateCLIWorkbench()
         sessionRefreshes.removeAll()
         sessionLoads.removeAll()
         olderMessageLoads.removeAll()
@@ -4056,6 +4223,34 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    func waitForNativeCLIInputReady(
+        runtime: RuntimeDescriptor,
+        instance: InstanceDescriptor,
+        sessionId: String,
+        maxPolls: Int = 12
+    ) async -> Bool {
+        let generation = lifecycleGeneration
+        let machineId = machine.id
+        let polls = max(1, min(maxPolls, 20))
+        for attempt in 0..<polls {
+            guard generation == lifecycleGeneration, machine.id == machineId,
+                  machine.state == .online, !isSuspended, !Task.isCancelled else { return false }
+            _ = await cliAction(runtime: runtime, instance: instance, sessionId: sessionId, action: "getSessionStatus")
+            guard generation == lifecycleGeneration, machine.id == machineId,
+                  machine.state == .online, !isSuspended, !Task.isCancelled else { return false }
+            let directory = sessions.first(where: { $0.id == sessionId })?.cliMetadata ?? [:]
+            let metadata = CLISessionDirectory.latestMetadata(directory, cached: cliStatus[sessionId])
+            if metadata["controlMode"]?.stringValue == "managed" { return true }
+            if CLIComposerPolicy.canSendNative(runtimeId: runtime.id, metadata: metadata) { return true }
+            guard metadata["desktopNative"]?.boolValue == true,
+                  metadata["controlMode"]?.stringValue == "native-starting" else { return false }
+            if attempt + 1 < polls {
+                do { try await Task.sleep(nanoseconds: 750_000_000) } catch { return false }
+            }
+        }
+        return false
+    }
+
     private func recordCLIError(from error: Error, sessionId: String?, action: String, unknownDelivery: Bool = false) async {
         let meta = sessionId.flatMap { sid in cliStatus[sid] ?? sessions.first(where: { $0.id == sid })?.cliMetadata }
         let model = meta?["effectiveModel"]?.stringValue ?? meta?["model"]?.stringValue
@@ -4293,9 +4488,11 @@ final class WorkspaceStore: ObservableObject {
                 await persistMetadata()
             }
             upstreamCatalogRevision &+= 1
-            // The public result refreshes the sheet, and the runtime refresh
-            // updates the instance metadata used by the session creation flow.
-            await refreshRuntime(runtime)
+            // listCLIUpstreams already returns and persists its authoritative
+            // catalog above. Re-listing every instance adds another relay round
+            // trip to each picker read; reserve runtime refreshes for mutations,
+            // where related instance metadata may have changed.
+            if !isRead { await refreshRuntime(runtime) }
             return CLIUpstreamActionOutcome(result: response.result, errorMessage: nil, deliveryUnknown: false)
         } catch {
             guard generation == lifecycleGeneration else {
@@ -4321,14 +4518,36 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    func refreshRuntime(_ runtime: RuntimeDescriptor) async {
-        guard runtimeRefreshes.insert(runtime.id).inserted else { return }
-        defer { runtimeRefreshes.remove(runtime.id) }
+    private func cancelRuntimeRefreshes() {
+        for refresh in runtimeRefreshes.values { refresh.task.cancel() }
+        runtimeRefreshes.removeAll()
+    }
+
+    @discardableResult
+    func refreshRuntime(_ runtime: RuntimeDescriptor) async -> Bool {
+        guard machine.state == .online, !isSuspended else { return false }
+        if let refresh = runtimeRefreshes[runtime.id] { return await refresh.task.value }
+        let id = UUID()
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            defer {
+                if self.runtimeRefreshes[runtime.id]?.id == id { self.runtimeRefreshes.removeValue(forKey: runtime.id) }
+            }
+            return await self.loadRuntimeInstances(runtime)
+        }
+        runtimeRefreshes[runtime.id] = (id, task)
+        return await task.value
+    }
+
+    private func loadRuntimeInstances(_ runtime: RuntimeDescriptor) async -> Bool {
         let generation = lifecycleGeneration
-        guard machine.state == .online else { return }
+        let activeTransport = transport
+        let activeMachineId = machine.id
+        guard !Task.isCancelled, machine.state == .online, !isSuspended else { return false }
         do {
-            let rows = try await transport.listInstances(machineId: machine.id, runtimeId: runtime.id)
-            guard generation == lifecycleGeneration, machine.state == .online, !isSuspended else { return }
+            let rows = try await activeTransport.listInstances(machineId: activeMachineId, runtimeId: runtime.id)
+            guard !Task.isCancelled, generation == lifecycleGeneration, transport === activeTransport,
+                  machine.id == activeMachineId, machine.state == .online, !isSuspended else { return false }
             let orderInstances: (InstanceDescriptor, InstanceDescriptor) -> Bool = { lhs, rhs in
                 if lhs.runtimeId == rhs.runtimeId { return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending }
                 return lhs.runtimeId < rhs.runtimeId
@@ -4358,8 +4577,10 @@ final class WorkspaceStore: ObservableObject {
             // user opens one instance, otherwise Codex1...Codex11 would all scan their
             // JSONL stores just to render this list.
             if errors["runtime.\(runtime.id)"] != nil { errors["runtime.\(runtime.id)"] = nil }
+            return true
         } catch {
             if generation == lifecycleGeneration, !isSuspended { errors["runtime.\(runtime.id)"] = error.localizedDescription }
+            return false
         }
     }
 
@@ -5736,7 +5957,7 @@ final class WorkspaceStore: ObservableObject {
                     // under an obsolete frozen history snapshot.
                     releaseRecoveryDisplaySnapshot(for: sessionId)
                 }
-                try? await cache.upsertMessages([message])
+                await persistTranscriptMessages([message], runtimeId: event.runtimeId)
             }
         case "TOOL_STARTED", "TOOL_FINISHED":
             // Historical catch-up does not need to replay tool animation/status rows one
@@ -5748,7 +5969,7 @@ final class WorkspaceStore: ObservableObject {
                 guard let canonical = ServerMessage.cliToolEvent(event) else { return }
                 let message = canonical.chatMessage
                 await mergeCLIHistory([message], sessionId: sessionId)
-                try? await cache.upsertMessages([message])
+                await persistTranscriptMessages([message], runtimeId: event.runtimeId)
                 markLiveRunActivity(sessionId: sessionId, at: event.createdAt)
                 if event.type == "TOOL_STARTED" { setSessionState(sessionId, .busy) }
                 liveRunStatusBySession[sessionId] = event.type == "TOOL_FINISHED"
@@ -5815,7 +6036,7 @@ final class WorkspaceStore: ObservableObject {
                     createdAt: event.createdAt
                 )
                 merge([message], into: sessionId)
-                try? await cache.upsertMessages([message])
+                await persistTranscriptMessages([message], runtimeId: event.runtimeId)
                 return
             }
             let displayDetail = detail
@@ -5823,7 +6044,7 @@ final class WorkspaceStore: ObservableObject {
             let messageId = stableToolId.map { "tool-\(sessionId)-\($0)" } ?? event.eventId.uuidString
             let message = ChatMessage(id: messageId, sessionId: sessionId, sequence: event.sequence, role: .tool, kind: .toolEvent, text: "", toolName: toolName, toolStatus: completed ? "Completed" : "Running", detail: displayDetail, createdAt: event.createdAt)
             merge([message], into: sessionId)
-            try? await cache.upsertMessages([message])
+            await persistTranscriptMessages([message], runtimeId: event.runtimeId)
             if !terminalWebRun {
                 liveRunStatusBySession[sessionId] = completed ? "\(toolName) 已完成，继续处理中…" : "正在运行 \(toolName)…"
             }
@@ -6494,7 +6715,7 @@ final class WorkspaceStore: ObservableObject {
         }
         if !changed.isEmpty {
             messagesBySession[sessionId] = local
-            try? await cache.upsertMessages(changed)
+            await persistTranscriptMessages(changed)
         }
     }
 
@@ -6678,7 +6899,7 @@ final class WorkspaceStore: ObservableObject {
         guard !removeIDs.isEmpty || !persistedUserChanges.isEmpty else { return }
         messagesBySession[sessionId] = list
         if !persistedUserChanges.isEmpty {
-            try? await cache.upsertMessages(persistedUserChanges)
+            await persistTranscriptMessages(persistedUserChanges)
         }
         for messageID in removeIDs {
             try? await cache.deleteMessage(id: messageID)
@@ -6804,7 +7025,7 @@ final class WorkspaceStore: ObservableObject {
             }
             if !changed.isEmpty { messagesBySession[sessionId] = local }
         }
-        if !changed.isEmpty { try? await cache.upsertMessages(changed) }
+        if !changed.isEmpty { await persistTranscriptMessages(changed) }
     }
 
     func refreshCLISendReceipts(_ sessionId: String) async {
@@ -7033,6 +7254,16 @@ final class WorkspaceStore: ObservableObject {
         let visibleLegacyIDs = Set(messagesBySession[sessionId, default: []].map(\.id)).intersection(legacyIDs)
         merge(incoming, into: sessionId, removing: visibleLegacyIDs)
         for id in legacyIDs { try? await cache.deleteMessage(id: id) }
+    }
+
+    private func persistTranscriptMessages(_ messages: [ChatMessage], runtimeId: String? = nil) async {
+        guard let sessionId = messages.first?.sessionId else { return }
+        let resolvedRuntimeId = runtimeId ?? routeForSession(sessionId)?.runtimeId
+        if resolvedRuntimeId == "runtime.codex" || resolvedRuntimeId == "runtime.cloudcode" {
+            try? await cache.upsertCLIMessages(messages)
+        } else {
+            try? await cache.upsertMessages(messages)
+        }
     }
 
     private func merge(_ incoming: [ChatMessage], into sessionId: String, removing removedIDs: Set<String> = []) {
