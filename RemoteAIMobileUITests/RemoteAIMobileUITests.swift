@@ -177,7 +177,10 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(attachmentMenu.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["CLISendInstruction"].isEnabled,
                        "The empty composer stays disabled until text or an attachment is selected")
-        attachmentMenu.tap()
+        // The menu button is already in the visible composer region, but XCTest's
+        // AX scroll-to-visible action can fail for a SwiftUI Menu in the bottom bar.
+        // Tap its visible center directly so this test exercises the real control.
+        attachmentMenu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.buttons["从照片选择"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["选择文件"].exists)
     }
