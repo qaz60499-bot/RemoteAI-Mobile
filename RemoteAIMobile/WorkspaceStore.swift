@@ -3737,13 +3737,13 @@ final class WorkspaceStore: ObservableObject {
         let activeTransport = transport
         let activeMachineId = machine.id
         sessionRevisions[instance.id, default: 0] &+= 1
-        // A selected API-key slot is part of the create intent. If the caller
-        // changes keys after an ambiguous reply, it must not replay a different
-        // payload under the previous request's idempotency key. Keep the legacy
-        // key unchanged when no account identity was supplied so old pending
-        // create retries remain recoverable.
+        // Keep the deployed account-slot key shape so an unresolved request with
+        // an explicit account selection can still be retried after upgrade. For
+        // unscoped CLI creates, upstream and permission mode also change the
+        // actual request and therefore need their own intent key.
         let accountSelectionIdentity: String
-        if cliAccountSlot != nil || cliAccountFingerprint != nil {
+        let hasAccountSelection = cliAccountSlot != nil || cliAccountFingerprint != nil
+        if hasAccountSelection {
             let fields = [
                 upstreamId ?? "",
                 cliAccountSlot.map { String($0) } ?? "",
@@ -3754,8 +3754,35 @@ final class WorkspaceStore: ObservableObject {
         } else {
             accountSelectionIdentity = ""
         }
-        let operationKey = "createSession.\(runtime.id).\(instance.id).\(effectiveTitle).\(model).\(reasoningEffort).\(projectAlias ?? codexProjectPath ?? "")\(accountSelectionIdentity)"
+        let operationBaseKey = "createSession.\(runtime.id).\(instance.id).\(effectiveTitle).\(model).\(reasoningEffort).\(projectAlias ?? codexProjectPath ?? "")"
+        let needsUnscopedCLIIntentKey = !hasAccountSelection
+            && (instance.isManagedCLI || upstreamId != nil || cliPermissionMode != nil)
+        let operationKey: String
+        if hasAccountSelection {
+            operationKey = operationBaseKey + accountSelectionIdentity
+        } else if needsUnscopedCLIIntentKey {
+            let fields = [upstreamId ?? "", cliPermissionMode ?? ""]
+            let identity = fields.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+            operationKey = operationBaseKey + ".selection-v2." + identity
+        } else {
+            operationKey = operationBaseKey
+        }
         do {
+            if needsUnscopedCLIIntentKey {
+                // Older builds did not persist which upstream was used for an
+                // unscoped CLI create. Reusing that legacy key could replay a
+                // different provider's result; minting a new one could duplicate
+                // an already committed session. Stop and require directory
+                // reconciliation instead of guessing either outcome.
+                let legacyCacheKey = "pending.operation.\(activeMachineId).\(operationBaseKey)"
+                let currentCacheKey = "pending.operation.\(activeMachineId).\(operationKey)"
+                if let legacyPending = try? await cache.get(String.self, key: legacyCacheKey),
+                   UUID(uuidString: legacyPending) != nil,
+                   (try? await cache.get(String.self, key: currentCacheKey)) == nil {
+                    errors[instance.id] = "An older CLI session creation is still unverified. Refresh the CLI session list and resolve it before creating another session; no new request was sent."
+                    return nil
+                }
+            }
             let commandId = await pendingOperationCommandId(key: operationKey, machineId: activeMachineId)
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
             if let created = try await activeTransport.createSession(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, payload: payload, commandId: commandId) {

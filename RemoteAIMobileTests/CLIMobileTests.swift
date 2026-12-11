@@ -553,6 +553,48 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testChangingSelectedUpstreamAfterUnknownCreateUsesNewIdempotencyKey() async throws {
+        let transport = WorkbenchProbeTransport(scenario: .malformedCreateReplyAfterCommit)
+        try await transport.connect()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id,
+            kind: .cloudcode, name: "Cloud Code")
+        let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id,
+            name: "Cloud Code", subtitle: nil,
+            config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+
+        let firstAttempt = await store.createSessionWithResult(
+            runtime: runtime, instance: instance, title: "Provider retry",
+            model: "deepseek-v4.1-flash-free", reasoningEffort: "high",
+            codexProjectPath: "D:\\CLI-Test", upstreamId: "provider-a")
+        XCTAssertNil(firstAttempt, "The first response is intentionally ambiguous")
+
+        let changedProviderAttempt = await store.createSessionWithResult(
+            runtime: runtime, instance: instance, title: "Provider retry",
+            model: "deepseek-v4.1-flash-free", reasoningEffort: "high",
+            codexProjectPath: "D:\\CLI-Test", upstreamId: "provider-b")
+        XCTAssertNil(changedProviderAttempt, "A changed upstream must not recover the first provider's result")
+
+        let sameProviderRetry = await store.createSessionWithResult(
+            runtime: runtime, instance: instance, title: "Provider retry",
+            model: "deepseek-v4.1-flash-free", reasoningEffort: "high",
+            codexProjectPath: "D:\\CLI-Test", upstreamId: "provider-b")
+        XCTAssertNotNil(sameProviderRetry, "Retrying the same upstream must recover its committed result")
+
+        let commands = (await transport.commands).filter { $0.action == "createSession" }
+        XCTAssertEqual(commands.count, 3)
+        XCTAssertNotEqual(commands[0].commandId, commands[1].commandId,
+                          "A different upstream must not reuse the first payload's idempotency key")
+        XCTAssertEqual(commands[1].commandId, commands[2].commandId,
+                       "An exact retry must retain its idempotency key")
+        XCTAssertEqual(commands.map { $0.payload["upstreamId"]?.stringValue }, ["provider-a", "provider-b", "provider-b"])
+        await store.suspend()
+    }
+
+    @MainActor
     func testSparseInstanceRefreshPreservesLoadedCatalogOnlyAtSameRevision() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = CLISparseCatalogTransport()
