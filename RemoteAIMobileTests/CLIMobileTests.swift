@@ -595,6 +595,43 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyUnscopedCreateKeyIsReleasedAfterDirectoryRefresh() async throws {
+        let transport = WorkbenchProbeTransport(scenario: .malformedCreateReplyAfterCommit)
+        try await transport.connect()
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id,
+            kind: .cloudcode, name: "Cloud Code")
+        let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id,
+            name: "Cloud Code", subtitle: nil,
+            config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+
+        let operationBase = "createSession.\(runtime.id).\(instance.id).Legacy retry.deepseek-v4.1-flash-free.high.D:\\CLI-Test"
+        let legacyKey = "pending.operation.\(store.machine.id).\(operationBase)"
+        try await cache.put(UUID().uuidString.lowercased(), key: legacyKey)
+        let blocked = await store.createSessionWithResult(
+            runtime: runtime, instance: instance, title: "Legacy retry",
+            model: "deepseek-v4.1-flash-free", reasoningEffort: "high",
+            codexProjectPath: "D:\\CLI-Test", upstreamId: "provider-a")
+        XCTAssertNil(blocked)
+        XCTAssertTrue((await transport.commands).isEmpty)
+
+        await store.refreshSessions(runtime: runtime, instance: instance)
+        let released = try await cache.get(String.self, key: legacyKey)
+        XCTAssertNil(released)
+        let retried = await store.createSessionWithResult(
+            runtime: runtime, instance: instance, title: "Legacy retry",
+            model: "deepseek-v4.1-flash-free", reasoningEffort: "high",
+            codexProjectPath: "D:\\CLI-Test", upstreamId: "provider-a")
+        XCTAssertNil(retried, "The first post-refresh request is still intentionally ambiguous")
+        XCTAssertEqual((await transport.commands).filter { $0.action == "createSession" }.count, 1)
+        await store.suspend()
+    }
+
+    @MainActor
     func testSparseInstanceRefreshPreservesLoadedCatalogOnlyAtSameRevision() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = CLISparseCatalogTransport()

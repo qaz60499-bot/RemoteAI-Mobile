@@ -303,6 +303,10 @@ final class WorkspaceStore: ObservableObject {
     private var cliMissingDirectoryRows: Set<String> = []
     private var cliDirectoryRefreshRequests: Set<String> = []
     private var cliDirectoryRefreshTasks: [String: Task<Void, Never>] = [:]
+    // Builds before the selection-v2 key could leave an unscoped create pending
+    // without recording its upstream. Hold those exact legacy keys until an
+    // authenticated CLI directory refresh reconciles the unknown outcome.
+    private var legacyCreateKeysAwaitingDirectoryRefresh: [String: Set<String>] = [:]
     // Live events carry authoritative runtime/instance routing even when the mobile
     // catalog is still intentionally lazy. Keep that route so opening a conversation
     // can recover its history before the instance/session list has been expanded.
@@ -2373,6 +2377,7 @@ final class WorkspaceStore: ObservableObject {
                 )
             }
             if catalogChanged || !reconciledProjects.isEmpty { await persistMetadata() }
+            if isCLI { await reconcileLegacyCreatePendingKeys(instanceID: instance.id) }
             if errors["instance.\(instance.id)"] != nil { errors["instance.\(instance.id)"] = nil }
             if instance.id == "web.chatgpt" { resumeDeferredWebProjectsRefreshIfIdle() }
         } catch {
@@ -3779,6 +3784,7 @@ final class WorkspaceStore: ObservableObject {
                 if let legacyPending = try? await cache.get(String.self, key: legacyCacheKey),
                    UUID(uuidString: legacyPending) != nil,
                    (try? await cache.get(String.self, key: currentCacheKey)) == nil {
+                    legacyCreateKeysAwaitingDirectoryRefresh[instance.id, default: []].insert(legacyCacheKey)
                     errors[instance.id] = "An older CLI session creation is still unverified. Refresh the CLI session list and resolve it before creating another session; no new request was sent."
                     return nil
                 }
@@ -3973,6 +3979,11 @@ final class WorkspaceStore: ObservableObject {
             guard raw?.caseInsensitiveCompare(expectedCommandId.uuidString) == .orderedSame else { return }
         }
         try? await cache.remove(key: cacheKey)
+    }
+
+    private func reconcileLegacyCreatePendingKeys(instanceID: String) async {
+        guard let keys = legacyCreateKeysAwaitingDirectoryRefresh.removeValue(forKey: instanceID) else { return }
+        for key in keys { try? await cache.remove(key: key) }
     }
 
     private static func isUnknownWebSendOutcome(_ error: TransportError, runtimeId: String) -> Bool {
