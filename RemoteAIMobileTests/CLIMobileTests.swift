@@ -617,7 +617,8 @@ final class CLIMobileTests: XCTestCase {
             model: "deepseek-v4.1-flash-free", reasoningEffort: "high",
             codexProjectPath: "D:\\CLI-Test", upstreamId: "provider-a")
         XCTAssertNil(blocked)
-        XCTAssertTrue((await transport.commands).isEmpty)
+        let commandsAfterBlock = await transport.commands
+        XCTAssertTrue(commandsAfterBlock.isEmpty)
 
         await store.refreshSessions(runtime: runtime, instance: instance)
         let released = try await cache.get(String.self, key: legacyKey)
@@ -627,7 +628,8 @@ final class CLIMobileTests: XCTestCase {
             model: "deepseek-v4.1-flash-free", reasoningEffort: "high",
             codexProjectPath: "D:\\CLI-Test", upstreamId: "provider-a")
         XCTAssertNil(retried, "The first post-refresh request is still intentionally ambiguous")
-        XCTAssertEqual((await transport.commands).filter { $0.action == "createSession" }.count, 1)
+        let commandsAfterRetry = await transport.commands
+        XCTAssertEqual(commandsAfterRetry.filter { $0.action == "createSession" }.count, 1)
         await store.suspend()
     }
 
