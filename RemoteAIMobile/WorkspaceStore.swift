@@ -149,6 +149,8 @@ final class WorkspaceStore: ObservableObject {
     private var eventTask: Task<Void, Never>?
     private var healthTask: Task<Void, Never>?
     private var connectionMonitorTask: Task<Void, Never>?
+    private var connectionMonitorWakeContinuation: AsyncStream<Void>.Continuation?
+    private var connectionMonitorIdentity: UUID?
     private var streamingBuffers: [String: (id: String, text: String, sequence: Int64, attachments: [MessageAttachment])] = [:]
     @Published private(set) var assistantStreams: [String: AssistantStream] = [:]
     private var incompleteAssistantStreams: [String: RemoteEvent] = [:]
@@ -605,14 +607,14 @@ final class WorkspaceStore: ObservableObject {
         endTransientConnectionPresentation()
         lifecycleGeneration &+= 1
         restartAfterStart = false
-        connectionMonitorTask?.cancel()
-        connectionMonitorTask = nil
+        let monitorTask = stopConnectionMonitor()
         eventTask?.cancel()
         eventTask = nil
         healthTask?.cancel()
         healthTask = nil
         flushAllStreaming()
         await transport.disconnect()
+        await monitorTask?.value
         machine.state = .offline
         connectionPhase = .idle
         DiagnosticsLog.shared.record("connection_suspended")
@@ -3842,9 +3844,9 @@ final class WorkspaceStore: ObservableObject {
         eventTask = nil
         healthTask?.cancel()
         healthTask = nil
-        connectionMonitorTask?.cancel()
-        connectionMonitorTask = nil
+        let monitorTask = stopConnectionMonitor()
         await transport.disconnect()
+        await monitorTask?.value
         let previousMachineId = machine.id
         let result = try await RelayPairingClient().pair(baseURL: baseURL, machineId: machineId, pairingCode: code) { [weak self] stage in
             self?.pairingStage = stage
@@ -4048,16 +4050,42 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func startConnectionMonitor() {
-        connectionMonitorTask?.cancel()
+        // This task is the sole owner of reconnect authentication probes. Never
+        // replace it while a transport request may still be suspended in flight.
+        guard connectionMonitorTask == nil else { return }
         let monitoredTransport = transport
         let generation = lifecycleGeneration
+        let (wakeStream, wakeContinuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let monitorIdentity = UUID()
+        connectionMonitorIdentity = monitorIdentity
+        connectionMonitorWakeContinuation = wakeContinuation
         connectionMonitorTask = Task { [weak self] in
+            defer {
+                wakeContinuation.finish()
+                if let self, self.connectionMonitorIdentity == monitorIdentity {
+                    self.connectionMonitorIdentity = nil
+                    self.connectionMonitorWakeContinuation = nil
+                    self.connectionMonitorTask = nil
+                }
+            }
+            var wakeIterator = wakeStream.makeAsyncIterator()
             var failures = 0
             while !Task.isCancelled {
                 let delay = failures == 0 ? Self.connectionMonitorIntervalNanoseconds
                     : UInt64(min(30.0, pow(2.0, Double(min(failures, 5))))) * 1_000_000_000
-                try? await Task.sleep(nanoseconds: delay)
-                guard !Task.isCancelled,
+                // Timer and health events share one newest-only buffer. An online
+                // event during an authenticated request stays pending until that
+                // request completes; a failure therefore retries without backoff.
+                let timerTask = Task {
+                    do { try await Task.sleep(nanoseconds: delay) }
+                    catch { return }
+                    guard !Task.isCancelled else { return }
+                    _ = wakeContinuation.yield(())
+                }
+                let wake = await wakeIterator.next()
+                timerTask.cancel()
+                guard wake != nil,
+                      !Task.isCancelled,
                       let self,
                       generation == self.lifecycleGeneration,
                       !self.isSuspended,
@@ -4139,6 +4167,15 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    @discardableResult
+    private func stopConnectionMonitor() -> Task<Void, Never>? {
+        connectionMonitorWakeContinuation?.finish()
+        connectionMonitorWakeContinuation = nil
+        let task = connectionMonitorTask
+        task?.cancel()
+        return task
+    }
+
     private func applyConnectionFailure(_ error: Error) {
         syncState = "unknown"
         machine.state = .offline
@@ -4150,8 +4187,7 @@ final class WorkspaceStore: ObservableObject {
                 isPaired = false
                 connectionPhase = .pairingExpired
                 errors["connection"] = "Pairing expired / Repair required — scan the current Windows pairing QR code."
-                connectionMonitorTask?.cancel()
-                connectionMonitorTask = nil
+                _ = stopConnectionMonitor()
             case .offline:
                 desktopAgentConnected = false
                 connectionPhase = .windowsOffline
@@ -6441,6 +6477,9 @@ final class WorkspaceStore: ObservableObject {
         case .agent:
             switch event.state {
             case .online:
+                // Health events may wake the existing monitor, but never start
+                // authentication here. The monitor owns and serializes status probes.
+                _ = connectionMonitorWakeContinuation?.yield(())
                 desktopAgentConnected = true
                 let recovered = systemTransportOfflineChannels.remove("windows-agent") != nil
                 Task { await self.markCLIErrorSourceRecovered("windows-agent") }

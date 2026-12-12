@@ -43,6 +43,12 @@ final class PairingTests: XCTestCase {
         private var connected = false
         private var connectCalls = 0
         private var executionDelayNanoseconds: UInt64 = 0
+        private var statusProbeCallCount = 0
+        private var activeStatusProbeCount = 0
+        private var maxConcurrentStatusProbeCount = 0
+        private var heldStatusProbeCall: Int?
+        private var failingStatusProbeCall: Int?
+        private var heldStatusProbeContinuation: CheckedContinuation<Void, Never>?
         private let healthEvents: AsyncStream<TransportHealthEvent>
         private let healthContinuation: AsyncStream<TransportHealthEvent>.Continuation
 
@@ -66,14 +72,51 @@ final class PairingTests: XCTestCase {
         func setExecutionDelay(nanoseconds: UInt64) { executionDelayNanoseconds = nanoseconds }
         func injectHealth(_ event: TransportHealthEvent) { healthContinuation.yield(event) }
         func forceDisconnect() { connected = false }
+        func holdAndFailNextStatusProbe() -> Int {
+            let call = statusProbeCallCount + 1
+            heldStatusProbeCall = call
+            failingStatusProbeCall = call
+            return call
+        }
+        func releaseHeldStatusProbe() {
+            let continuation = heldStatusProbeContinuation
+            heldStatusProbeContinuation = nil
+            continuation?.resume()
+        }
+        func statusProbeMetrics() -> (count: Int, active: Int, maxConcurrent: Int) {
+            (statusProbeCallCount, activeStatusProbeCount, maxConcurrentStatusProbeCount)
+        }
 
         func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
             guard connected else { throw TransportError.offline }
             if executionDelayNanoseconds > 0 { try await Task.sleep(nanoseconds: executionDelayNanoseconds) }
+            var statusProbeCall: Int?
+            var shouldHoldStatusProbe = false
+            var shouldFailStatusProbe = false
+            if command.action == "getStatus" {
+                statusProbeCallCount += 1
+                let call = statusProbeCallCount
+                statusProbeCall = call
+                activeStatusProbeCount += 1
+                maxConcurrentStatusProbeCount = max(maxConcurrentStatusProbeCount, activeStatusProbeCount)
+                shouldHoldStatusProbe = heldStatusProbeCall == call
+                if shouldHoldStatusProbe { heldStatusProbeCall = nil }
+                shouldFailStatusProbe = failingStatusProbeCall == call
+                if shouldFailStatusProbe { failingStatusProbeCall = nil }
+            }
+            defer {
+                if statusProbeCall != nil { activeStatusProbeCount -= 1 }
+            }
+            if shouldHoldStatusProbe {
+                await withCheckedContinuation { continuation in
+                    heldStatusProbeContinuation = continuation
+                }
+            }
             switch command.action {
             case "getStatus":
                 if mode == .statusTimeout { throw TransportError.timeout }
                 if mode == .stalePairing { throw TransportError.pairingRequired }
+                if shouldFailStatusProbe { throw TransportError.offline }
                 return CommandResponseEnvelope(ok: true, result: .object([
                     "machineId": .string(command.machineId),
                     "latestSequence": .number(0),
@@ -638,6 +681,71 @@ final class PairingTests: XCTestCase {
         await store.start()
         XCTAssertEqual(store.machine.state, .offline)
         XCTAssertEqual(store.connectionPhase, .windowsOffline)
+        await store.suspend()
+    }
+
+    func testAgentOnlineDuringFailedMonitorProbeRetriesBeforeBackoffWithoutConcurrentProbe() async throws {
+        let machineId = "machine-agent-wake-retry-\(UUID().uuidString)"
+        defer { PairingKeyStore.deletePairing(machineId: machineId) }
+        try PairingKeyStore.savePairing(machineId: machineId, sharedKey: Data(repeating: 0x3B, count: 32))
+        let transport = ConnectionScenarioTransport(mode: .normal)
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine = MachineMetadata(id: machineId, name: "My PC", state: .connecting)
+        await store.start()
+
+        let failedProbe = await transport.holdAndFailNextStatusProbe()
+        await transport.injectHealth(TransportHealthEvent(channel: .agent, state: .offline, at: Date(), detail: "test offline"))
+        let offlineDeadline = Date().addingTimeInterval(1)
+        while store.connectionPhase != .windowsOffline && Date() < offlineDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.connectionPhase, .windowsOffline)
+
+        var heldProbeStarted = false
+        let heldProbeDeadline = Date().addingTimeInterval(2)
+        while Date() < heldProbeDeadline {
+            let metrics = await transport.statusProbeMetrics()
+            if metrics.count == failedProbe && metrics.active == 1 {
+                heldProbeStarted = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(heldProbeStarted, "The sole monitor should enter the gated authenticated status probe")
+
+        let recoveryEventAt = Date()
+        await transport.injectHealth(TransportHealthEvent(channel: .agent, state: .online, at: recoveryEventAt, detail: nil))
+        let healthAppliedDeadline = Date().addingTimeInterval(1)
+        while store.desktopStatusUpdatedAt != recoveryEventAt && Date() < healthAppliedDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.desktopStatusUpdatedAt, recoveryEventAt, "The online health event must be consumed while the monitor probe is still held")
+        let metricsWhileProbeHeld = await transport.statusProbeMetrics()
+        XCTAssertEqual(metricsWhileProbeHeld.count, failedProbe, "An online health event must not start a second authentication probe")
+        XCTAssertEqual(metricsWhileProbeHeld.active, 1)
+
+        let releasedAt = Date()
+        await transport.releaseHeldStatusProbe()
+        let retryDeadline = releasedAt.addingTimeInterval(1)
+        var retryStarted = false
+        while Date() < retryDeadline {
+            let metrics = await transport.statusProbeMetrics()
+            if metrics.count >= failedProbe + 1 {
+                retryStarted = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(retryStarted, "The buffered online wake should start the retry before the 2-second failure backoff")
+
+        let onlineDeadline = Date().addingTimeInterval(1)
+        while store.machine.state != .online && Date() < onlineDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.machine.state, .online)
+        XCTAssertEqual(store.connectionPhase, .online)
+        let finalMetrics = await transport.statusProbeMetrics()
+        XCTAssertLessThanOrEqual(finalMetrics.maxConcurrent, 1, "Only the connection monitor may own authenticated status probes")
         await store.suspend()
     }
 
