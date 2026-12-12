@@ -119,5 +119,22 @@ class RecoveryGateTests(unittest.TestCase):
                 self.assertEqual(len(recoveries), 1)
 
 
+class TestOrderingTests(unittest.TestCase):
+    def test_new_web_chat_roundtrip_runs_before_long_stream_stress(self):
+        methods = [
+            "RemoteAIMobileUITests/RemoteAIMobileUITests/testLongStreaming50kTailStaysLiveWhileComposerAndHistoryRemainUsable",
+            "RemoteAIMobileUITests/RemoteAIMobileUITests/testLongStreamingTailStaysLiveWhileComposerAndHistoryRemainUsable",
+            "RemoteAIMobileUITests/RemoteAIMobileUITests/testCreateWebConversationAndSendExactlyOnce",
+        ]
+
+        ordered = runner.ordered_methods(methods)
+
+        self.assertEqual([method.rsplit("/", 1)[-1] for method in ordered], [
+            "testCreateWebConversationAndSendExactlyOnce",
+            "testLongStreamingTailStaysLiveWhileComposerAndHistoryRemainUsable",
+            "testLongStreaming50kTailStaysLiveWhileComposerAndHistoryRemainUsable",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

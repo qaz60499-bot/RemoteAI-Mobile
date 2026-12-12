@@ -425,11 +425,10 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_STRESS_CHARS"] = String(chars)
         app.launchEnvironment["REMOTEAI_UI_STRESS_DIRECT"] = "1"
-        // Hosted-runner accessibility setup can consume tens of seconds before the
-        // composer interaction starts. The shorter 30k fixture can otherwise reach
-        // terminal before XCUI samples a second progress label on slow runners.
-        // Keep every assertion; lengthen only this deterministic test-only stream.
-        let fixtureChunkMilliseconds = chars <= 30_000 ? 250 : 150
+        // XCTest can wait up to a minute for app idleness after focusing the composer
+        // while live stream updates continue. Keep the deterministic fixture active
+        // through the full-draft and in-stream interaction assertions on hosted runners.
+        let fixtureChunkMilliseconds = 300
         app.launchEnvironment["REMOTEAI_UI_STRESS_CHUNK_MS"] = String(fixtureChunkMilliseconds)
         let streamFixtureLaunchBegan = ProcessInfo.processInfo.systemUptime
         app.launch()

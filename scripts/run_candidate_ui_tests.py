@@ -157,6 +157,21 @@ def prelaunch_failure_reason(error, evidence):
     return None
 
 
+def ordered_methods(methods):
+    """Keep targeted acceptance ahead of stress cases that can fail first."""
+    priorities = {
+        "testCLIChatLongHistoryKeepsComposerAndNavigationUsable": 0,
+        "testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat": 1,
+        "testCreateWebConversationAndSendExactlyOnce": 2,
+        "testLongStreamingTailStaysLiveWhileComposerAndHistoryRemainUsable": 3,
+        "testLongStreaming50kTailStaysLiveWhileComposerAndHistoryRemainUsable": 4,
+    }
+    return sorted(methods, key=lambda method: (
+        priorities.get(method.rsplit("/", 1)[-1], 2 if "LongStreaming" in method else 3),
+        method,
+    ))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--udid", required=True)
@@ -178,10 +193,7 @@ def main():
         assert len(methods) == len(set(args.only)), "Requested UI test was not discovered"
     # Exercise the workbench history/focus regression first; retain all discovered
     # navigation and long-stream cases and their existing assertions/timeouts.
-    priorities = {"testCLIChatLongHistoryKeepsComposerAndNavigationUsable": 0,
-                  "testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat": 1}
-    methods.sort(key=lambda method: (priorities.get(method.rsplit("/", 1)[-1],
-                                    2 if "LongStreaming" in method else 3), method))
+    methods = ordered_methods(methods)
     # Compile once, outside the per-method simulator launch deadline.
     run(["xcodebuild", "build-for-testing", "-project", "RemoteAIMobile.xcodeproj",
          "-scheme", "RemoteAIMobile", "-configuration", "Debug",
