@@ -264,6 +264,7 @@ jobs:
           if [[ '${{ inputs.gate }}' == 'streaming' ]]; then
             python3 scripts/run_candidate_ui_tests.py \
               --udid '${{ steps.simulator.outputs.udid }}' \
+              --only testCreateWebConversationAndSendExactlyOnce \
               --only testLongStreamingTailStaysLiveWhileComposerAndHistoryRemainUsable \
               --only testLongStreaming50kTailStaysLiveWhileComposerAndHistoryRemainUsable \
               | tee build/ui-tests.log
