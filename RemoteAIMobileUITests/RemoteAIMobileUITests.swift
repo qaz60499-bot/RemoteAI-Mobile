@@ -385,8 +385,12 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launchEnvironment["REMOTEAI_UI_STRESS_CHUNK_MS"] = String(fixtureChunkMilliseconds)
         let streamFixtureLaunchBegan = ProcessInfo.processInfo.systemUptime
         app.launch()
-        let progress = app.staticTexts["assistant-stream-progress"]
-        XCTAssertTrue(progress.waitForExistence(timeout: 10))
+        let composer = app.textViews["MessageComposer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 30), "The chat must be ready before checking the stress stream")
+        let stop = app.buttons["Stop generation"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 45), "The stress fixture must be actively streaming before checking progress")
+        let progress = app.descendants(matching: .any)["assistant-stream-progress"]
+        XCTAssertTrue(progress.waitForExistence(timeout: 20), "An active stream should expose its progress element")
         let initial = progress.label
         let changed = NSPredicate { _, _ in progress.exists && progress.label != initial }
         expectation(for: changed, evaluatedWith: nil)
@@ -394,7 +398,6 @@ final class RemoteAIMobileUITests: XCTestCase {
         // Give the progress label enough time to be sampled at least twice while
         // the UI-only stream remains active for the interaction checks below.
         waitForExpectations(timeout: 25)
-        let composer = app.textViews["MessageComposer"]
         let typingBegan = ProcessInfo.processInfo.systemUptime
         composer.tap()
         // Send keyboard input to the focused app instead of re-resolving the
@@ -435,7 +438,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Send"].waitForExistence(timeout: max(180, expectedFixtureSeconds + 90)),
                       "Final delivery must clear active generation and restore normal sending")
         XCTAssertTrue(app.buttons["Send"].isEnabled, "Final delivery must restore an enabled composer action")
-        XCTAssertFalse(app.buttons["Stop"].exists, "Final delivery must clear active generation")
+        XCTAssertFalse(stop.exists, "Final delivery must clear active generation")
         XCTAssertTrue(final.waitForExistence(timeout: 15),
                       "The actual final message must replace the streaming row")
         XCTAssertTrue(final.label.contains(marker), "The rendered final message must have the expected contents")
