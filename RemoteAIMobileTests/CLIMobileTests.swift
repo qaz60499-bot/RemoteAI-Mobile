@@ -163,6 +163,38 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testManagedCLICreateSurvivesConcurrentOlderDirectoryResponse() async throws {
+        let transport = DelayedCLIDirectoryTransport(directoryInstanceId: "codex.remoteai")
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        try await transport.connect()
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil,
+            config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+
+        await transport.pauseNextList()
+        let refresh = Task { await store.refreshSessions(runtime: runtime, instance: instance) }
+        for _ in 0..<100 {
+            if await transport.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let paused = await transport.paused
+        XCTAssertTrue(paused, "The older CLI directory response must be in flight before creating")
+
+        let created = await store.createSessionWithResult(runtime: runtime, instance: instance,
+            title: "Race managed CLI", upstreamId: "nativecloud-provider")
+        await transport.releaseList()
+        await refresh.value
+
+        let createdId = try XCTUnwrap(created?.id)
+        XCTAssertEqual(store.sessions.filter { $0.id == createdId }.count, 1,
+            "A directory response started before creation must preserve exactly one newly created managed CLI row")
+        await store.suspend()
+    }
+
+    @MainActor
     func testDelayedCLICatalogSurvivesStreamAndPreservesNewerStatusAndDeletion() async throws {
         let transport = DelayedCLIDirectoryTransport()
         let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
@@ -1879,11 +1911,13 @@ private actor CLIReceiptTransport: Transport {
 
 private actor DelayedCLIDirectoryTransport: Transport {
     let base = MockTransport(historyCount: 0, cliMobile: true)
+    private let directoryInstanceId: String
     private var shouldPause = false
     private var continuation: CheckedContinuation<Void, Never>?
     private(set) var paused = false
     private(set) var listCount = 0
     private var historyCount: Int?
+    init(directoryInstanceId: String = "codex.regression") { self.directoryInstanceId = directoryInstanceId }
     func setHistoryCount(_ count: Int) { historyCount = count }
     func pauseNextList() { shouldPause = true }
     func releaseList() { continuation?.resume(); continuation = nil }
@@ -1893,7 +1927,7 @@ private actor DelayedCLIDirectoryTransport: Transport {
     func eventStream() async -> AsyncStream<RemoteEvent> { await base.eventStream() }
     func healthStream() async -> AsyncStream<TransportHealthEvent> { await base.healthStream() }
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
-        if command.action == "listSessions", command.instanceId == "codex.regression" {
+        if command.action == "listSessions", command.instanceId == directoryInstanceId {
             listCount += 1
             let ids = historyCount.map { count in (0..<min(count, Int(command.payload["limit"]?.intValue ?? 100))).map { $0 == 100 ? "01a23702-history" : "history-\($0)" } } ?? ["existing", "new-session", "deleted"]
             let rows = ids.map {

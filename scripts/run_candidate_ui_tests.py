@@ -110,7 +110,17 @@ def preserve_evidence(udid, evidence):
 
 
 def boot_candidate(udid):
-    devices = json.loads(run(["xcrun", "simctl", "list", "devices", "-j"], 45, True))
+    command = ["xcrun", "simctl", "list", "devices", "-j"]
+    try:
+        devices = json.loads(run(command, 45, True))
+    except subprocess.TimeoutExpired:
+        # A completed long-stream XCTest can leave CoreSimulatorService
+        # unresponsive before the next isolated case. Recover only this hosted,
+        # disposable runner once; never retry a test whose result may be unknown.
+        print("SIMULATOR_BOOT_RECOVERY_ONCE: simctl-list-devices-timeout", flush=True)
+        run(["killall", "-9", "com.apple.CoreSimulator.CoreSimulatorService"], 15)
+        time.sleep(2)
+        devices = json.loads(run(command, 60, True))
     selected = [d for rows in devices["devices"].values() for d in rows if d["udid"] == udid]
     assert len(selected) == 1 and selected[0]["name"].startswith("RemoteAI-Candidate-"), "Candidate simulator missing"
     if selected[0]["state"] != "Shutdown":

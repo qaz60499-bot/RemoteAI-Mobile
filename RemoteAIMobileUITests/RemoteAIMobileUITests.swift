@@ -279,6 +279,54 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Stop"].exists, "A completed cached conversation must not show Stop")
     }
 
+    func testCreateWebConversationAndSendExactlyOnce() throws {
+        let app = makeMockApp()
+        app.launch()
+        openMore(app)
+        app.staticTexts["Web"].tap()
+
+        let createChat = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS %@", "ChatGPT")
+        ).firstMatch
+        XCTAssertTrue(createChat.waitForExistence(timeout: 10), "The Web workspace must offer a new Chat action")
+        let createEnabled = expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: createChat)
+        wait(for: [createEnabled], timeout: 10)
+        XCTAssertTrue(createChat.isEnabled, "The mock PC is online, so creating a Chat should be available")
+        createChat.tap()
+
+        let composer = app.textViews["MessageComposer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 10), "Creating a Chat must open its conversation composer")
+        XCTAssertTrue(app.staticTexts["New Chat"].waitForExistence(timeout: 5),
+                      "The destination must be the newly created Web conversation")
+
+        let prompt = "xcui-new-chat-send-once"
+        composer.tap()
+        composer.typeText(prompt)
+        let send = app.buttons["Send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        XCTAssertTrue(send.isEnabled, "The new conversation must accept its first message")
+        send.tap()
+
+        let userMessage = app.staticTexts.matching(NSPredicate(format: "label == %@", prompt))
+        XCTAssertTrue(userMessage.firstMatch.waitForExistence(timeout: 10), "The sent message must appear in the new transcript")
+        let responseText = "Remote AI mock streaming response."
+        let assistantReply = app.staticTexts.matching(NSPredicate(format: "label == %@", responseText))
+        XCTAssertTrue(assistantReply.firstMatch.waitForExistence(timeout: 15), "The new conversation must render its assistant reply")
+
+        let generationFinished = expectation(for: NSPredicate(format: "exists == false"),
+                                             evaluatedWith: app.buttons["Stop generation"])
+        wait(for: [generationFinished], timeout: 10)
+        XCTAssertEqual(userMessage.count, 1, "The first message must appear exactly once")
+        XCTAssertEqual(assistantReply.count, 1, "The assistant reply must appear exactly once")
+
+        let back = app.navigationBars.buttons["ChatGPT"]
+        XCTAssertTrue(back.exists, "The newly created Chat must be reachable from the Web catalog")
+        back.tap()
+        let createdRows = app.buttons.containing(.staticText, identifier: "New Chat")
+        XCTAssertTrue(createdRows.firstMatch.waitForExistence(timeout: 5), "The created Chat must remain in the catalog")
+        XCTAssertEqual(createdRows.count, 1, "The single create action must add exactly one Chat row")
+    }
+
     func testConversationOpensAtLatestAndOffersReturnToBottomAfterBrowsingHistory() throws {
         let app = makeMockApp()
         app.launch()
@@ -385,8 +433,12 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launchEnvironment["REMOTEAI_UI_STRESS_CHUNK_MS"] = String(fixtureChunkMilliseconds)
         let streamFixtureLaunchBegan = ProcessInfo.processInfo.systemUptime
         app.launch()
-        let progress = app.staticTexts["assistant-stream-progress"]
-        XCTAssertTrue(progress.waitForExistence(timeout: 10))
+        let composer = app.textViews["MessageComposer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 30), "The chat must be ready before checking the stress stream")
+        let stop = app.buttons["Stop generation"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 45), "The stress fixture must be actively streaming before checking progress")
+        let progress = app.descendants(matching: .any)["assistant-stream-progress"]
+        XCTAssertTrue(progress.waitForExistence(timeout: 20), "An active stream should expose its progress element")
         let initial = progress.label
         let changed = NSPredicate { _, _ in progress.exists && progress.label != initial }
         expectation(for: changed, evaluatedWith: nil)
@@ -394,7 +446,6 @@ final class RemoteAIMobileUITests: XCTestCase {
         // Give the progress label enough time to be sampled at least twice while
         // the UI-only stream remains active for the interaction checks below.
         waitForExpectations(timeout: 25)
-        let composer = app.textViews["MessageComposer"]
         let typingBegan = ProcessInfo.processInfo.systemUptime
         composer.tap()
         // Send keyboard input to the focused app instead of re-resolving the
@@ -435,7 +486,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Send"].waitForExistence(timeout: max(180, expectedFixtureSeconds + 90)),
                       "Final delivery must clear active generation and restore normal sending")
         XCTAssertTrue(app.buttons["Send"].isEnabled, "Final delivery must restore an enabled composer action")
-        XCTAssertFalse(app.buttons["Stop"].exists, "Final delivery must clear active generation")
+        XCTAssertFalse(stop.exists, "Final delivery must clear active generation")
         XCTAssertTrue(final.waitForExistence(timeout: 15),
                       "The actual final message must replace the streaming row")
         XCTAssertTrue(final.label.contains(marker), "The rendered final message must have the expected contents")
