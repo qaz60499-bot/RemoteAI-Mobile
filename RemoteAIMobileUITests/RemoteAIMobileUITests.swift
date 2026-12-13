@@ -231,6 +231,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(composer.waitForExistence(timeout: 10), "Creating a managed CLI session must open its conversation")
         let message = "first-send-\(desktopKind)"
         composer.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         composer.typeText(message)
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.waitForExistence(timeout: 5))
