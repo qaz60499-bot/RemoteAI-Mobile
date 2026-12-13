@@ -380,6 +380,8 @@ struct CLIRuntimeView: View {
     @State private var search = ""
     @State private var activeSheet: CLIRuntimeSheet?
     @State private var visible = false
+    @State private var showAllHistory = false
+    private let historyPreviewLimit = 5
     private var instances: [InstanceDescriptor] { store.instances.filter { $0.runtimeId == runtime.id && $0.config["cliMobile"]?.boolValue == true } }
     private var connectionSummary: (code: String, label: String, detail: String, isOnline: Bool) {
         CLIStateLabel.connectionDimension(
@@ -412,6 +414,7 @@ struct CLIRuntimeView: View {
                     }
                 }
                 Button("加载或刷新历史会话") { Task { await refresh(includeHistory: true) } }
+                    .accessibilityIdentifier("cli-load-history")
                 if runtime.kind == .codex {
                     if instances.contains(where: { store.codexSessionsMayHaveMore[$0.id] == true }) {
                         Button("加载更多历史会话") {
@@ -425,8 +428,6 @@ struct CLIRuntimeView: View {
                     }
                     Text("搜索仅覆盖已加载的会话。")
                         .font(.caption).foregroundColor(.secondary)
-                    Text("已加载 \(store.sessions.filter { row in instances.contains { $0.id == row.instanceId } }.count) 条会话")
-                        .font(.caption).foregroundColor(.secondary)
                     ForEach(instances.filter { store.codexSessionLimits[$0.id, default: 100] >= CLIDirectoryMerge.historyLimit }) { instance in
                         Text("\(instance.name)：已到每来源 500 条加载上限，搜索不包含更早记录。")
                             .font(.caption).foregroundColor(.secondary)
@@ -435,12 +436,24 @@ struct CLIRuntimeView: View {
             }
             ForEach(CLISessionSection.allCases, id: \.self) { category in
                 let rows = sessions(in: category)
+                let showEveryHistoryRow = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || showAllHistory
+                let visibleRows = category == .history && !showEveryHistoryRow ? Array(rows.prefix(historyPreviewLimit)) : rows
                 if !rows.isEmpty {
-                    Section("\(category.rawValue) · \(rows.count)") {
+                    Section(category == .history ? category.rawValue : "\(category.rawValue) · \(rows.count)") {
                         if category == .current || category == .related || category == .recovery || category == .managed || !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            sessionLinks(rows)
+                            sessionLinks(visibleRows)
                         } else {
-                            DisclosureGroup("查看\(category.rawValue)") { sessionLinks(rows) }
+                            DisclosureGroup("查看\(category.rawValue)") {
+                                sessionLinks(visibleRows)
+                                if category == .history && rows.count > visibleRows.count {
+                                    Button("查看更多历史会话") {
+                                        showAllHistory = true
+                                    }
+                                    .accessibilityIdentifier("cli-show-more-history")
+                                } else if category == .history && showAllHistory && rows.count > historyPreviewLimit {
+                                    Button("收起历史会话") { showAllHistory = false }
+                                }
+                            }
                         }
                     }
                 }
@@ -470,11 +483,11 @@ struct CLIRuntimeView: View {
     private func refresh(includeHistory: Bool = false) async {
         await store.refreshRuntime(runtime)
         let live = instances.filter { CLISessionDirectory.needsLiveRefresh($0.config, managed: $0.isManagedCLI) }
-        for instance in live { await store.refreshSessions(runtime: runtime, instance: instance) }
+        for instance in live { await store.refreshSessions(runtime: runtime, instance: instance, liveOnly: !includeHistory) }
         if includeHistory {
             for instance in instances where !live.contains(where: { $0.id == instance.id }) {
                 guard !Task.isCancelled else { return }
-                await store.refreshSessions(runtime: runtime, instance: instance)
+                await store.refreshSessions(runtime: runtime, instance: instance, liveOnly: false)
             }
         }
     }
@@ -610,8 +623,12 @@ private struct CLIUpstreamPicker: View {
                 validate()
             })) {
                 Text("请选择").tag("")
-                ForEach(catalog.filter(\.credentialAvailable)) { Text("\($0.label) · \($0.host)").tag($0.id) }
-            }.disabled(loading)
+            ForEach(catalog.filter(\.credentialAvailable)) {
+                Text("\($0.label) · \($0.host)").tag($0.id)
+                    .accessibilityIdentifier("cli-upstream-option-\($0.id)")
+            }
+        }.disabled(loading)
+            .accessibilityIdentifier("cli-upstream-picker")
             if let selected {
                 Picker("模型", selection: $model) {
                     Text("请选择").tag("")

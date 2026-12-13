@@ -163,6 +163,112 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveOnlyCLIRefreshPreservesCachedHistoryWithoutFetchingIt() async throws {
+        let transport = WorkbenchProbeTransport()
+        try await transport.connect()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil,
+            config: ["cliMobile": .bool(true)])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+        store.codexSessionsMayHaveMore[instance.id] = true
+        let cachedHistory = SessionDescriptor(id: "cached-history", instanceId: instance.id, title: "Older session",
+            state: .idle, updatedAt: Date(timeIntervalSince1970: 1),
+            cliMetadata: ["cliMobile": .bool(true), "processAlive": .bool(false), "sessionScope": .string("history")])
+        store.sessions = [cachedHistory]
+
+        await store.refreshSessions(runtime: runtime, instance: instance, liveOnly: true)
+
+        let commands = await transport.commands
+        let listCommands = commands.filter { $0.action == "listSessions" && $0.instanceId == instance.id }
+        XCTAssertGreaterThanOrEqual(listCommands.count, 1)
+        XCTAssertTrue(listCommands.allSatisfy { $0.payload["liveOnly"]?.boolValue == true })
+        XCTAssertTrue(store.sessions.contains { $0.id == cachedHistory.id },
+            "A live-only refresh must preserve cached history without fetching it again")
+        XCTAssertEqual(store.codexSessionsMayHaveMore[instance.id], true,
+            "A live-only refresh must not clear the full-history pagination state")
+        XCTAssertFalse(commands.contains { $0.action == "getHistory" })
+        await store.suspend()
+    }
+
+    @MainActor
+    func testFullHistoryRefreshQueuesBehindLiveOnlyRefresh() async throws {
+        let transport = DelayedCLIDirectoryTransport(directoryInstanceId: "codex.remoteai")
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil,
+            config: ["cliMobile": .bool(true)])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+        store.codexSessionsMayHaveMore[instance.id] = true
+        await transport.pauseNextList()
+
+        let liveRefresh = Task { await store.refreshSessions(runtime: runtime, instance: instance, liveOnly: true) }
+        for _ in 0..<100 {
+            if await transport.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let liveRequestPaused = await transport.paused
+        XCTAssertTrue(liveRequestPaused)
+
+        let historyRefresh = Task { await store.loadMoreCodexSessions(runtime: runtime, instance: instance) }
+        await historyRefresh.value
+        await transport.releaseList()
+        await liveRefresh.value
+        for _ in 0..<100 {
+            if await transport.completedListCount >= 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let listCount = await transport.listCount
+        let completedListCount = await transport.completedListCount
+        let listRequestModes = await transport.listRequestModes
+        let listRequestLimits = await transport.listRequestLimits
+        let sessionLimit = store.codexSessionLimits[instance.id]
+        XCTAssertEqual(listCount, 2, "A user-requested full refresh must not be lost behind a live-only refresh")
+        XCTAssertEqual(completedListCount, 2)
+        XCTAssertEqual(listRequestModes, [true, false])
+        XCTAssertEqual(listRequestLimits, [100, 200])
+        XCTAssertEqual(sessionLimit, 200)
+        await store.suspend()
+    }
+
+    @MainActor
+    func testManagedCLICreateSurvivesConcurrentOlderDirectoryResponse() async throws {
+        let transport = DelayedCLIDirectoryTransport(directoryInstanceId: "codex.remoteai")
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        try await transport.connect()
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil,
+            config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+
+        await transport.pauseNextList()
+        let refresh = Task { await store.refreshSessions(runtime: runtime, instance: instance) }
+        for _ in 0..<100 {
+            if await transport.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let paused = await transport.paused
+        XCTAssertTrue(paused, "The older CLI directory response must be in flight before creating")
+
+        let created = await store.createSessionWithResult(runtime: runtime, instance: instance,
+            title: "Race managed CLI", upstreamId: "nativecloud-provider")
+        await transport.releaseList()
+        await refresh.value
+
+        let createdId = try XCTUnwrap(created?.id)
+        XCTAssertEqual(store.sessions.filter { $0.id == createdId }.count, 1,
+            "A directory response started before creation must preserve exactly one new managed session")
+        await store.suspend()
+    }
+
+    @MainActor
     func testDelayedCLICatalogSurvivesStreamAndPreservesNewerStatusAndDeletion() async throws {
         let transport = DelayedCLIDirectoryTransport()
         let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
@@ -1879,11 +1985,16 @@ private actor CLIReceiptTransport: Transport {
 
 private actor DelayedCLIDirectoryTransport: Transport {
     let base = MockTransport(historyCount: 0, cliMobile: true)
+    private let directoryInstanceId: String
     private var shouldPause = false
     private var continuation: CheckedContinuation<Void, Never>?
     private(set) var paused = false
     private(set) var listCount = 0
+    private(set) var completedListCount = 0
+    private(set) var listRequestModes: [Bool] = []
+    private(set) var listRequestLimits: [Int] = []
     private var historyCount: Int?
+    init(directoryInstanceId: String = "codex.regression") { self.directoryInstanceId = directoryInstanceId }
     func setHistoryCount(_ count: Int) { historyCount = count }
     func pauseNextList() { shouldPause = true }
     func releaseList() { continuation?.resume(); continuation = nil }
@@ -1893,8 +2004,10 @@ private actor DelayedCLIDirectoryTransport: Transport {
     func eventStream() async -> AsyncStream<RemoteEvent> { await base.eventStream() }
     func healthStream() async -> AsyncStream<TransportHealthEvent> { await base.healthStream() }
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
-        if command.action == "listSessions", command.instanceId == "codex.regression" {
+        if command.action == "listSessions", command.instanceId == directoryInstanceId {
             listCount += 1
+            listRequestModes.append(command.payload["liveOnly"]?.boolValue ?? false)
+            listRequestLimits.append(Int(command.payload["limit"]?.intValue ?? 100))
             let ids = historyCount.map { count in (0..<min(count, Int(command.payload["limit"]?.intValue ?? 100))).map { $0 == 100 ? "01a23702-history" : "history-\($0)" } } ?? ["existing", "new-session", "deleted"]
             let rows = ids.map {
                 ServerSession(sessionId: $0, runtimeId: command.runtimeId, instanceId: command.instanceId,
@@ -1906,6 +2019,7 @@ private actor DelayedCLIDirectoryTransport: Transport {
                 shouldPause = false
                 await withCheckedContinuation { continuation = $0; paused = true }
             }
+            completedListCount += 1
             return CommandResponseEnvelope(ok: true, result: try JSONValue.encode(rows), error: nil, idempotentReplay: nil)
         }
         let mapped = RemoteCommand(protocolVersion: command.protocolVersion, commandId: command.commandId,

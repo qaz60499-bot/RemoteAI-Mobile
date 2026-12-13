@@ -439,6 +439,15 @@ actor MockTransport: Transport {
             response = try success(runtimes)
         case "listInstances":
             response = try success(instances.filter { $0.runtimeId == command.runtimeId })
+        case "listCLIUpstreams":
+            let desktopKind = command.runtimeId == "runtime.codex" ? "codex" : "cloudcode"
+            let upstream = CLIUpstream(
+                id: "mock-\(desktopKind)", label: "Mock \(desktopKind)", host: "mock.local",
+                models: ["mock-model"], defaultModel: "mock-model", credentialAvailable: true,
+                health: "healthy", source: "nativecloud", editable: false, removable: false,
+                availabilityReason: nil, cliKind: desktopKind, desktopKind: desktopKind
+            )
+            response = try success([upstream])
         case "listSessions":
             var rows = sessions.filter { $0.instanceId == command.instanceId }
             if command.payload["liveOnly"]?.boolValue == true {
@@ -639,7 +648,13 @@ actor MockTransport: Transport {
             if command.runtimeId == "runtime.web" {
                 response = success(["registrationRequired": .bool(true)])
             } else {
-                let session = ServerSession(sessionId: "session-\(UUID().uuidString.lowercased())", runtimeId: command.runtimeId, instanceId: command.instanceId, externalId: nil, title: command.payload["title"]?.stringValue ?? "New Session", canonicalUrl: nil, status: "idle", metadata: [:], createdAt: Date(), updatedAt: Date(), lastVisited: Date())
+                let managedCLI = ["codex.remoteai", "cloudcode.remoteai"].contains(command.instanceId)
+                let metadata: [String: JSONValue] = managedCLI ? [
+                    "cliMobile": .bool(true), "controlMode": .string("managed"),
+                    "desktopNative": .bool(true), "cliState": .string("idle"),
+                    "sessionScope": .string("current")
+                ] : [:]
+                let session = ServerSession(sessionId: "session-\(UUID().uuidString.lowercased())", runtimeId: command.runtimeId, instanceId: command.instanceId, externalId: nil, title: command.payload["title"]?.stringValue ?? "New Session", canonicalUrl: nil, status: "idle", metadata: metadata, createdAt: Date(), updatedAt: Date(), lastVisited: Date())
                 sessions.append(session)
                 response = try success(session)
                 await emit(runtimeId: command.runtimeId, instanceId: command.instanceId, sessionId: session.sessionId, type: "SESSION_CREATED", payload: try JSONValue.encode(session).objectValue ?? [:])

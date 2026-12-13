@@ -268,15 +268,24 @@ jobs:
               --only testLongStreaming50kTailStaysLiveWhileComposerAndHistoryRemainUsable \
               | tee build/ui-tests.log
           elif [[ '${{ inputs.gate }}' == 'home-ui' || '${{ inputs.gate }}' == 'cli' || '${{ inputs.gate }}' == 'queue-receipt' || '${{ inputs.gate }}' == 'queue-receipt-ui' ]]; then
+            ui_test_args=(
+              --only testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat
+              --only testMachineRuntimeHierarchyOnIPhone
+              --only testCLICreateAndUpstreamButtonsOpenDistinctSheets
+              --only testNativeCLISendReplyAndReopenHistoryWithoutDuplicates
+              --only testNativeClaudeSendReplyAndReopenOriginalHistory
+              --only testCLIComposerOffersPhotoAndFileAttachments
+              --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable
+            )
+            if [[ '${{ inputs.gate }}' == 'cli' ]]; then
+              ui_test_args+=(
+                --only testNewManagedCodexSessionFirstSendReopensWithoutDuplicates
+                --only testNewManagedCloudCodeSessionFirstSendReopensWithoutDuplicates
+              )
+            fi
             python3 scripts/run_candidate_ui_tests.py \
               --udid '${{ steps.simulator.outputs.udid }}' \
-              --only testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat \
-              --only testMachineRuntimeHierarchyOnIPhone \
-              --only testCLICreateAndUpstreamButtonsOpenDistinctSheets \
-              --only testNativeCLISendReplyAndReopenHistoryWithoutDuplicates \
-              --only testNativeClaudeSendReplyAndReopenOriginalHistory \
-              --only testCLIComposerOffersPhotoAndFileAttachments \
-              --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable \
+              "${ui_test_args[@]}" \
               | tee build/ui-tests.log
           elif [[ '${{ inputs.gate }}' == 'sync' ]]; then
             # Targeted regression gate for metadata/Project/Chat sync candidates.

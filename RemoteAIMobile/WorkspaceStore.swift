@@ -201,6 +201,7 @@ final class WorkspaceStore: ObservableObject {
     private var cliWorkbenchRefreshTask: Task<Void, Never>?
     private var cliWorkbenchRequestID: UUID?
     private var sessionRefreshes = Set<String>()
+    private var pendingFullSessionRefreshes = Set<String>()
     private var sessionLoads = Set<String>()
     private var visibleSessionSyncAt: [String: Date] = [:]
     private var visibleSessionHistorySyncAt: [String: Date] = [:]
@@ -2110,9 +2111,9 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func loadMoreCodexSessions(runtime: RuntimeDescriptor, instance: InstanceDescriptor) async {
-        guard runtime.kind == .codex, !sessionRefreshes.contains(instance.id) else { return }
+        guard runtime.kind == .codex else { return }
         codexSessionLimits[instance.id] = min(instance.config["cliMobile"]?.boolValue == true ? CLIDirectoryMerge.historyLimit : 5000, codexSessionLimits[instance.id, default: 100] + 100)
-        await refreshSessions(runtime: runtime, instance: instance)
+        await refreshSessions(runtime: runtime, instance: instance, liveOnly: false)
     }
 
     func focusCLISession(_ id: String) {
@@ -2199,6 +2200,11 @@ final class WorkspaceStore: ObservableObject {
         defer {
             for instanceID in lockedInstanceIDs {
                 sessionRefreshes.remove(instanceID)
+                if let instance = targets.first(where: { $0.id == instanceID }),
+                   let runtime = runtimes.first(where: { $0.id == instance.runtimeId }),
+                   schedulePendingFullSessionRefresh(runtime: runtime, instance: instance) {
+                    continue
+                }
                 scheduleCLIDirectoryRefresh(instanceID)
             }
         }
@@ -2285,15 +2291,27 @@ final class WorkspaceStore: ObservableObject {
             }
             guard let instance = self.instances.first(where: { $0.id == instanceId }),
                   let runtime = self.runtimes.first(where: { $0.id == instance.runtimeId }) else { return }
-            await self.refreshSessions(runtime: runtime, instance: instance)
+            await self.refreshSessions(runtime: runtime, instance: instance, liveOnly: true)
         }
     }
 
-    func refreshSessions(runtime: RuntimeDescriptor, instance: InstanceDescriptor) async {
-        guard sessionRefreshes.insert(instance.id).inserted else { return }
+    private func schedulePendingFullSessionRefresh(runtime: RuntimeDescriptor, instance: InstanceDescriptor) -> Bool {
+        guard pendingFullSessionRefreshes.remove(instance.id) != nil else { return false }
+        Task { await self.refreshSessions(runtime: runtime, instance: instance, liveOnly: false) }
+        return true
+    }
+
+    func refreshSessions(runtime: RuntimeDescriptor, instance: InstanceDescriptor, liveOnly: Bool = false) async {
+        guard !isSuspended else { return }
+        guard sessionRefreshes.insert(instance.id).inserted else {
+            if !liveOnly { pendingFullSessionRefreshes.insert(instance.id) }
+            return
+        }
         defer {
             sessionRefreshes.remove(instance.id)
-            scheduleCLIDirectoryRefresh(instance.id)
+            if !schedulePendingFullSessionRefresh(runtime: runtime, instance: instance) {
+                scheduleCLIDirectoryRefresh(instance.id)
+            }
         }
         let requestStartedAt = Date()
         let isCLI = instance.config["cliMobile"]?.boolValue == true
@@ -2304,10 +2322,11 @@ final class WorkspaceStore: ObservableObject {
         guard machine.state == .online else { return }
         do {
             let limit = runtime.kind == .codex ? codexSessionLimits[instance.id, default: 100] : nil
-            let remote = try await activeTransport.listSessions(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, limit: limit)
+            let remote = try await activeTransport.listSessions(machineId: activeMachineId, runtimeId: runtime.id,
+                instanceId: instance.id, limit: limit, liveOnly: liveOnly)
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId,
                   isCLI || revision == sessionRevisions[instance.id, default: 0], machine.state == .online, !isSuspended else { return }
-            if let limit {
+            if let limit, !liveOnly {
                 codexSessionsMayHaveMore[instance.id] = remote.count >= limit && limit < (isCLI ? CLIDirectoryMerge.historyLimit : 5000)
             }
             // An unchanged authoritative catalog must not invalidate every Chat row,
@@ -2334,7 +2353,8 @@ final class WorkspaceStore: ObservableObject {
             if isCLI {
                 remoteRows = CLIDirectoryMerge.rows(remote.filter { $0.instanceId == instance.id }, current: currentRows,
                     statuses: cliStatus, tombstones: Set(cliDirectoryTombstones.keys),
-                    changedDuringRequest: Set(cliDirectoryChanges.filter { $0.value >= requestStartedAt }.keys))
+                    changedDuringRequest: Set(cliDirectoryChanges.filter { $0.value >= requestStartedAt }.keys),
+                    liveOnly: liveOnly)
                 for row in remoteRows { cliMissingDirectoryRows.remove(row.id) }
                 DiagnosticsLog.shared.record("cli_directory_merged", fields: [
                     "instance": instance.id, "received": String(remote.count), "merged": String(remoteRows.count),
@@ -3807,6 +3827,7 @@ final class WorkspaceStore: ObservableObject {
                 guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, machine.state == .online, !isSuspended else { return nil }
                 await finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
                 sessionRevisions[instance.id, default: 0] &+= 1
+                if instance.isManagedCLI { cliDirectoryChanges[created.id] = Date() }
                 sessions.removeAll { $0.id == created.id }
                 sessions.insert(created, at: 0)
                 if instance.isManagedCLI { focusCLISession(created.id) }
@@ -3921,6 +3942,7 @@ final class WorkspaceStore: ObservableObject {
         cancelRuntimeRefreshes()
         invalidateCLIWorkbench()
         sessionRefreshes.removeAll()
+        pendingFullSessionRefreshes.removeAll()
         sessionLoads.removeAll()
         olderMessageLoads.removeAll()
         creatingWebProjects.removeAll()
@@ -4295,7 +4317,7 @@ final class WorkspaceStore: ObservableObject {
                                 await refreshRuntime(runtime)
                             }
                             if let managed = instances.first(where: { $0.id == managedId && $0.runtimeId == runtime.id }) {
-                                await refreshSessions(runtime: runtime, instance: managed)
+                                await refreshSessions(runtime: runtime, instance: managed, liveOnly: true)
                             }
                         }
                         cliReceipts[sessionId] = "恢复会话已准备，历史保留。请返回会话列表打开恢复会话，再明确发送新指令；尚未确认任务恢复。"

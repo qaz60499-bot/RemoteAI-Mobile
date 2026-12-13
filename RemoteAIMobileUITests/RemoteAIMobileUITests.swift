@@ -161,6 +161,14 @@ final class RemoteAIMobileUITests: XCTestCase {
         try verifyNativeCLISend(claude: true)
     }
 
+    func testNewManagedCodexSessionFirstSendReopensWithoutDuplicates() throws {
+        try verifyManagedCLINewConversation(runtimeName: "Codex CLI", desktopKind: "codex")
+    }
+
+    func testNewManagedCloudCodeSessionFirstSendReopensWithoutDuplicates() throws {
+        try verifyManagedCLINewConversation(runtimeName: "Claude Code CLI", desktopKind: "cloudcode")
+    }
+
     func testCLIComposerOffersPhotoAndFileAttachments() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
@@ -183,6 +191,69 @@ final class RemoteAIMobileUITests: XCTestCase {
         attachmentMenu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.buttons["从照片选择"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["选择文件"].exists)
+    }
+
+    private func verifyManagedCLINewConversation(runtimeName: String, desktopKind: String) throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launch()
+        openMore(app)
+
+        let runtime = app.staticTexts[runtimeName]
+        XCTAssertTrue(runtime.waitForExistence(timeout: 5))
+        runtime.tap()
+        let create = app.buttons["cli-create-session"]
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        create.tap()
+        XCTAssertTrue(app.navigationBars["新建 CLI 会话"].waitForExistence(timeout: 5))
+
+        let title = "RemoteAI new \(desktopKind) smoke"
+        let titleField = app.textFields["会话名称"]
+        XCTAssertTrue(titleField.waitForExistence(timeout: 5))
+        titleField.tap()
+        titleField.typeText(title)
+
+        let upstreamPicker = app.descendants(matching: .any)["cli-upstream-picker"]
+        XCTAssertTrue(upstreamPicker.waitForExistence(timeout: 10))
+        upstreamPicker.tap()
+        let upstream = app.descendants(matching: .any)["cli-upstream-option-mock-\(desktopKind)"]
+        XCTAssertTrue(upstream.waitForExistence(timeout: 5))
+        upstream.tap()
+
+        let createSession = app.buttons["创建"]
+        XCTAssertTrue(createSession.waitForExistence(timeout: 5))
+        let enabled = NSPredicate(format: "isEnabled == true")
+        expectation(for: enabled, evaluatedWith: createSession)
+        waitForExpectations(timeout: 10)
+        createSession.tap()
+
+        let composer = app.textViews["CLIMessageComposer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 10), "Creating a managed CLI session must open its conversation")
+        let message = "first-send-\(desktopKind)"
+        composer.tap()
+        composer.typeText(message)
+        let send = app.buttons["CLISendInstruction"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+
+        let replyText = "Remote AI mock streaming response."
+        let sentMessages = app.staticTexts.matching(NSPredicate(format: "label == %@", message))
+        let replies = app.staticTexts.matching(NSPredicate(format: "label == %@", replyText))
+        let reply = replies.firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 15), "The first message must receive the mock conversation response")
+        XCTAssertEqual(sentMessages.count, 1)
+        XCTAssertEqual(replies.count, 1)
+        app.navigationBars.buttons["完成"].tap()
+
+        let createdRow = app.buttons.containing(.staticText, identifier: title).firstMatch
+        XCTAssertTrue(createdRow.waitForExistence(timeout: 10), "The newly created session must appear in its own CLI runtime")
+        XCTAssertEqual(app.buttons.containing(.staticText, identifier: title).count, 1)
+        createdRow.tap()
+        XCTAssertTrue(app.textViews["CLIMessageComposer"].waitForExistence(timeout: 10))
+        XCTAssertTrue(reply.waitForExistence(timeout: 10), "Reopening must restore the same sent conversation")
+        XCTAssertEqual(sentMessages.count, 1, "Reopening must not send the first message again")
+        XCTAssertEqual(replies.count, 1)
     }
 
     private func verifyNativeCLISend(claude: Bool) throws {
