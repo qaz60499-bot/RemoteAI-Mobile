@@ -162,7 +162,7 @@ final class WorkspaceStore: ObservableObject {
     private var restartAfterStart = false
     private var pairingInProgress = false
     private var lifecycleGeneration: UInt64 = 0
-    private var isSuspended = false
+    private(set) var isSuspended = false
     private var wasOnlineBeforeBackground = false
     private var connectionPresentationTask: Task<Void, Never>?
     private static let relayPresentationGraceNanoseconds: UInt64 = 2_500_000_000
