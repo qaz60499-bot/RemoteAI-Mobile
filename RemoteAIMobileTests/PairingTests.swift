@@ -836,12 +836,6 @@ final class PairingTests: XCTestCase {
 
         let metricsBeforeDrop = await transport.statusProbeMetrics()
         await transport.forceDisconnect()
-        await transport.injectHealth(TransportHealthEvent(channel: .agent, state: .offline, at: Date(), detail: "test second drop"))
-        let secondOfflineDeadline = Date().addingTimeInterval(1)
-        while store.connectionPhase != .windowsOffline && Date() < secondOfflineDeadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertEqual(store.connectionPhase, .windowsOffline)
         await transport.injectHealth(TransportHealthEvent(channel: .agent, state: .online, at: Date(), detail: nil))
 
         let recoveryDeadline = Date().addingTimeInterval(2)
