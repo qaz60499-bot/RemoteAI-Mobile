@@ -149,6 +149,8 @@ final class WorkspaceStore: ObservableObject {
     private var eventTask: Task<Void, Never>?
     private var healthTask: Task<Void, Never>?
     private var connectionMonitorTask: Task<Void, Never>?
+    private var connectionMonitorWakeContinuation: AsyncStream<Void>.Continuation?
+    private var connectionMonitorIdentity: UUID?
     private var streamingBuffers: [String: (id: String, text: String, sequence: Int64, attachments: [MessageAttachment])] = [:]
     @Published private(set) var assistantStreams: [String: AssistantStream] = [:]
     private var incompleteAssistantStreams: [String: RemoteEvent] = [:]
@@ -549,7 +551,7 @@ final class WorkspaceStore: ObservableObject {
         do {
             pairingProgress?(.connectingRemoteAI)
             try await activeTransport.connect()
-            guard generation == lifecycleGeneration, !isSuspended, transport === activeTransport else {
+            guard !Task.isCancelled, generation == lifecycleGeneration, !isSuspended, transport === activeTransport else {
                 await activeTransport.disconnect()
                 return authenticatedRoundTrip
             }
@@ -559,17 +561,20 @@ final class WorkspaceStore: ObservableObject {
             // authenticated encrypted command to round-trip through the Windows Agent.
             connectionPhase = .authenticating
             let agentStatus = try await activeTransport.agentStatusSnapshot(machineId: machine.id)
+            authenticatedRoundTrip = true
+            guard !Task.isCancelled,
+                  generation == lifecycleGeneration,
+                  !isSuspended,
+                  transport === activeTransport else {
+                await activeTransport.disconnect()
+                return authenticatedRoundTrip
+            }
             let authenticatedSequence = agentStatus.latestSequence
             applyAgentStatusSnapshot(agentStatus)
             // This authenticated encrypted round-trip is the durable proof that the
             // newly paired key works. UI/health state may legitimately change a moment
             // later during a Relay or Agent reconnect, but that must not retroactively
             // turn a successful pairing into PAIR_CONNECTED_BUT_OFFLINE.
-            authenticatedRoundTrip = true
-            guard generation == lifecycleGeneration, !isSuspended, transport === activeTransport else {
-                await activeTransport.disconnect()
-                return authenticatedRoundTrip
-            }
             machine.state = .online
             errors["connection"] = nil
             endTransientConnectionPresentation()
@@ -583,13 +588,13 @@ final class WorkspaceStore: ObservableObject {
             pairingProgress?(.loadingRuntimes)
             connectionPhase = .loadingRuntimes
             await recoverDelta(freshLatestSequence: authenticatedSequence)
-            guard generation == lifecycleGeneration, !isSuspended else { return authenticatedRoundTrip }
+            guard !Task.isCancelled, generation == lifecycleGeneration, !isSuspended else { return authenticatedRoundTrip }
             await refreshMetadata()
-            guard generation == lifecycleGeneration, !isSuspended else { return authenticatedRoundTrip }
+            guard !Task.isCancelled, generation == lifecycleGeneration, !isSuspended else { return authenticatedRoundTrip }
             if machine.state == .online { connectionPhase = .online }
             return authenticatedRoundTrip
         } catch {
-            guard generation == lifecycleGeneration, !isSuspended else { return authenticatedRoundTrip }
+            guard !Task.isCancelled, generation == lifecycleGeneration, !isSuspended else { return authenticatedRoundTrip }
             applyConnectionFailure(error)
             if (error as? TransportError) != .pairingRequired { startConnectionMonitor() }
             return authenticatedRoundTrip
@@ -605,14 +610,14 @@ final class WorkspaceStore: ObservableObject {
         endTransientConnectionPresentation()
         lifecycleGeneration &+= 1
         restartAfterStart = false
-        connectionMonitorTask?.cancel()
-        connectionMonitorTask = nil
+        let monitorTask = stopConnectionMonitor()
         eventTask?.cancel()
         eventTask = nil
         healthTask?.cancel()
         healthTask = nil
         flushAllStreaming()
         await transport.disconnect()
+        await monitorTask?.value
         machine.state = .offline
         connectionPhase = .idle
         DiagnosticsLog.shared.record("connection_suspended")
@@ -3842,9 +3847,9 @@ final class WorkspaceStore: ObservableObject {
         eventTask = nil
         healthTask?.cancel()
         healthTask = nil
-        connectionMonitorTask?.cancel()
-        connectionMonitorTask = nil
+        let monitorTask = stopConnectionMonitor()
         await transport.disconnect()
+        await monitorTask?.value
         let previousMachineId = machine.id
         let result = try await RelayPairingClient().pair(baseURL: baseURL, machineId: machineId, pairingCode: code) { [weak self] stage in
             self?.pairingStage = stage
@@ -4048,26 +4053,58 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func startConnectionMonitor() {
-        connectionMonitorTask?.cancel()
+        // This task is the sole owner of reconnect authentication probes. Never
+        // replace it while a transport request may still be suspended in flight.
+        guard connectionMonitorTask == nil else { return }
         let monitoredTransport = transport
         let generation = lifecycleGeneration
+        let (wakeStream, wakeContinuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let monitorIdentity = UUID()
+        connectionMonitorIdentity = monitorIdentity
+        connectionMonitorWakeContinuation = wakeContinuation
         connectionMonitorTask = Task { [weak self] in
+            defer {
+                wakeContinuation.finish()
+                if let self, self.connectionMonitorIdentity == monitorIdentity {
+                    self.connectionMonitorIdentity = nil
+                    self.connectionMonitorWakeContinuation = nil
+                    self.connectionMonitorTask = nil
+                }
+            }
+            var wakeIterator = wakeStream.makeAsyncIterator()
             var failures = 0
             while !Task.isCancelled {
                 let delay = failures == 0 ? Self.connectionMonitorIntervalNanoseconds
                     : UInt64(min(30.0, pow(2.0, Double(min(failures, 5))))) * 1_000_000_000
-                try? await Task.sleep(nanoseconds: delay)
-                guard !Task.isCancelled,
+                // Timer and health events share one newest-only buffer. An online
+                // event during an authenticated request stays pending until that
+                // request completes; a failure therefore retries without backoff.
+                let timerTask = Task {
+                    do { try await Task.sleep(nanoseconds: delay) }
+                    catch { return }
+                    guard !Task.isCancelled else { return }
+                    _ = wakeContinuation.yield(())
+                }
+                let wake = await wakeIterator.next()
+                timerTask.cancel()
+                guard wake != nil,
+                      !Task.isCancelled,
                       let self,
                       generation == self.lifecycleGeneration,
                       !self.isSuspended,
                       self.transport === monitoredTransport else { break }
-                if !(await monitoredTransport.isConnected) {
+                let isConnected = await monitoredTransport.isConnected
+                guard !Task.isCancelled,
+                      generation == self.lifecycleGeneration,
+                      !self.isSuspended,
+                      self.transport === monitoredTransport else { break }
+                if !isConnected {
                     self.machine.state = .connecting
                     self.connectionPhase = .reconnecting
                     do {
                         try await monitoredTransport.connect()
-                        guard generation == self.lifecycleGeneration,
+                        guard !Task.isCancelled,
+                              generation == self.lifecycleGeneration,
                               !self.isSuspended,
                               self.transport === monitoredTransport else {
                             await monitoredTransport.disconnect()
@@ -4075,14 +4112,15 @@ final class WorkspaceStore: ObservableObject {
                         }
                         self.connectionPhase = .authenticating
                         let agentStatus = try await monitoredTransport.agentStatusSnapshot(machineId: self.machine.id)
-                        let authenticatedSequence = agentStatus.latestSequence
-                        self.applyAgentStatusSnapshot(agentStatus)
-                        guard generation == self.lifecycleGeneration,
+                        guard !Task.isCancelled,
+                              generation == self.lifecycleGeneration,
                               !self.isSuspended,
                               self.transport === monitoredTransport else {
                             await monitoredTransport.disconnect()
                             break
                         }
+                        let authenticatedSequence = agentStatus.latestSequence
+                        self.applyAgentStatusSnapshot(agentStatus)
                         self.machine.state = .online
                         failures = 0
                         self.connectionPhase = .online
@@ -4094,6 +4132,10 @@ final class WorkspaceStore: ObservableObject {
                         // reconnect must restore the active chat first; project/runtime
                         // metadata is lower priority and may be comparatively slow.
                         await self.recoverDelta(freshLatestSequence: authenticatedSequence)
+                        guard !Task.isCancelled,
+                              generation == self.lifecycleGeneration,
+                              !self.isSuspended,
+                              self.transport === monitoredTransport else { break }
                         await self.refreshMetadata()
                     } catch {
                         guard generation == self.lifecycleGeneration,
@@ -4110,11 +4152,12 @@ final class WorkspaceStore: ObservableObject {
                     do {
                         self.connectionPhase = .authenticating
                         let agentStatus = try await monitoredTransport.agentStatusSnapshot(machineId: self.machine.id)
-                        let authenticatedSequence = agentStatus.latestSequence
-                        self.applyAgentStatusSnapshot(agentStatus)
-                        guard generation == self.lifecycleGeneration,
+                        guard !Task.isCancelled,
+                              generation == self.lifecycleGeneration,
                               !self.isSuspended,
                               self.transport === monitoredTransport else { break }
+                        let authenticatedSequence = agentStatus.latestSequence
+                        self.applyAgentStatusSnapshot(agentStatus)
                         self.machine.state = .online
                         failures = 0
                         self.connectionPhase = .online
@@ -4123,6 +4166,10 @@ final class WorkspaceStore: ObservableObject {
                         DiagnosticsLog.shared.record("connection_online", fields: ["sequence": String(authenticatedSequence), "source": "agent-recovered"])
                         self.scheduleWebProjectsRefreshAfterConnectivityRecovery(reason: "agent-recovered")
                         await self.recoverDelta(freshLatestSequence: authenticatedSequence)
+                        guard !Task.isCancelled,
+                              generation == self.lifecycleGeneration,
+                              !self.isSuspended,
+                              self.transport === monitoredTransport else { break }
                         await self.refreshMetadata()
                     } catch {
                         guard generation == self.lifecycleGeneration,
@@ -4139,6 +4186,15 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    @discardableResult
+    private func stopConnectionMonitor() -> Task<Void, Never>? {
+        connectionMonitorWakeContinuation?.finish()
+        connectionMonitorWakeContinuation = nil
+        let task = connectionMonitorTask
+        task?.cancel()
+        return task
+    }
+
     private func applyConnectionFailure(_ error: Error) {
         syncState = "unknown"
         machine.state = .offline
@@ -4150,8 +4206,7 @@ final class WorkspaceStore: ObservableObject {
                 isPaired = false
                 connectionPhase = .pairingExpired
                 errors["connection"] = "Pairing expired / Repair required — scan the current Windows pairing QR code."
-                connectionMonitorTask?.cancel()
-                connectionMonitorTask = nil
+                _ = stopConnectionMonitor()
             case .offline:
                 desktopAgentConnected = false
                 connectionPhase = .windowsOffline
@@ -5423,20 +5478,42 @@ final class WorkspaceStore: ObservableObject {
     func verifyOnlineSyncHead() async {
         let generation = lifecycleGeneration
         let activeTransport = transport
-        guard !isSuspended, machine.state == .online, !deltaRecoveryInFlight else { return }
+        guard !Task.isCancelled, !isSuspended, machine.state == .online, !deltaRecoveryInFlight else { return }
         lastOnlineHeadProbe = Date()
         let appliedBeforeProbe = (try? await cache.lastSequence()) ?? 0
+        guard !Task.isCancelled,
+              generation == lifecycleGeneration,
+              transport === activeTransport,
+              !isSuspended else { return }
         do {
             let head = try await activeTransport.latestSequence(machineId: machine.id)
-            guard generation == lifecycleGeneration, transport === activeTransport, !isSuspended else { return }
+            guard !Task.isCancelled, generation == lifecycleGeneration, transport === activeTransport, !isSuspended else { return }
             let applied = (try? await cache.lastSequence()) ?? 0
+            guard !Task.isCancelled,
+                  generation == lifecycleGeneration,
+                  transport === activeTransport,
+                  !isSuspended else { return }
             if head > applied || head < appliedBeforeProbe {
                 if syncState != "stale" { syncState = "stale" }
                 DiagnosticsLog.shared.record("online_sync_gap", fields: ["head": String(head), "applied": String(applied)])
                 await recoverDelta(freshLatestSequence: head)
+                guard !Task.isCancelled,
+                      generation == lifecycleGeneration,
+                      transport === activeTransport,
+                      !isSuspended else { return }
             }
             let current = (try? await cache.lastSequence()) ?? 0
-            for event in Array(incompleteAssistantStreams.values) { _ = await restoreAssistantStream(through: event) }
+            guard !Task.isCancelled,
+                  generation == lifecycleGeneration,
+                  transport === activeTransport,
+                  !isSuspended else { return }
+            for event in Array(incompleteAssistantStreams.values) {
+                _ = await restoreAssistantStream(through: event)
+                guard !Task.isCancelled,
+                      generation == lifecycleGeneration,
+                      transport === activeTransport,
+                      !isSuspended else { return }
+            }
             let nextSyncState = current >= head && errors["sync"] == nil && incompleteAssistantStreams.isEmpty ? "synced" : "stale"
             if syncState != nextSyncState { syncState = nextSyncState }
 
@@ -5450,11 +5527,11 @@ final class WorkspaceStore: ObservableObject {
                 return route.runtimeId == "runtime.web"
             }.prefix(3)
             for session in busyWebSessions {
-                guard generation == lifecycleGeneration, transport === activeTransport, !isSuspended else { return }
+                guard !Task.isCancelled, generation == lifecycleGeneration, transport === activeTransport, !isSuspended else { return }
                 _ = await refreshVisibleSessionStatus(session.id)
             }
         } catch {
-            guard generation == lifecycleGeneration, transport === activeTransport, !isSuspended else { return }
+            guard !Task.isCancelled, generation == lifecycleGeneration, transport === activeTransport, !isSuspended else { return }
             if syncState != "stale" { syncState = "stale" }
             applyConnectionFailure(error)
         }
@@ -6441,6 +6518,9 @@ final class WorkspaceStore: ObservableObject {
         case .agent:
             switch event.state {
             case .online:
+                // Health events may wake the existing monitor, but never start
+                // authentication here. The monitor owns and serializes status probes.
+                _ = connectionMonitorWakeContinuation?.yield(())
                 desktopAgentConnected = true
                 let recovered = systemTransportOfflineChannels.remove("windows-agent") != nil
                 Task { await self.markCLIErrorSourceRecovered("windows-agent") }
