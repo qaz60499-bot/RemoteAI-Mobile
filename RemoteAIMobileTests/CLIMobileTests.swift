@@ -164,8 +164,7 @@ final class CLIMobileTests: XCTestCase {
 
     @MainActor
     func testLiveOnlyCLIRefreshPreservesCachedHistoryWithoutFetchingIt() async throws {
-        let transport = WorkbenchProbeTransport()
-        try await transport.connect()
+        let transport = DelayedCLIDirectoryTransport(directoryInstanceId: "codex.remoteai")
         let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
         store.machine.state = .online
         let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
@@ -173,23 +172,23 @@ final class CLIMobileTests: XCTestCase {
             config: ["cliMobile": .bool(true)])
         store.runtimes = [runtime]
         store.instances = [instance]
-        store.codexSessionsMayHaveMore[instance.id] = true
+        await transport.setHistoryCount(100)
+        await store.refreshSessions(runtime: runtime, instance: instance, liveOnly: false)
+        XCTAssertTrue(store.codexSessionsMayHaveMore[instance.id] == true)
         let cachedHistory = SessionDescriptor(id: "cached-history", instanceId: instance.id, title: "Older session",
             state: .idle, updatedAt: Date(timeIntervalSince1970: 1),
             cliMetadata: ["cliMobile": .bool(true), "processAlive": .bool(false), "sessionScope": .string("history")])
-        store.sessions = [cachedHistory]
+        store.sessions = store.sessions + [cachedHistory]
+        await transport.setHistoryCount(1)
 
         await store.refreshSessions(runtime: runtime, instance: instance, liveOnly: true)
 
-        let commands = await transport.commands
-        let listCommands = commands.filter { $0.action == "listSessions" && $0.instanceId == instance.id }
-        XCTAssertGreaterThanOrEqual(listCommands.count, 1)
-        XCTAssertTrue(listCommands.allSatisfy { $0.payload["liveOnly"]?.boolValue == true })
+        let listRequestModes = await transport.listRequestModes
+        XCTAssertEqual(listRequestModes, [false, true])
         XCTAssertTrue(store.sessions.contains { $0.id == cachedHistory.id },
             "A live-only refresh must preserve cached history without fetching it again")
-        XCTAssertEqual(store.codexSessionsMayHaveMore[instance.id], true,
+        XCTAssertTrue(store.codexSessionsMayHaveMore[instance.id] == true,
             "A live-only refresh must not clear the full-history pagination state")
-        XCTAssertFalse(commands.contains { $0.action == "getHistory" })
         await store.suspend()
     }
 
@@ -203,7 +202,6 @@ final class CLIMobileTests: XCTestCase {
             config: ["cliMobile": .bool(true)])
         store.runtimes = [runtime]
         store.instances = [instance]
-        store.codexSessionsMayHaveMore[instance.id] = true
         await transport.pauseNextList()
 
         let liveRefresh = Task { await store.refreshSessions(runtime: runtime, instance: instance, liveOnly: true) }
