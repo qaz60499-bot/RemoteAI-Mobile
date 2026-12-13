@@ -279,16 +279,16 @@ final class RemoteAIMobileUITests: XCTestCase {
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.isEnabled)
         send.tap()
-        // Observe the synchronized reply before inspecting the editor's final
-        // state. A nested AX query inside a predicate captured the focused view
-        // during its keyboard transition and consumed the polling deadline even
-        // though the recording showed the reply, empty editor and hidden keyboard.
+        // Wait for the submitted draft to clear before checking keyboard dismissal.
         let reply = app.staticTexts["原 CLI 回复：native-sync-once"]
         XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        let currentComposer = app.textViews["CLIMessageComposer"]
+        let composerCleared = NSPredicate(format: "value == %@", "")
+        expectation(for: composerCleared, evaluatedWith: currentComposer)
+        waitForExpectations(timeout: 10)
         let keyboardHidden = NSPredicate(format: "exists == false")
         expectation(for: keyboardHidden, evaluatedWith: app.keyboards.firstMatch)
         waitForExpectations(timeout: 5)
-        let currentComposer = app.textViews["CLIMessageComposer"]
         XCTAssertTrue(currentComposer.exists)
         XCTAssertEqual(currentComposer.value as? String ?? "", "")
         XCTAssertTrue(reply.isHittable)
