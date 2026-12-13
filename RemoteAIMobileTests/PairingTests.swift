@@ -776,6 +776,90 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(store.desktopBrowserConnected, true, "A cancelled monitor probe must not apply its stale snapshot")
     }
 
+    func testResumeDuringSuspendedMonitorProbeRestartsConnectionMonitor() async throws {
+        let machineId = "machine-resume-monitor-probe-\(UUID().uuidString)"
+        defer { PairingKeyStore.deletePairing(machineId: machineId) }
+        try PairingKeyStore.savePairing(machineId: machineId, sharedKey: Data(repeating: 0x3E, count: 32))
+        let transport = ConnectionScenarioTransport(mode: .normal)
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine = MachineMetadata(id: machineId, name: "My PC", state: .connecting)
+        await store.start()
+        await transport.forceDisconnect()
+
+        let heldProbe = await transport.holdNextStatusProbe()
+        await transport.injectHealth(TransportHealthEvent(channel: .agent, state: .offline, at: Date(), detail: "test offline"))
+        let offlineDeadline = Date().addingTimeInterval(1)
+        while store.connectionPhase != .windowsOffline && Date() < offlineDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.connectionPhase, .windowsOffline)
+
+        await transport.injectHealth(TransportHealthEvent(channel: .agent, state: .online, at: Date(), detail: nil))
+        let probeDeadline = Date().addingTimeInterval(2)
+        var heldProbeStarted = false
+        while Date() < probeDeadline {
+            let metrics = await transport.statusProbeMetrics()
+            if metrics.count == heldProbe && metrics.active == 1 {
+                heldProbeStarted = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(heldProbeStarted, "The connection monitor should be held inside authenticated status probing")
+
+        let suspendTask = Task { await store.suspend() }
+        let suspendedDeadline = Date().addingTimeInterval(1)
+        while !store.isSuspended && Date() < suspendedDeadline {
+            await Task.yield()
+        }
+        XCTAssertTrue(store.isSuspended)
+
+        let connectionsBeforeResume = await transport.connectionCount()
+        let resumeTask = Task { await store.resumeFromForeground() }
+        let resumeDeadline = Date().addingTimeInterval(1)
+        while store.connectionPhase != .reconnecting && Date() < resumeDeadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.connectionPhase, .reconnecting)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let metricsWhileResumeWaits = await transport.statusProbeMetrics()
+        let connectionsWhileResumeWaits = await transport.connectionCount()
+        XCTAssertEqual(metricsWhileResumeWaits.count, heldProbe, "Foreground reconnect must wait for the cancelled monitor probe to finish")
+        XCTAssertEqual(connectionsWhileResumeWaits, connectionsBeforeResume, "Foreground reconnect must not overlap the cancelled monitor")
+
+        await transport.releaseHeldStatusProbe()
+        await suspendTask.value
+        await resumeTask.value
+
+        XCTAssertEqual(store.machine.state, .online)
+        XCTAssertEqual(store.connectionPhase, .online)
+
+        let metricsBeforeDrop = await transport.statusProbeMetrics()
+        await transport.forceDisconnect()
+        await transport.injectHealth(TransportHealthEvent(channel: .agent, state: .offline, at: Date(), detail: "test second drop"))
+        let secondOfflineDeadline = Date().addingTimeInterval(1)
+        while store.connectionPhase != .windowsOffline && Date() < secondOfflineDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.connectionPhase, .windowsOffline)
+        await transport.injectHealth(TransportHealthEvent(channel: .agent, state: .online, at: Date(), detail: nil))
+
+        let recoveryDeadline = Date().addingTimeInterval(2)
+        var monitorRecovered = false
+        while Date() < recoveryDeadline {
+            let metrics = await transport.statusProbeMetrics()
+            if metrics.count > metricsBeforeDrop.count && store.machine.state == .online {
+                monitorRecovered = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(monitorRecovered, "Foreground resume should install a fresh monitor after the cancelled monitor exits")
+        let finalMetrics = await transport.statusProbeMetrics()
+        XCTAssertLessThanOrEqual(finalMetrics.maxConcurrent, 1)
+        await store.suspend()
+    }
+
     func testAgentOnlineDuringFailedMonitorProbeRetriesBeforeBackoffWithoutConcurrentProbe() async throws {
         let machineId = "machine-agent-wake-retry-\(UUID().uuidString)"
         defer { PairingKeyStore.deletePairing(machineId: machineId) }

@@ -609,6 +609,7 @@ final class WorkspaceStore: ObservableObject {
         cancelRuntimeRefreshes()
         endTransientConnectionPresentation()
         lifecycleGeneration &+= 1
+        let suspensionGeneration = lifecycleGeneration
         restartAfterStart = false
         let monitorTask = stopConnectionMonitor()
         eventTask?.cancel()
@@ -618,6 +619,7 @@ final class WorkspaceStore: ObservableObject {
         flushAllStreaming()
         await transport.disconnect()
         await monitorTask?.value
+        guard lifecycleGeneration == suspensionGeneration else { return }
         machine.state = .offline
         connectionPhase = .idle
         DiagnosticsLog.shared.record("connection_suspended")
@@ -636,9 +638,14 @@ final class WorkspaceStore: ObservableObject {
         // websocket is waiting for PAIR_CHALLENGE / PAIR_ACCEPT.
         guard !pairingInProgress else { return }
         lifecycleGeneration &+= 1
+        let resumeGeneration = lifecycleGeneration
         machine.state = .connecting
         connectionPhase = .reconnecting
+        let monitorTask = connectionMonitorTask
+        await monitorTask?.value
+        guard lifecycleGeneration == resumeGeneration, !isSuspended else { return }
         await transport.disconnect()
+        guard lifecycleGeneration == resumeGeneration, !isSuspended else { return }
         if startInProgress {
             restartAfterStart = true
             return
