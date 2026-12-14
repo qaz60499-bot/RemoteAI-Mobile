@@ -16,6 +16,14 @@ final class RemoteAIMobileUITests: XCTestCase {
         more.tap()
     }
 
+    private func openCLIWorkbench(_ app: XCUIApplication) {
+        openMore(app)
+        let entry = app.buttons["more-cli-workbench"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        XCTAssertTrue(app.navigationBars["电脑 CLI"].waitForExistence(timeout: 5))
+    }
+
     func testMachineRuntimeHierarchyOnIPhone() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
@@ -30,12 +38,17 @@ final class RemoteAIMobileUITests: XCTestCase {
             XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
             app.navigationBars.buttons["Remote AI"].tap()
         }
-        XCTAssertTrue(app.buttons["home-cli-runtime.cloudcode"].isHittable)
-        XCTAssertTrue(app.buttons["home-cli-runtime.codex"].isHittable)
+        XCTAssertTrue(app.buttons["home-cli-workbench"].isHittable)
+        XCTAssertFalse(app.buttons["home-cli-runtime.cloudcode"].exists)
+        XCTAssertFalse(app.buttons["home-cli-runtime.codex"].exists)
         openMore(app)
         XCTAssertTrue(app.staticTexts["Web"].exists)
-        XCTAssertTrue(app.staticTexts["Codex CLI"].exists)
         XCTAssertFalse(app.staticTexts["Codex"].exists)
+        let cliEntry = app.buttons["more-cli-workbench"]
+        XCTAssertTrue(cliEntry.waitForExistence(timeout: 5))
+        cliEntry.tap()
+        XCTAssertTrue(app.buttons["cli-workbench-runtime.codex"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["cli-workbench-runtime.cloudcode"].exists)
     }
 
     func testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat() throws {
@@ -46,18 +59,26 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(home.waitForExistence(timeout: 10))
         XCTAssertFalse(app.textViews["CLIMessageComposer"].exists)
         XCTAssertFalse(app.staticTexts["历史任务 0"].exists)
+        XCTAssertTrue(app.buttons["home-cli-workbench"].waitForExistence(timeout: 10))
         let cloud = app.buttons["cli-home-cloud-workbench"]
         XCTAssertTrue(cloud.waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["cli-home-legacy-managed-cloud"].exists,
                        "An older mobile-managed session must not masquerade as a Windows Terminal window")
         XCTAssertTrue(app.buttons["cli-home-native-cli"].exists)
+        XCTAssertTrue(app.buttons["cli-home-native-claude"].exists)
+        XCTAssertTrue(app.buttons["cli-home-native-cli"].label.contains("2 个会话"))
         XCTAssertTrue(cloud.label.contains("Claude Code"))
         XCTAssertTrue(app.buttons["cli-home-native-cli"].label.contains("Codex"))
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'PID '")).firstMatch.exists)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '阶段：'")).firstMatch.exists)
         cloud.tap()
+        XCTAssertFalse(app.textViews["CLIMessageComposer"].exists)
+        let cloudSession = app.buttons.containing(.staticText, identifier: "CloudCode 当前任务").firstMatch
+        XCTAssertTrue(cloudSession.waitForExistence(timeout: 5))
+        cloudSession.tap()
         XCTAssertTrue(app.textViews["CLIMessageComposer"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["当前任务进度已同步"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons["窗口会话"].tap()
         app.navigationBars.buttons["Remote AI"].tap()
         XCTAssertTrue(home.waitForExistence(timeout: 5))
         app.terminate()
@@ -66,6 +87,42 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertFalse(app.textViews["CLIMessageComposer"].exists)
         XCTAssertFalse(app.buttons["cli-home-legacy-managed-cloud"].exists)
         XCTAssertTrue(cloud.waitForExistence(timeout: 10))
+    }
+
+    func testUnifiedCLIWorkbenchGroupsRelatedSessionsByWindow() throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launch()
+
+        let homeEntry = app.buttons["home-cli-workbench"]
+        XCTAssertTrue(homeEntry.waitForExistence(timeout: 10))
+        XCTAssertEqual(app.buttons.matching(identifier: "home-cli-workbench").count, 1)
+        homeEntry.tap()
+
+        let codexChoice = app.buttons["cli-workbench-runtime.codex"]
+        XCTAssertTrue(codexChoice.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["cli-workbench-runtime.cloudcode"].exists)
+        codexChoice.tap()
+
+        let window = app.buttons["cli-runtime-window-native-cli"]
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        XCTAssertTrue(window.label.contains("2 个会话"))
+        XCTAssertFalse(app.staticTexts["原进程关联会话验收"].exists,
+                       "Related session rows stay inside their process window")
+        window.tap()
+        XCTAssertTrue(app.staticTexts["原进程同步验收"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["原进程关联会话验收"].exists)
+        XCTAssertFalse(app.textViews["CLIMessageComposer"].exists)
+
+        app.terminate()
+        app.launch()
+        openMore(app)
+        let moreEntry = app.buttons["more-cli-workbench"]
+        XCTAssertTrue(moreEntry.waitForExistence(timeout: 10))
+        XCTAssertEqual(app.buttons.matching(identifier: "more-cli-workbench").count, 1)
+        moreEntry.tap()
+        XCTAssertTrue(app.buttons["cli-workbench-runtime.codex"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["cli-workbench-runtime.cloudcode"].exists)
     }
 
     func testCLIChatLongHistoryKeepsComposerAndNavigationUsable() throws {
@@ -77,6 +134,9 @@ final class RemoteAIMobileUITests: XCTestCase {
         let row = app.buttons["cli-home-cloud-workbench"]
         XCTAssertTrue(row.waitForExistence(timeout: 15))
         row.tap()
+        let session = app.buttons.containing(.staticText, identifier: "CloudCode 当前任务").firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 5))
+        session.tap()
         let composer = app.textViews["CLIMessageComposer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["CLIVoiceInput"].isHittable)
@@ -126,6 +186,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         screenshot.name = "CLI long history after dismissing keyboard with draft preserved"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+        app.navigationBars.buttons["窗口会话"].tap()
         app.navigationBars.buttons["Remote AI"].tap()
         XCTAssertTrue(row.waitForExistence(timeout: 5))
     }
@@ -134,7 +195,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
-        openMore(app)
+        openCLIWorkbench(app)
         let runtime = app.staticTexts["Codex CLI"]
         XCTAssertTrue(runtime.waitForExistence(timeout: 5))
         runtime.tap()
@@ -173,13 +234,16 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
-        openMore(app)
+        openCLIWorkbench(app)
         let runtime = app.staticTexts["Codex CLI"]
         XCTAssertTrue(runtime.waitForExistence(timeout: 5))
         runtime.tap()
         let row = app.buttons.containing(.staticText, identifier: "原进程同步验收").firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.tap()
+        let session = app.buttons.containing(.staticText, identifier: "原进程同步验收").firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 5))
+        session.tap()
 
         let attachmentMenu = app.buttons["CLIAttachments"]
         XCTAssertTrue(attachmentMenu.waitForExistence(timeout: 5))
@@ -197,7 +261,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
-        openMore(app)
+        openCLIWorkbench(app)
 
         let runtime = app.staticTexts[runtimeName]
         XCTAssertTrue(runtime.waitForExistence(timeout: 5))
@@ -271,11 +335,16 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
-        openMore(app)
+        openCLIWorkbench(app)
         let runtime = app.staticTexts[claude ? "Claude Code CLI" : "Codex CLI"]
         XCTAssertTrue(runtime.waitForExistence(timeout: 5))
         runtime.tap()
-        let row = app.buttons.containing(.staticText, identifier: claude ? "Claude 原进程验收" : "原进程同步验收").firstMatch
+        let sessionTitle = claude ? "Claude 原进程验收" : "原进程同步验收"
+        let windowId = claude ? "native-claude" : "native-cli"
+        let window = app.buttons["cli-runtime-window-\(windowId)"]
+        XCTAssertTrue(window.waitForExistence(timeout: 5))
+        window.tap()
+        let row = app.buttons.containing(.staticText, identifier: sessionTitle).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.tap()
         let composer = app.textViews["CLIMessageComposer"]

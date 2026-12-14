@@ -34,19 +34,20 @@ struct RootView: View {
     private var currentCLISessions: [SessionDescriptor] {
         store.currentCLIWorkbenchSessions
     }
+    private var currentCLIWindowGroups: [CLIWindowGroup] {
+        CLIWindowGroup.make(currentCLISessions) { session in
+            CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
+        }
+    }
     private var liveWindowCount: Int {
-        Set(currentCLISessions.compactMap { session -> String? in
-            let meta = CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
-            guard let pid = meta["pid"]?.intValue else { return nil }
-            return "\(pid):\(meta["processStartedAt"]?.stringValue ?? "")"
-        }).count
+        currentCLIWindowGroups.count
     }
     private var cliSectionTitle: String {
         switch store.cliWorkbenchInventory {
         case .unverified: return "当前电脑 CLI · 等待确认"
         case .checking: return "当前电脑 CLI · 正在确认"
         case .unavailable: return "当前电脑 CLI · 暂时无法确认"
-        case .verified: return "当前电脑 CLI · \(liveWindowCount) 窗口 / \(currentCLISessions.count) 会话"
+        case .verified: return "当前电脑 CLI · \(liveWindowCount) 个窗口"
         }
     }
     var body: some View {
@@ -69,29 +70,35 @@ struct RootView: View {
                         }
                         .accessibilityIdentifier("home-runtime-\(runtime.id)")
                     }
-                    ForEach(cliRuntimes) { runtime in
-                        NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
-                            Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
+                    if !cliRuntimes.isEmpty {
+                        NavigationLink(destination: CLIWorkbenchView()) {
+                            Label("电脑 CLI", systemImage: "terminal")
                         }
-                        .accessibilityIdentifier("home-cli-\(runtime.id)")
+                        .accessibilityIdentifier("home-cli-workbench")
                     }
                 }
                 Section(cliSectionTitle) {
-                    ForEach(currentCLISessions) { session in
+                    ForEach(currentCLIWindowGroups) { group in
+                        let session = group.primarySession
                         if let instance = store.instances.first(where: { $0.id == session.instanceId }),
                            let runtime = cliRuntimes.first(where: { $0.id == instance.runtimeId }) {
-                            NavigationLink(destination: CLIConversationView(runtime: runtime, instance: instance, session: session)) {
+                            NavigationLink(destination: CLIWindowSessionsView(group: group)) {
                                 VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text("\(runtime.kind.displayName) 窗口").font(.caption).foregroundColor(.secondary)
+                                        Spacer()
+                                        Text("\(group.sessions.count) 个会话").font(.caption).foregroundColor(.secondary)
+                                    }
                                     CLISessionRowView(session: session, store: store)
-                                    if CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])["sessionScope"]?.stringValue == "related" {
-                                        Text("同一窗口的关联会话 · 当前可查看")
+                                    if group.sessions.count > 1 {
+                                        Text("同一窗口的会话 · 点开查看")
                                             .font(.caption).foregroundColor(.secondary)
                                     }
                                 }
                             }.accessibilityIdentifier("cli-home-\(session.id)")
                         }
                     }
-                    if currentCLISessions.isEmpty {
+                    if currentCLIWindowGroups.isEmpty {
                         Text(homeDirectoryStatus)
                             .font(.footnote).foregroundColor(.secondary)
                     }
@@ -141,11 +148,10 @@ struct CLIWorkspaceMoreView: View {
     var body: some View {
         List {
             Section("会话与中转站") {
-                ForEach(store.runtimes.filter { $0.kind == .cloudcode || $0.kind == .codex }) { runtime in
-                    NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
-                        Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
-                    }
+                NavigationLink(destination: CLIWorkbenchView()) {
+                    Label("电脑 CLI", systemImage: "terminal")
                 }
+                .accessibilityIdentifier("more-cli-workbench")
             }
             Section("按需工具") {
                 Button("电脑网络与故障处理") { showingComputerRecovery = true }

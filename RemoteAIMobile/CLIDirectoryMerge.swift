@@ -63,3 +63,46 @@ enum CLIDirectoryMerge {
         }
     }
 }
+
+struct CLIWindowGroup: Identifiable {
+    let id: String
+    let processId: Int64?
+    let processStartedAt: String?
+    let sessions: [SessionDescriptor]
+
+    var primarySession: SessionDescriptor { sessions[0] }
+    var latestActivity: Date { sessions.map(\.orderingDate).max() ?? .distantPast }
+
+    static func make(_ sessions: [SessionDescriptor], metadata: (SessionDescriptor) -> [String: JSONValue]) -> [CLIWindowGroup] {
+        var grouped: [String: [SessionDescriptor]] = [:]
+        var processIdentities: [String: (Int64, String)] = [:]
+        for session in sessions {
+            let sessionMetadata = metadata(session)
+            let windowId: String
+            if let processId = sessionMetadata["pid"]?.intValue, processId > 0,
+               let processStartedAt = sessionMetadata["processStartedAt"]?.stringValue,
+               RemoteAIDate.parse(processStartedAt) != nil {
+                windowId = "process:\(processId):\(processStartedAt)"
+                processIdentities[windowId] = (processId, processStartedAt)
+            } else {
+                windowId = "session:\(session.instanceId):\(session.id)"
+            }
+            grouped[windowId, default: []].append(session)
+        }
+
+        return grouped.map { windowId, rows in
+            let ordered = rows.sorted { first, second in
+                let firstIsPrimary = metadata(first)["sessionScope"]?.stringValue == "current"
+                let secondIsPrimary = metadata(second)["sessionScope"]?.stringValue == "current"
+                if firstIsPrimary != secondIsPrimary { return firstIsPrimary }
+                if first.orderingDate != second.orderingDate { return first.orderingDate > second.orderingDate }
+                return first.id < second.id
+            }
+            let identity = processIdentities[windowId]
+            return CLIWindowGroup(id: windowId, processId: identity?.0,
+                processStartedAt: identity?.1, sessions: ordered)
+        }.sorted {
+            $0.latestActivity == $1.latestActivity ? $0.id < $1.id : $0.latestActivity > $1.latestActivity
+        }
+    }
+}

@@ -342,9 +342,17 @@ enum CLISessionDirectory {
     static func needsLiveRefresh(_ config: [String: JSONValue], managed: Bool) -> Bool {
         config["cliMobile"]?.boolValue == true && (managed || (config["activeProcessCount"]?.intValue ?? 1) > 0)
     }
+    static func hasVerifiedNativeProcessIdentity(_ meta: [String: JSONValue]) -> Bool {
+        guard meta["processAlive"]?.boolValue == true,
+              let pid = meta["pid"]?.intValue, pid > 0,
+              let processStartedAt = meta["processStartedAt"]?.stringValue,
+              RemoteAIDate.parse(processStartedAt) != nil,
+              let lastObservedAt = meta["lastObservedAt"]?.stringValue,
+              RemoteAIDate.parse(lastObservedAt) != nil,
+              meta["stale"]?.boolValue == false else { return false }
+        return true
+    }
     static func isVisibleOnHome(_ meta: [String: JSONValue], activeProcessCount: Int64? = nil) -> Bool {
-        guard meta["processAlive"]?.boolValue == true, meta["pid"]?.intValue != nil,
-              meta["stale"]?.boolValue != true else { return false }
         // A phone-created managed process can have a live PID without owning a
         // Windows Terminal window. Keep those sessions out of "当前电脑 CLI".
         let category = section(meta, activeProcessCount: activeProcessCount,
@@ -363,6 +371,7 @@ enum CLISessionDirectory {
         }
         if activeProcessCount == 0 { return .history }
         if meta["sessionScope"]?.stringValue == "history" || meta["processAlive"]?.boolValue == false || meta["cliState"]?.stringValue == "process_exited" { return .history }
+        if meta["controlMode"]?.stringValue != "managed", !hasVerifiedNativeProcessIdentity(meta) { return .history }
         if meta["nativeRole"]?.stringValue == "subtask" || meta["sessionScope"]?.stringValue == "subtask" { return .subtask }
         if meta["sessionScope"]?.stringValue == "related" { return .related }
         // Only a verified live handle may occupy the current-process section.
@@ -370,6 +379,25 @@ enum CLISessionDirectory {
         // processAlive) belongs to history and must not shadow a running CLI.
         if meta["processAlive"]?.boolValue == true, meta["pid"]?.intValue != nil, meta["stale"]?.boolValue != true { return .current }
         return .history
+    }
+}
+
+struct CLIWorkbenchView: View {
+    @EnvironmentObject var store: WorkspaceStore
+
+    var body: some View {
+        List {
+            Section("选择 CLI 类型") {
+                ForEach(store.cliWorkbenchRuntimes) { runtime in
+                    NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
+                        Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
+                    }
+                    .accessibilityIdentifier("cli-workbench-\(runtime.id)")
+                }
+            }
+        }
+        .navigationTitle("电脑 CLI")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -383,6 +411,12 @@ struct CLIRuntimeView: View {
     @State private var showAllHistory = false
     private let historyPreviewLimit = 5
     private var instances: [InstanceDescriptor] { store.instances.filter { $0.runtimeId == runtime.id && $0.config["cliMobile"]?.boolValue == true } }
+    private var currentWindowGroups: [CLIWindowGroup] {
+        let rows = sessions(in: .current) + sessions(in: .related)
+        return CLIWindowGroup.make(rows) { session in
+            CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
+        }
+    }
     private var connectionSummary: (code: String, label: String, detail: String, isOnline: Bool) {
         CLIStateLabel.connectionDimension(
             machineState: store.machine.state,
@@ -434,7 +468,29 @@ struct CLIRuntimeView: View {
                     }
                 }
             }
-            ForEach(CLISessionSection.allCases, id: \.self) { category in
+            let windowGroups = currentWindowGroups
+            if !windowGroups.isEmpty {
+                Section("当前电脑 CLI · \(windowGroups.count) 个窗口") {
+                    ForEach(windowGroups) { group in
+                        NavigationLink(destination: CLIWindowSessionsView(group: group)) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("\(runtime.kind.displayName) 窗口").font(.caption).foregroundColor(.secondary)
+                                    Spacer()
+                                    Text("\(group.sessions.count) 个会话").font(.caption).foregroundColor(.secondary)
+                                }
+                                CLISessionRowView(session: group.primarySession, store: store)
+                                if group.sessions.count > 1 {
+                                    Text("同一窗口的会话 · 点开查看")
+                                        .font(.caption).foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("cli-runtime-window-\(group.primarySession.id)")
+                    }
+                }
+            }
+            ForEach(CLISessionSection.allCases.filter { $0 != .current && $0 != .related }, id: \.self) { category in
                 let rows = sessions(in: category)
                 let showEveryHistoryRow = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || showAllHistory
                 let visibleRows = category == .history && !showEveryHistoryRow ? Array(rows.prefix(historyPreviewLimit)) : rows
@@ -510,6 +566,31 @@ struct CLIRuntimeView: View {
                 }
             }
         }
+    }
+}
+
+struct CLIWindowSessionsView: View {
+    @EnvironmentObject var store: WorkspaceStore
+    let group: CLIWindowGroup
+
+    var body: some View {
+        List {
+            Section("此窗口的会话 · \(group.sessions.count)") {
+                ForEach(group.sessions) { session in
+                    if let instance = store.instances.first(where: { $0.id == session.instanceId }),
+                       let runtime = store.runtimes.first(where: { $0.id == instance.runtimeId }) {
+                        NavigationLink(destination: CLIConversationView(runtime: runtime, instance: instance, session: session)) {
+                            CLISessionRowView(session: session, store: store)
+                        }
+                    } else {
+                        CLISessionRowView(session: session, store: store)
+                    }
+                }
+            }
+        }
+        .navigationTitle("窗口会话")
+        .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("cli-window-sessions-\(group.primarySession.id)")
     }
 }
 
@@ -1503,8 +1584,8 @@ struct CLINextCallView: View {
 
 enum CLIComposerPolicy {
     static func canSendNative(runtimeId: String, metadata: [String: JSONValue]) -> Bool {
-        guard metadata["processAlive"]?.boolValue == true,
-              metadata["stale"]?.boolValue != true else { return false }
+        guard metadata["controlMode"]?.stringValue != "managed",
+              CLISessionDirectory.hasVerifiedNativeProcessIdentity(metadata) else { return false }
         let scope = metadata["sessionScope"]?.stringValue
         let role = metadata["nativeRole"]?.stringValue
         if runtimeId == "runtime.codex", metadata["controlMode"]?.stringValue == "native-queue" {

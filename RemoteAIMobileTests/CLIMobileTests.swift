@@ -7,7 +7,8 @@ import Combine
 final class CLIMobileTests: XCTestCase {
     func testHomeKeepsLiveAmbiguousWindowsVisibleWithoutGrantingNativeInput() {
         let metadata: [String: JSONValue] = ["processAlive": .bool(true), "pid": .number(77),
-            "nativeRole": .string("primary"), "sessionScope": .string("related"), "controlMode": .string("read-only")]
+            "processStartedAt": .string("2026-11-27T09:00:00Z"), "lastObservedAt": .string("2026-11-27T10:00:00Z"),
+            "stale": .bool(false), "nativeRole": .string("primary"), "sessionScope": .string("related"), "controlMode": .string("read-only")]
         XCTAssertTrue(CLISessionDirectory.isVisibleOnHome(metadata, activeProcessCount: 1))
         XCTAssertEqual(CLISessionDirectory.section(metadata), .related)
         XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(metadata, activeProcessCount: 0))
@@ -17,6 +18,70 @@ final class CLIMobileTests: XCTestCase {
         var child = metadata
         child["nativeRole"] = .string("subtask")
         XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(child))
+    }
+
+    func testNativeSessionsRequireVerifiedProcessIdentityForDisplayAndSend() {
+        let startedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let observedAt = startedAt.addingTimeInterval(60)
+        let identity: [String: JSONValue] = [
+            "processAlive": .bool(true), "pid": .number(77),
+            "processStartedAt": .string(RemoteAIDate.string(startedAt)),
+            "lastObservedAt": .string(RemoteAIDate.string(observedAt)), "stale": .bool(false),
+            "sessionScope": .string("current"), "nativeRole": .string("primary")
+        ]
+        let cloud = identity.merging(["controlMode": .string("native-inbox")]) { _, new in new }
+        let codex = identity.merging(["controlMode": .string("native-queue")]) { _, new in new }
+
+        XCTAssertEqual(CLISessionDirectory.section(cloud, activeProcessCount: 1), .current)
+        XCTAssertTrue(CLISessionDirectory.isVisibleOnHome(cloud, activeProcessCount: 1))
+        XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: cloud))
+        XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: codex))
+
+        for key in ["pid", "processStartedAt", "lastObservedAt"] {
+            var incomplete = cloud
+            incomplete.removeValue(forKey: key)
+            var incompleteCodex = codex
+            incompleteCodex.removeValue(forKey: key)
+            XCTAssertEqual(CLISessionDirectory.section(incomplete, activeProcessCount: 1), .history, key)
+            XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(incomplete, activeProcessCount: 1), key)
+            XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: incomplete), key)
+            XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: incompleteCodex), key)
+            XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", incomplete), "可新建托管会话", key)
+        }
+
+        var stale = cloud
+        stale["stale"] = .bool(true)
+        var staleCodex = codex
+        staleCodex["stale"] = .bool(true)
+        XCTAssertEqual(CLISessionDirectory.section(stale, activeProcessCount: 1), .history)
+        XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(stale, activeProcessCount: 1))
+        XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: stale))
+        XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: staleCodex))
+
+        for key in ["processStartedAt", "lastObservedAt"] {
+            var malformedObservation = cloud
+            malformedObservation[key] = .string("unknown")
+            XCTAssertEqual(CLISessionDirectory.section(malformedObservation, activeProcessCount: 1), .history, key)
+            XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: malformedObservation), key)
+        }
+
+        var freshnessUnknown = cloud
+        freshnessUnknown.removeValue(forKey: "stale")
+        XCTAssertEqual(CLISessionDirectory.section(freshnessUnknown, activeProcessCount: 1), .history)
+        XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: freshnessUnknown))
+
+        var related = cloud
+        related["sessionScope"] = .string("related")
+        XCTAssertEqual(CLISessionDirectory.section(related, activeProcessCount: 1), .related)
+        related.removeValue(forKey: "processStartedAt")
+        XCTAssertEqual(CLISessionDirectory.section(related, activeProcessCount: 1), .history)
+        XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(related, activeProcessCount: 1))
+    }
+
+    func testManagedSessionsDoNotRequireNativeProcessIdentity() {
+        let managed: [String: JSONValue] = ["controlMode": .string("managed"), "desktopNative": .bool(true)]
+        XCTAssertEqual(CLISessionDirectory.section(managed, managed: true), .managed)
+        XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", managed), "可发送 · RemoteAI")
     }
 
     @MainActor
@@ -138,6 +203,36 @@ final class CLIMobileTests: XCTestCase {
         let history = SessionDescriptor(id: "history", instanceId: "cli", title: "history", state: .idle, updatedAt: Date(), cliMetadata: ["processAlive": .bool(false)])
         let rows = CLIDirectoryMerge.rows([resolved], current: [old, history], statuses: [:], tombstones: [], changedDuringRequest: [], liveOnly: true)
         XCTAssertEqual(Set(rows.map(\.id)), ["native-thread", "history"])
+    }
+
+    func testCurrentCLIWindowGroupsUseProcessIdentityAndKeepRelatedSessions() throws {
+        let startedAt = "2026-11-27T09:00:00Z"
+        let restartedAt = "2026-11-27T10:00:00Z"
+        func makeSession(_ sessionId: String, instanceId: String, pid: Int64? = nil,
+                         processStartedAt: String? = nil, scope: String? = nil) -> SessionDescriptor {
+            var metadata: [String: JSONValue] = [:]
+            if let pid { metadata["pid"] = .number(Double(pid)) }
+            if let processStartedAt { metadata["processStartedAt"] = .string(processStartedAt) }
+            if let scope { metadata["sessionScope"] = .string(scope) }
+            return SessionDescriptor(id: sessionId, instanceId: instanceId, title: sessionId,
+                state: .idle, updatedAt: Date(timeIntervalSince1970: 1), cliMetadata: metadata)
+        }
+        let sessions = [
+            makeSession("current", instanceId: "codex", pid: 42, processStartedAt: startedAt, scope: "current"),
+            makeSession("related", instanceId: "cloudcode", pid: 42, processStartedAt: startedAt, scope: "related"),
+            makeSession("other-process", instanceId: "codex", pid: 43, processStartedAt: startedAt, scope: "current"),
+            makeSession("reused-pid", instanceId: "codex", pid: 42, processStartedAt: restartedAt, scope: "current"),
+            makeSession("unknown-one", instanceId: "codex"),
+            makeSession("unknown-two", instanceId: "codex"),
+        ]
+
+        let groups = CLIWindowGroup.make(sessions) { $0.cliMetadata ?? [:] }
+
+        XCTAssertEqual(groups.count, 5)
+        let sameWindow = try XCTUnwrap(groups.first { $0.processId == 42 && $0.processStartedAt == startedAt })
+        XCTAssertEqual(Set(sameWindow.sessions.map(\.id)), ["current", "related"])
+        XCTAssertEqual(sameWindow.primarySession.id, "current")
+        XCTAssertEqual(groups.filter { $0.processId == nil }.count, 2)
     }
 
     @MainActor
@@ -461,6 +556,7 @@ final class CLIMobileTests: XCTestCase {
             ServerSession(sessionId: id, runtimeId: runtimeId, instanceId: instanceId, externalId: nil,
                 title: id, canonicalUrl: nil, status: "idle", metadata: [
                     "processAlive": .bool(true), "pid": .number(Double(pid)), "stale": .bool(false),
+                    "processStartedAt": .string(RemoteAIDate.string(now.addingTimeInterval(-300))),
                     "cliMobile": .bool(true),
                     "sessionScope": .string("current"), "nativeRole": .string("primary"),
                     "controlMode": .string(runtimeId == "runtime.codex" ? "native-queue" : "native-inbox"),
@@ -985,7 +1081,9 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertTrue(CLISessionDirectory.needsLiveRefresh(["cliMobile": .bool(true), "activeProcessCount": .number(2)], managed: false))
         XCTAssertFalse(CLISessionDirectory.needsLiveRefresh(["cliMobile": .bool(true), "activeProcessCount": .number(0)], managed: false))
         XCTAssertTrue(CLISessionDirectory.needsLiveRefresh(["cliMobile": .bool(true), "activeProcessCount": .number(0)], managed: true))
-        let current: [String: JSONValue] = ["pid": .number(1776), "stale": .bool(false), "sessionScope": .string("current"), "processAlive": .bool(true)]
+        let current: [String: JSONValue] = ["pid": .number(1776), "stale": .bool(false),
+            "processStartedAt": .string("2026-11-27T09:00:00Z"), "lastObservedAt": .string("2026-11-27T10:00:00Z"),
+            "sessionScope": .string("current"), "processAlive": .bool(true)]
         XCTAssertEqual(CLISessionDirectory.section(current), .current)
         XCTAssertEqual(CLISessionDirectory.section(current, activeProcessCount: 0), .history)
         XCTAssertEqual(CLISessionDirectory.section(current.merging(["sessionScope": .string("subtask"), "nativeRole": .string("subtask")]) { _, new in new }), .subtask)
@@ -1092,7 +1190,10 @@ final class CLIMobileTests: XCTestCase {
     }
 
     func testNativeSendCapabilityRequiresExactLiveNonHistorySession() {
-        let metadata: [String: JSONValue] = ["controlMode": .string("native-queue"), "processAlive": .bool(true), "sessionScope": .string("current"), "nativeRole": .string("primary")]
+        let metadata: [String: JSONValue] = ["controlMode": .string("native-queue"), "processAlive": .bool(true),
+            "pid": .number(77), "processStartedAt": .string("2026-11-27T09:00:00Z"),
+            "lastObservedAt": .string("2026-11-27T10:00:00Z"), "stale": .bool(false),
+            "sessionScope": .string("current"), "nativeRole": .string("primary")]
         XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: metadata))
         XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: metadata))
         XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", metadata), "可发送 · 原进程")
@@ -1329,6 +1430,7 @@ final class CLIMobileTests: XCTestCase {
         let runningLegacy: [String: JSONValue] = [
             "controlMode": .string("managed"), "cliState": .string("completed"),
             "processAlive": .bool(true), "pid": .number(1237), "stale": .bool(false),
+            "processStartedAt": .string("2026-11-27T09:00:00Z"), "lastObservedAt": .string("2026-11-27T10:00:00Z"),
         ]
         XCTAssertEqual(CLISessionDirectory.section(runningLegacy, managed: true), .history)
         XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(runningLegacy))
@@ -1338,7 +1440,8 @@ final class CLIMobileTests: XCTestCase {
         desktopNative["nativeRole"] = .string("primary")
         desktopNative["sessionScope"] = .string("current")
         XCTAssertTrue(CLISessionDirectory.isVisibleOnHome(desktopNative))
-        let observed: [String: JSONValue] = ["controlMode": .string("read-only"), "pid": .number(42)]
+        let observed: [String: JSONValue] = ["controlMode": .string("read-only"), "pid": .number(42),
+            "processStartedAt": .string("2026-11-27T09:00:00Z"), "lastObservedAt": .string("2026-11-27T10:00:00Z"), "stale": .bool(false)]
         XCTAssertEqual(CLISessionDirectory.section(observed, managed: true), .history)
         XCTAssertEqual(CLISessionDirectory.section(observed.merging(["processAlive": .bool(true)]) { _, new in new }, managed: true), .current)
     }

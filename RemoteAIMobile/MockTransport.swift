@@ -63,6 +63,7 @@ actor MockTransport: Transport {
         // mock history on the same precision so `(createdAt, messageId)` cursor comparisons
         // do not change after an encode/decode round-trip.
         let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 * 1_000) / 1_000)
+        let mockProcessStartedAt = RemoteAIDate.string(now.addingTimeInterval(-600))
         runtimes = [
             ServerRuntime(runtimeId: "runtime.web", kind: "Web", label: "Web", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now),
             ServerRuntime(runtimeId: "runtime.codex", kind: "Codex", label: "Codex", capabilities: ["list", "status", "sendMessage"], status: "ready", updatedAt: now)
@@ -101,7 +102,7 @@ actor MockTransport: Transport {
                 "cliMobile": .bool(true), "controlMode": .string("native-queue"), "desktopNative": .bool(true),
                 "nativeRole": .string("primary"), "sessionScope": .string("current"),
                 "cliState": .string(ProcessInfo.processInfo.environment["REMOTEAI_UI_CLI_LONG"] == "1" ? "running" : "completed"),
-                "pid": .number(1235), "processAlive": .bool(true), "lastObservedAt": .string(RemoteAIDate.string(now)), "cwd": .string("D:\\CLI-Test")
+                "pid": .number(1235), "processStartedAt": .string(mockProcessStartedAt), "processAlive": .bool(true), "lastObservedAt": .string(RemoteAIDate.string(now)), "cwd": .string("D:\\CLI-Test")
             ], createdAt: now, updatedAt: now, lastVisited: now))
             sessions.append(ServerSession(sessionId: "legacy-managed-cloud", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.remoteai", externalId: nil, title: "RA1209-100M", canonicalUrl: nil, status: "idle", metadata: [
                 "cliMobile": .bool(true), "controlMode": .string("managed"), "cliState": .string("completed"),
@@ -117,14 +118,21 @@ actor MockTransport: Transport {
             sessions.append(ServerSession(sessionId: "native-cli", runtimeId: "runtime.codex", instanceId: "codex.observed-fixture", externalId: "11111111-1111-4111-8111-111111111111", title: "原进程同步验收", canonicalUrl: nil, status: "idle", metadata: [
                 "cliMobile": .bool(true), "controlMode": .string("native-queue"), "sessionScope": .string("current"),
                 "nativeRole": .string("primary"), "processAlive": .bool(true), "cliState": .string("completed"),
-                "pid": .number(1234), "cwd": .string("D:\\CLI-Test"), "stale": .bool(false),
+                "pid": .number(1234), "processStartedAt": .string(mockProcessStartedAt), "cwd": .string("D:\\CLI-Test"), "stale": .bool(false),
                 "lastObservedAt": .string(RemoteAIDate.string(now)), "controlReason": .string("消息直接加入原 CLI 队列。")
             ], createdAt: now, updatedAt: now, lastVisited: now))
             history["native-cli"] = [ServerMessage(messageId: "cli-native-existing", sessionId: "native-cli", role: "assistant", content: "原 CLI 历史已同步", externalId: nil, createdAt: now)]
+            sessions.append(ServerSession(sessionId: "native-cli-related", runtimeId: "runtime.codex", instanceId: "codex.observed-fixture", externalId: "33333333-3333-4333-8333-333333333333", title: "原进程关联会话验收", canonicalUrl: nil, status: "idle", metadata: [
+                "cliMobile": .bool(true), "controlMode": .string("read-only"), "sessionScope": .string("related"),
+                "nativeRole": .string("primary"), "processAlive": .bool(true), "cliState": .string("completed"),
+                "pid": .number(1234), "processStartedAt": .string(mockProcessStartedAt), "cwd": .string("D:\\CLI-Test"), "stale": .bool(false),
+                "lastObservedAt": .string(RemoteAIDate.string(now))
+            ], createdAt: now, updatedAt: now, lastVisited: now))
+            history["native-cli-related"] = [ServerMessage(messageId: "cli-native-related-existing", sessionId: "native-cli-related", role: "assistant", content: "同一进程关联历史已同步", externalId: nil, createdAt: now)]
             sessions.append(ServerSession(sessionId: "native-claude", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.observed-fixture", externalId: "22222222-2222-4222-8222-222222222222", title: "Claude 原进程验收", canonicalUrl: nil, status: "idle", metadata: [
                 "cliMobile": .bool(true), "controlMode": .string("native-inbox"), "sessionScope": .string("current"),
                 "nativeRole": .string("primary"), "processAlive": .bool(true), "cliState": .string("completed"),
-                "pid": .number(1236), "cwd": .string("D:\\CLI-Test"), "stale": .bool(false),
+                "pid": .number(1236), "processStartedAt": .string(mockProcessStartedAt), "cwd": .string("D:\\CLI-Test"), "stale": .bool(false),
                 "lastObservedAt": .string(RemoteAIDate.string(now))
             ], createdAt: now, updatedAt: now, lastVisited: now))
             history["native-claude"] = [ServerMessage(messageId: "claude-native-existing", sessionId: "native-claude", role: "assistant", content: "原 CLI 历史已同步", externalId: nil, createdAt: now)]
