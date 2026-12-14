@@ -3824,7 +3824,7 @@ final class WorkspaceStore: ObservableObject {
             let commandId = await pendingOperationCommandId(key: operationKey, machineId: activeMachineId)
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
             if let created = try await activeTransport.createSession(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, payload: payload, commandId: commandId) {
-                guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, machine.state == .online, !isSuspended else { return nil }
+                guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
                 await finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
                 sessionRevisions[instance.id, default: 0] &+= 1
                 if instance.isManagedCLI { cliDirectoryChanges[created.id] = Date() }

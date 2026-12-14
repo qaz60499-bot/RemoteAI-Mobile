@@ -606,6 +606,62 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testCreateSessionRetainsConfirmedResponseAcrossOfflineTransition() async throws {
+        let transport = WorkbenchProbeTransport()
+        try await transport.connect()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id,
+            kind: .cloudcode, name: "Cloud Code")
+        let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id,
+            name: "Cloud Code", subtitle: nil,
+            config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+        let title = "Offline response draft"
+        await transport.setResponseDelay(action: "createSession", nanoseconds: 500_000_000)
+
+        async let createResult = store.createSessionWithResult(
+            runtime: runtime, instance: instance, title: title,
+            model: "deepseek-v4.1-flash-free", reasoningEffort: "high",
+            codexProjectPath: "D:\\CLI-Test", upstreamId: "provider-a")
+        var remoteSessions: [ServerSession] = []
+        for _ in 0..<100 {
+            remoteSessions = try await transport.serverSessions(
+                machineId: store.machine.id, runtimeId: runtime.id, instanceId: instance.id)
+            if remoteSessions.contains(where: { $0.title == title }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(remoteSessions.contains { $0.title == title },
+                      "The server must commit the session while its response is delayed")
+
+        store.machine.state = .offline
+        let created = await createResult
+        let committed = try XCTUnwrap(remoteSessions.first { $0.title == title })
+        XCTAssertEqual(created?.id, committed.sessionId)
+        XCTAssertTrue(store.sessions.contains { $0.id == committed.sessionId })
+        XCTAssertNil(store.errors[instance.id])
+
+        let commandsBeforeReconnect = await transport.commands
+        let createCommand = try XCTUnwrap(commandsBeforeReconnect.first { $0.action == "createSession" })
+        XCTAssertEqual(commandsBeforeReconnect.filter { $0.action == "createSession" }.count, 1)
+
+        store.machine.state = .online
+        await store.refreshSessions(runtime: runtime, instance: instance)
+        XCTAssertEqual(store.sessions.filter { $0.id == committed.sessionId }.count, 1)
+
+        let replay = try await transport.execute(createCommand)
+        XCTAssertEqual(replay.idempotentReplay, true)
+        let remoteAfterReplay = try await transport.serverSessions(
+            machineId: store.machine.id, runtimeId: runtime.id, instanceId: instance.id)
+        XCTAssertEqual(remoteAfterReplay.filter { $0.title == title }.count, 1)
+        let commandsAfterReplay = await transport.commands
+        let createCommands = commandsAfterReplay.filter { $0.action == "createSession" }
+        XCTAssertEqual(createCommands.map(\.commandId), [createCommand.commandId, createCommand.commandId])
+        await store.suspend()
+    }
+
+    @MainActor
     func testChangingSelectedAccountAfterUnknownCreateUsesNewIdempotencyKey() async throws {
         let transport = WorkbenchProbeTransport(scenario: .malformedCreateReplyAfterCommit)
         try await transport.connect()
@@ -2059,6 +2115,12 @@ private actor WorkbenchProbeTransport: Transport {
                 result: .object(nativeStatusSnapshots[nextNativeStatusSnapshot]), error: nil, idempotentReplay: nil)
         }
         return try await base.execute(command)
+    }
+    func setResponseDelay(action: String, nanoseconds: UInt64) async {
+        await base.setResponseDelay(action: action, nanoseconds: nanoseconds)
+    }
+    func serverSessions(machineId: String, runtimeId: String, instanceId: String) async throws -> [ServerSession] {
+        try await base.listSessions(machineId: machineId, runtimeId: runtimeId, instanceId: instanceId)
     }
 }
 
