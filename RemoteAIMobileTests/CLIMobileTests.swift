@@ -721,7 +721,7 @@ final class CLIMobileTests: XCTestCase {
             runtime: runtime, instance: instance, title: title,
             model: "deepseek-v4.1-flash-free", reasoningEffort: "high",
             codexProjectPath: "D:\\CLI-Test", upstreamId: "provider-a")
-        var remoteSessions: [ServerSession] = []
+        var remoteSessions: [SessionDescriptor] = []
         for _ in 0..<100 {
             remoteSessions = try await transport.serverSessions(
                 machineId: store.machine.id, runtimeId: runtime.id, instanceId: instance.id)
@@ -734,8 +734,8 @@ final class CLIMobileTests: XCTestCase {
         store.machine.state = .offline
         let created = await createResult
         let committed = try XCTUnwrap(remoteSessions.first { $0.title == title })
-        XCTAssertEqual(created?.id, committed.sessionId)
-        XCTAssertTrue(store.sessions.contains { $0.id == committed.sessionId })
+        XCTAssertEqual(created?.id, committed.id)
+        XCTAssertTrue(store.sessions.contains { $0.id == committed.id })
         XCTAssertNil(store.errors[instance.id])
 
         let commandsBeforeReconnect = await transport.commands
@@ -744,7 +744,7 @@ final class CLIMobileTests: XCTestCase {
 
         store.machine.state = .online
         await store.refreshSessions(runtime: runtime, instance: instance)
-        XCTAssertEqual(store.sessions.filter { $0.id == committed.sessionId }.count, 1)
+        XCTAssertEqual(store.sessions.filter { $0.id == committed.id }.count, 1)
 
         let replay = try await transport.execute(createCommand)
         XCTAssertEqual(replay.idempotentReplay, true)
@@ -2222,7 +2222,7 @@ private actor WorkbenchProbeTransport: Transport {
     func setResponseDelay(action: String, nanoseconds: UInt64) async {
         await base.setResponseDelay(action: action, nanoseconds: nanoseconds)
     }
-    func serverSessions(machineId: String, runtimeId: String, instanceId: String) async throws -> [ServerSession] {
+    func serverSessions(machineId: String, runtimeId: String, instanceId: String) async throws -> [SessionDescriptor] {
         try await base.listSessions(machineId: machineId, runtimeId: runtimeId, instanceId: instanceId)
     }
 }
