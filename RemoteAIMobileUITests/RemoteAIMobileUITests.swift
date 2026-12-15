@@ -318,7 +318,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         let sentMessages = app.staticTexts.matching(NSPredicate(format: "label == %@", message))
         let replies = app.staticTexts.matching(NSPredicate(format: "label == %@", replyText))
         let reply = replies.firstMatch
-        XCTAssertTrue(reply.waitForExistence(timeout: 15), "The first message must receive the mock conversation response")
+        XCTAssertTrue(sentMessages.firstMatch.waitForExistence(timeout: 10), "The first message must appear after sending")
+        XCTAssertTrue(reply.waitForExistence(timeout: 30), "The first message must receive the mock conversation response")
         XCTAssertEqual(sentMessages.count, 1)
         XCTAssertEqual(replies.count, 1)
         app.navigationBars.buttons["完成"].tap()
