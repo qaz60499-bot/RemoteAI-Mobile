@@ -351,12 +351,16 @@ final class RemoteAIMobileUITests: XCTestCase {
         row.tap()
         let composer = app.textViews["CLIMessageComposer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.navigationBars.buttons[claude ? "Claude Code" : "Codex"].exists,
-                      "Remembering the home focus must preserve the current navigation stack")
+        let backToWindow = app.navigationBars.buttons["窗口会话"]
+        XCTAssertTrue(backToWindow.waitForExistence(timeout: 5),
+                      "The original process conversation must stay inside its window")
         XCTAssertTrue(app.staticTexts["原 CLI 历史已同步"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["可发送 · 原进程"].exists)
         composer.tap()
         composer.typeText("native-sync-once")
+        expectation(for: NSPredicate { _, _ in composer.value as? String == "native-sync-once" }, evaluatedWith: nil)
+        waitForExpectations(timeout: 10)
+        XCTAssertEqual(composer.value as? String, "native-sync-once")
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.isEnabled)
         send.tap()
@@ -380,7 +384,10 @@ final class RemoteAIMobileUITests: XCTestCase {
         screenshot.name = "Native CLI send and synchronized reply"
         screenshot.lifetime = .keepAlways
         add(screenshot)
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        backToWindow.tap()
+        XCTAssertTrue(app.navigationBars["窗口会话"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars.buttons[claude ? "Claude Code" : "Codex"].exists,
+                      "Remembering the home focus must preserve the runtime behind the window")
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.tap()
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
