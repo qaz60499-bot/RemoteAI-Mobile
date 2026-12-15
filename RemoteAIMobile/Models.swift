@@ -669,6 +669,7 @@ struct ServerInstance: Codable {
 
 struct ServerSession: Codable {
     let sessionId: String
+    var liveNext: String? = nil
     let runtimeId: String
     let instanceId: String
     let externalId: String?

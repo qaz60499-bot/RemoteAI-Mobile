@@ -280,6 +280,8 @@ final class WorkspaceStore: ObservableObject {
     private var stopTasksBySession: [String: Task<Bool, Never>] = [:]
     @Published private(set) var stopRequestsPending = Set<String>()
     private var commandSendsInFlight = Set<UUID>()
+    @Published private(set) var dispatchedCLISends: [String: UUID] = [:]
+    private(set) var interruptedCLIUploads: [String: UUID] = [:]
     // Distinct command UUIDs from a rapid second tap must not send twice to the same chat.
     private var sessionSendsInFlight = Set<String>()
     private var metadataRefreshInFlight = false
@@ -606,6 +608,9 @@ final class WorkspaceStore: ObservableObject {
         guard !isSuspended else { return }
         wasOnlineBeforeBackground = machine.state == .online
         isSuspended = true
+        for commandId in dispatchedCLISends.values where commandStates[commandId] == .executing {
+            commandStates[commandId] = .unknown
+        }
         invalidateCLIWorkbench()
         cancelRuntimeRefreshes()
         endTransientConnectionPresentation()
@@ -2127,13 +2132,20 @@ final class WorkspaceStore: ObservableObject {
 
     var cliWorkbenchRuntimes: [RuntimeDescriptor] { Self.workbenchRuntimes(runtimes) }
 
+    func confirmedCLISection(_ category: CLISessionSection, for row: SessionDescriptor) -> CLISessionSection {
+        guard category == .current || category == .related || category == .subtask else { return category }
+        guard machine.state == .online, case let .verified(confirmed) = cliWorkbenchInventory,
+              confirmed[row.instanceId]?.contains(row.id) == true else { return .history }
+        return category
+    }
+
     var currentCLIWorkbenchSessions: [SessionDescriptor] {
-        guard machine.state == .online, case let .verified(confirmed) = cliWorkbenchInventory else { return [] }
+        guard machine.state == .online, case .verified = cliWorkbenchInventory else { return [] }
         let processCounts = Dictionary(instances.compactMap { instance in
             instance.config["activeProcessCount"]?.intValue.map { (instance.id, $0) }
         }, uniquingKeysWith: { first, _ in first })
         return CLISessionDirectory.ordered(sessions.filter { row in
-            confirmed[row.instanceId]?.contains(row.id) == true && CLISessionDirectory.isVisibleOnHome(
+            confirmedCLISection(.current, for: row) == .current && CLISessionDirectory.isVisibleOnHome(
                 CLISessionDirectory.latestMetadata(row.cliMetadata ?? [:], cached: cliStatus[row.id]),
                 activeProcessCount: processCounts[row.instanceId])
         }, category: .current)
@@ -2143,6 +2155,7 @@ final class WorkspaceStore: ObservableObject {
         cliWorkbenchRefreshTask?.cancel()
         cliWorkbenchRefreshTask = nil
         cliWorkbenchRequestID = nil
+        cliMissingDirectoryRows.removeAll()
         if cliWorkbenchInventory != .unverified { cliWorkbenchInventory = .unverified }
     }
 
@@ -2233,17 +2246,27 @@ final class WorkspaceStore: ObservableObject {
             guard isCurrent() else { return }
             var confirmed: [String: Set<String>] = [:]
             var updated = sessions
-            var refreshedRows: [SessionDescriptor] = []
+            var changedStatuses: [String: [String: JSONValue]] = [:]
+            var rowsWithErrors: [SessionDescriptor] = []
             let tombstones = Set(cliDirectoryTombstones.keys)
             for (instanceID, startedAt, rows) in directories {
                 let current = updated.filter { $0.instanceId == instanceID }
-                let merged = CLIDirectoryMerge.rows(rows, current: current, statuses: cliStatus,
+                var merged = CLIDirectoryMerge.rows(rows, current: current, statuses: cliStatus,
                     tombstones: tombstones,
                     changedDuringRequest: Set(cliDirectoryChanges.filter { $0.value >= startedAt }.keys), liveOnly: true)
                 let remoteIDs = Set(rows.map(\.id)).subtracting(tombstones)
                 confirmed[instanceID] = remoteIDs
                 cliMissingDirectoryRows.subtract(remoteIDs)
-                refreshedRows.append(contentsOf: merged)
+                for index in merged.indices where remoteIDs.contains(merged[index].id) {
+                    let id = merged[index].id
+                    guard let metadata = merged[index].cliMetadata else { continue }
+                    if metadata["errorHistory"]?.arrayValue?.isEmpty == false || cliErrorHistoryBySession[id]?.contains(where: { !$0.recovered }) == true {
+                        rowsWithErrors.append(merged[index])
+                    }
+                    let status = (cliStatus[id] ?? [:]).merging(metadata) { _, incoming in incoming }
+                    merged[index].cliMetadata = status
+                    if cliStatus[id] != status { changedStatuses[id] = status }
+                }
                 if merged != current {
                     updated.removeAll { $0.instanceId == instanceID }
                     updated.append(contentsOf: merged)
@@ -2252,12 +2275,15 @@ final class WorkspaceStore: ObservableObject {
             updated.sort(by: Self.sessionOrdersBefore)
             let catalogChanged = updated != sessions
             if catalogChanged { sessions = updated }
-            for row in refreshedRows {
+            if !changedStatuses.isEmpty { cliStatus.merge(changedStatuses) { _, incoming in incoming } }
+            let inventory = CLIWorkbenchInventory.verified(confirmed)
+            if cliWorkbenchInventory != inventory { cliWorkbenchInventory = inventory }
+            if !changedStatuses.isEmpty { try? await cache.putCLIStatuses(changedStatuses) }
+            for row in rowsWithErrors {
+                guard isCurrent() else { return }
                 if let metadata = row.cliMetadata { await syncCLIStatusMetadata(metadata, for: row.id) }
             }
             guard isCurrent() else { return }
-            let inventory = CLIWorkbenchInventory.verified(confirmed)
-            if cliWorkbenchInventory != inventory { cliWorkbenchInventory = inventory }
             if catalogChanged { await persistMetadata() }
         } catch {
             guard isCurrent() else { return }
@@ -2355,7 +2381,7 @@ final class WorkspaceStore: ObservableObject {
                     statuses: cliStatus, tombstones: Set(cliDirectoryTombstones.keys),
                     changedDuringRequest: Set(cliDirectoryChanges.filter { $0.value >= requestStartedAt }.keys),
                     liveOnly: liveOnly)
-                for row in remoteRows { cliMissingDirectoryRows.remove(row.id) }
+                cliMissingDirectoryRows.subtract(remote.map(\.id))
                 DiagnosticsLog.shared.record("cli_directory_merged", fields: [
                     "instance": instance.id, "received": String(remote.count), "merged": String(remoteRows.count),
                     "streamRevisionChanged": String(revision != sessionRevisions[instance.id, default: 0]),
@@ -2373,8 +2399,9 @@ final class WorkspaceStore: ObservableObject {
             // update an already verified home. It cannot certify a cold inventory.
             if isCLI, case var .verified(confirmed) = cliWorkbenchInventory {
                 let fresh = Set(remote.filter { row in
-                    row.instanceId == instance.id && cliDirectoryTombstones[row.id] == nil
-                        && CLISessionDirectory.isVisibleOnHome(row.cliMetadata ?? [:])
+                    guard row.instanceId == instance.id, cliDirectoryTombstones[row.id] == nil else { return false }
+                    let section = CLISessionDirectory.section(row.cliMetadata ?? [:], managed: instance.isManagedCLI)
+                    return section == .current || section == .related || section == .subtask
                 }.map(\.id))
                 if confirmed[instance.id] != fresh {
                     confirmed[instance.id] = fresh
@@ -2384,17 +2411,15 @@ final class WorkspaceStore: ObservableObject {
 
             // CLI rows render cliStatus before descriptor metadata. Reconcile that
             // cache too, or a fresh list keeps displaying pre-restart PIDs/control.
-            var changedCLIIDs: [String] = []
+            var changedStatuses: [String: [String: JSONValue]] = [:]
             for row in remoteRows {
                 if let metadata = row.cliMetadata, cliStatus[row.id] != metadata {
-                    cliStatus[row.id] = metadata
-                    changedCLIIDs.append(row.id)
+                    changedStatuses[row.id] = metadata
                 }
             }
-            for id in changedCLIIDs {
-                if let metadata = cliStatus[id] {
-                    try? await cache.put(metadata, key: "cli.status.\(id)")
-                }
+            if !changedStatuses.isEmpty {
+                cliStatus.merge(changedStatuses) { _, incoming in incoming }
+                try? await cache.putCLIStatuses(changedStatuses)
             }
 
             // listSessions carries durable Agent-side Project identity and titles.
@@ -3188,10 +3213,11 @@ final class WorkspaceStore: ObservableObject {
     private func performSend(text: String, runtimeId: String, instanceId: String, sessionId: String, attachments: [PendingAttachment], model: String, reasoningEffort: String, commandId: UUID) async -> Bool {
         let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
         let nativeCLI = isCLI && instanceId != "codex.remoteai" && instanceId != "cloudcode.remoteai"
+        if isCLI, let state = commandStates[commandId], state != .unknown {
+            return state == .completed || state == .queued
+        }
         if isCLI, commandStates[commandId] == .unknown {
-            let sendCommandKey = Self.pendingCommandKey(commandId, machineId: machine.id)
-            let pendingSendCommand: RemoteCommand? = try? await cache.get(RemoteCommand.self, key: sendCommandKey)
-            if pendingSendCommand != nil || attachments.isEmpty {
+            if interruptedCLIUploads[sessionId] != commandId || attachments.isEmpty {
                 let draft = ChatMessage(id: commandId.uuidString, sessionId: sessionId, sequence: nil, role: .user, kind: .text, text: text, toolName: nil, toolStatus: nil, detail: nil, createdAt: Date())
                 await retry(message: draft, runtimeId: runtimeId, instanceId: instanceId)
                 return commandStates[commandId] == .completed || commandStates[commandId] == .queued
@@ -3214,6 +3240,7 @@ final class WorkspaceStore: ObservableObject {
             return false
         }
         defer { sessionSendsInFlight.remove(sessionId) }
+        if isCLI { interruptedCLIUploads.removeValue(forKey: sessionId) }
         let generation = lifecycleGeneration
         let sendStartedAt = Date()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3272,6 +3299,9 @@ final class WorkspaceStore: ObservableObject {
 
         commandStates[commandId] = .pending
         var messageCommandPersisted = false
+        defer {
+            if isCLI && dispatchedCLISends[sessionId] == commandId { dispatchedCLISends.removeValue(forKey: sessionId) }
+        }
         do {
             var remoteAttachments: [RemoteAttachmentDescriptor] = []
             if !attachments.isEmpty {
@@ -3321,9 +3351,24 @@ final class WorkspaceStore: ObservableObject {
             if runtimeId == "runtime.codex", !reasoningEffort.isEmpty { payload["reasoningEffort"] = .string(reasoningEffort) }
             if !remoteAttachments.isEmpty { payload["attachmentIds"] = .array(remoteAttachments.map { .string($0.attachmentId) }) }
             let command = RemoteCommand.make(machineId: activeMachineId, runtimeId: runtimeId, instanceId: instanceId, sessionId: sessionId, action: "sendMessage", payload: payload, commandId: commandId)
-            try? await cache.put(command, key: Self.pendingCommandKey(commandId, machineId: activeMachineId))
-            guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
+            let pendingKey = Self.pendingCommandKey(commandId, machineId: activeMachineId)
+            if isCLI {
+                do { try await cache.put(command, key: pendingKey) }
+                catch {
+                    guard generation == lifecycleGeneration, machine.id == activeMachineId else { return false }
+                    commandStates[commandId] = .failed
+                    errors[sessionId] = "未能保存发送记录，消息尚未发出。请检查存储空间或缩短消息后再试。"
+                    return false
+                }
+            } else {
+                try? await cache.put(command, key: pendingKey)
+            }
+            guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else {
+                if isCLI { try? await cache.remove(key: pendingKey) }
+                return false
+            }
             messageCommandPersisted = true
+            if isCLI { dispatchedCLISends[sessionId] = commandId }
             commandStates[commandId] = .executing
             let finalState = try await activeTransport.send(command)
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
@@ -3372,6 +3417,12 @@ final class WorkspaceStore: ObservableObject {
         } catch let error as TransportError where Self.isRecoverableCommandTransportError(error) {
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
             attachmentTransferBySession.removeValue(forKey: sessionId)
+            if isCLI, !messageCommandPersisted, !attachments.isEmpty {
+                interruptedCLIUploads[sessionId] = commandId
+                commandStates[commandId] = .unknown
+                errors[sessionId] = "附件上传中断，消息尚未发出。"
+                return false
+            }
             commandStates[commandId] = .unknown
             DiagnosticsLog.shared.record("send_transport_interrupted", fields: Self.diagnosticFields(for: error, adding: ["runtime": runtimeId, "instance": instanceId, "session": sessionId, "commandId": commandId.uuidString, "persisted": String(messageCommandPersisted)]), level: "WARN")
 
@@ -3393,11 +3444,19 @@ final class WorkspaceStore: ObservableObject {
                         connectionPhase = .online
                         errors["connection"] = nil
                         await recoverDelta(freshLatestSequence: authenticatedSequence)
+                        guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
+                        if isCLI, commandStates[commandId] == .completed || commandStates[commandId] == .queued { return true }
+                        if isCLI, commandStates[commandId] == .failed { return false }
                         commandStates[commandId] = .executing
-                        let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
                         let replayedState: CommandState
-                        if isCLI { replayedState = try await activeTransport.reconcileCLISend(persisted) }
-                        else { replayedState = try await activeTransport.send(persisted) }
+                        if isCLI {
+                            replayedState = try await activeTransport.reconcileCLISend(persisted) {
+                                generation == self.lifecycleGeneration && self.transport === activeTransport
+                                    && self.machine.id == activeMachineId && !self.isSuspended
+                                    && self.commandStates[commandId] == .executing
+                            }
+                        } else { replayedState = try await activeTransport.send(persisted) }
+                        guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
                         commandStates[commandId] = replayedState
                         if replayedState == .unknown { continue }
                         if replayedState == .failed { throw TransportError.malformedData }
@@ -3424,6 +3483,7 @@ final class WorkspaceStore: ObservableObject {
                         DiagnosticsLog.shared.record("send_reconnect_retry", fields: Self.diagnosticFields(for: retryError, adding: ["session": sessionId, "commandId": commandId.uuidString, "attempt": String(attempt + 1)]), level: "WARN")
                         continue
                     } catch {
+                        guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
                         DiagnosticsLog.shared.record("send_reconnect_abort", fields: Self.diagnosticFields(for: error, adding: ["session": sessionId, "commandId": commandId.uuidString, "attempt": String(attempt + 1)]), level: "WARN")
                         if runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode" {
                             // Keep the actual receipt/submission error after status polling
@@ -3436,7 +3496,10 @@ final class WorkspaceStore: ObservableObject {
                 }
             }
 
-            if runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode" {
+            guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
+            if isCLI {
+                if commandStates[commandId] == .completed || commandStates[commandId] == .queued { return true }
+                if commandStates[commandId] == .failed { return false }
                 commandStates[commandId] = .unknown
             }
             errors[sessionId] = messageCommandPersisted
@@ -3555,9 +3618,10 @@ final class WorkspaceStore: ObservableObject {
             $0.action == "sendMessage" && $0.machineId == activeMachineId && $0.runtimeId == runtimeId
                 && $0.instanceId == instanceId && $0.sessionId == sessionId
                 && (runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode")
-                && (commandStates[$0.commandId] == nil || commandStates[$0.commandId] == .unknown)
+                && (commandStates[$0.commandId] == nil || commandStates[$0.commandId] == .unknown
+                    || (commandStates[$0.commandId] == .executing && dispatchedCLISends[sessionId] == $0.commandId))
         }.sorted { $0.createdAt < $1.createdAt }.first
-        if let command { commandStates[command.commandId] = .unknown }
+        if let command, commandStates[command.commandId] == nil { commandStates[command.commandId] = .unknown }
         return command
     }
 
@@ -3573,6 +3637,10 @@ final class WorkspaceStore: ObservableObject {
         let generation = lifecycleGeneration
         let activeTransport = transport
         let activeMachineId = machine.id
+        let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
+        defer {
+            if isCLI && dispatchedCLISends[message.sessionId] == commandId { dispatchedCLISends.removeValue(forKey: message.sessionId) }
+        }
         do {
             let command: RemoteCommand
             if let stored = try? await cache.get(RemoteCommand.self, key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) {
@@ -3584,9 +3652,14 @@ final class WorkspaceStore: ObservableObject {
                 }
                 command = RemoteCommand.make(machineId: activeMachineId, runtimeId: runtimeId, instanceId: instanceId, sessionId: message.sessionId, action: "sendMessage", payload: ["text": .string(message.text)], commandId: commandId)
             }
-            guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return }
+            guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId,
+                  !isSuspended, commandStates[commandId] == .unknown else { return }
+            if isCLI {
+                guard command.runtimeId == runtimeId, command.instanceId == instanceId,
+                      command.sessionId == message.sessionId, command.machineId == activeMachineId else { return }
+                dispatchedCLISends[message.sessionId] = commandId
+            }
             commandStates[commandId] = .executing
-            let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
             let finalState: CommandState
             if isCLI { finalState = try await activeTransport.reconcileCLISend(command, allowSubmissionIfMissing: false) }
             else { finalState = try await activeTransport.send(command) }
@@ -3606,6 +3679,17 @@ final class WorkspaceStore: ObservableObject {
             }
             if finalState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }
             errors[message.sessionId] = nil
+            if isCLI {
+                if let text = command.payload["text"]?.stringValue {
+                    try? await cache.clearDraft(matching: text, sessionId: message.sessionId)
+                }
+                Task { @MainActor [weak self] in
+                    guard let self, generation == self.lifecycleGeneration, self.transport === activeTransport,
+                          self.machine.id == activeMachineId, !self.isSuspended else { return }
+                    await self.loadSession(message.sessionId)
+                }
+                return
+            }
             // A replayed command response proves the side effect result, but the replay
             // itself may not re-emit the original MESSAGE_ADDED event. Re-read the
             // authoritative session so optimistic UI/cache state converges as well.
@@ -3737,6 +3821,10 @@ final class WorkspaceStore: ObservableObject {
     ) async -> SessionDescriptor? {
         guard creatingSessions.insert(instance.id).inserted else { return nil }
         defer { creatingSessions.remove(instance.id) }
+        if instance.isManagedCLI && instance.runtimeId != runtime.id {
+            errors[instance.id] = "会话类型与所选终端不匹配，请重新选择。"
+            return nil
+        }
         let generation = lifecycleGeneration
         let effectiveTitle = title.isEmpty ? "New Session" : title
         var payload: [String: JSONValue] = [
@@ -3821,7 +3909,17 @@ final class WorkspaceStore: ObservableObject {
                     return nil
                 }
             }
-            let commandId = await pendingOperationCommandId(key: operationKey, machineId: activeMachineId)
+            let commandId: UUID
+            if instance.isManagedCLI {
+                do {
+                    commandId = try await cache.pendingCLIKey("pending.operation.\(activeMachineId).\(operationKey)")
+                } catch {
+                    errors[instance.id] = "无法保存创建编号，尚未请求 Windows 创建会话。"
+                    return nil
+                }
+            } else {
+                commandId = await pendingOperationCommandId(key: operationKey, machineId: activeMachineId)
+            }
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
             if let created = try await activeTransport.createSession(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, payload: payload, commandId: commandId) {
                 guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
@@ -3853,6 +3951,11 @@ final class WorkspaceStore: ObservableObject {
             }
         } catch {
             if generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended {
+                if instance.isManagedCLI, isUnknownDelivery(error) || error is CancellationError
+                    || (error as? TransportError) == .offline || (error as? TransportError) == .malformedData {
+                    errors[instance.id] = "尚未确认 Windows 是否已创建会话。保持当前配置重试会沿用原编号。\n\(error.localizedDescription)"
+                    return nil
+                }
                 if !isUnknownDelivery(error) { await finishPendingOperation(key: operationKey, machineId: activeMachineId) }
                 errors[instance.id] = error.localizedDescription
             }
@@ -3951,6 +4054,8 @@ final class WorkspaceStore: ObservableObject {
         for task in stopTasksBySession.values { task.cancel() }
         stopTasksBySession.removeAll()
         commandSendsInFlight.removeAll()
+        dispatchedCLISends.removeAll()
+        interruptedCLIUploads.removeAll()
         metadataRefreshInFlight = false
         metadataRefreshQueued = false
         webProjectsRevision &+= 1
@@ -4254,7 +4359,8 @@ final class WorkspaceStore: ObservableObject {
     }
 
     @discardableResult
-    func cliAction(runtime: RuntimeDescriptor, instance: InstanceDescriptor, sessionId: String, action: String, payload: [String: JSONValue] = [:]) async -> Bool {
+    func cliAction(runtime: RuntimeDescriptor, instance: InstanceDescriptor, sessionId: String, action: String,
+                   payload: [String: JSONValue] = [:], readinessOnly: Bool = false) async -> Bool {
         guard machine.state == .online else { return false }
         let generation = lifecycleGeneration
         let activeTransport = transport
@@ -4268,6 +4374,11 @@ final class WorkspaceStore: ObservableObject {
             let response = try await activeTransport.execute(.make(machineId: machineId, runtimeId: runtime.id, instanceId: instance.id, sessionId: sessionId, action: action, payload: payload, commandId: commandId))
             guard generation == lifecycleGeneration, activeTransport === transport else { return false }
             guard response.ok else { throw TransportError.remote(response.error?.code ?? "CLI_ERROR", response.error?.message ?? "Command failed") }
+            if isRead && readinessOnly {
+                guard let object = response.result?.objectValue else { return false }
+                await syncCLIStatusMetadata(object, for: sessionId)
+                return true
+            }
             if isRead, let object = response.result?.objectValue {
                 await syncCLIStatusMetadata(object, for: sessionId)
                 let pending = (try? await cache.values(RemoteCommand.self, keyPrefix: Self.pendingCommandPrefix(machineId: machineId))) ?? []
@@ -4354,10 +4465,12 @@ final class WorkspaceStore: ObservableObject {
         let generation = lifecycleGeneration
         let machineId = machine.id
         let polls = max(1, min(maxPolls, 20))
+        let started = ProcessInfo.processInfo.systemUptime
         for attempt in 0..<polls {
             guard generation == lifecycleGeneration, machine.id == machineId,
                   machine.state == .online, !isSuspended, !Task.isCancelled else { return false }
-            _ = await cliAction(runtime: runtime, instance: instance, sessionId: sessionId, action: "getSessionStatus")
+            guard ProcessInfo.processInfo.systemUptime - started < 12,
+                  await cliAction(runtime: runtime, instance: instance, sessionId: sessionId, action: "getSessionStatus", readinessOnly: true) else { return false }
             guard generation == lifecycleGeneration, machine.id == machineId,
                   machine.state == .online, !isSuspended, !Task.isCancelled else { return false }
             let directory = sessions.first(where: { $0.id == sessionId })?.cliMetadata ?? [:]
@@ -4365,7 +4478,8 @@ final class WorkspaceStore: ObservableObject {
             if metadata["controlMode"]?.stringValue == "managed" { return true }
             if CLIComposerPolicy.canSendNative(runtimeId: runtime.id, metadata: metadata) { return true }
             guard metadata["desktopNative"]?.boolValue == true,
-                  metadata["controlMode"]?.stringValue == "native-starting" else { return false }
+                  metadata["controlMode"]?.stringValue == "native-starting",
+                  metadata["providerError"]?.objectValue?["code"]?.stringValue != "NATIVE_LAUNCH_UNCONFIRMED" else { return false }
             if attempt + 1 < polls {
                 do { try await Task.sleep(nanoseconds: 750_000_000) } catch { return false }
             }
@@ -5870,7 +5984,15 @@ final class WorkspaceStore: ObservableObject {
         if event.type == "CLI_STATUS", let id = event.sessionId {
             sessionRouteHints[id] = (event.machineId, event.runtimeId, event.instanceId)
             await syncCLIStatusMetadata(event.payload, for: id)
-            if !sessions.contains(where: { $0.id == id }), cliMissingDirectoryRows.insert(id).inserted {
+            let missing = !sessions.contains(where: { $0.id == id })
+            var needsConfirmation = false
+            if case let .verified(confirmed) = cliWorkbenchInventory,
+               confirmed[event.instanceId]?.contains(id) != true,
+               event.payload["processAlive"]?.boolValue == true, let metadata = cliStatus[id] {
+                let section = CLISessionDirectory.section(metadata)
+                needsConfirmation = section == .current || section == .related || section == .subtask
+            }
+            if missing || needsConfirmation, cliMissingDirectoryRows.insert(id).inserted {
                 cliDirectoryRefreshRequests.insert(event.instanceId)
                 scheduleCLIDirectoryRefresh(event.instanceId)
             }
@@ -5899,6 +6021,14 @@ final class WorkspaceStore: ObservableObject {
             return
         }
         guard let sessionId = event.sessionId else {
+            if event.type == "INSTANCE_UPDATED", event.payload["activeProcessCount"]?.intValue != nil,
+               let instance = instances.first(where: { $0.id == event.instanceId && $0.config["cliMobile"]?.boolValue == true }),
+               let runtime = cliWorkbenchRuntimes.first(where: { $0.id == instance.runtimeId && $0.id == event.runtimeId }) {
+                cliDirectoryRefreshRequests.insert(instance.id)
+                scheduleCLIDirectoryRefresh(instance.id)
+                await refreshRuntime(runtime)
+                return
+            }
             if ["INSTANCE_UPDATED", "RUNTIME_STATUS", "SESSION_CREATED", "SESSION_UPDATED", "SESSION_RENAMED", "SESSION_STATUS", "WEB_PAGE_REGISTERED", "WEB_PAGE_UNREGISTERED"].contains(event.type) {
                 await requestMetadataRefresh()
                 if event.type == "INSTANCE_UPDATED",
@@ -6373,11 +6503,11 @@ final class WorkspaceStore: ObservableObject {
                     commandStates[commandId] = .completed
                 } else {
                     let errorCode = event.payload["errorCode"]?.stringValue ?? ""
-                    let uncertainSend = errorCode == "WEB_SEND_DELIVERY_UNKNOWN" || errorCode == "SEND_DELIVERY_UNKNOWN"
+                    let uncertainSend = ["WEB_SEND_DELIVERY_UNKNOWN", "SEND_DELIVERY_UNKNOWN", "CLI_SEND_DELIVERY_UNKNOWN", "CLI_RECEIPT_UNKNOWN"].contains(errorCode)
                     if uncertainSend {
                         // Dispatch was attempted but provider delivery was not verified.
                         // Preserve any confirmed completion; never downgrade uncertainty to a retryable failure.
-                        if commandStates[commandId] != .completed { commandStates[commandId] = .unknown }
+                        if commandStates[commandId] != .completed && commandStates[commandId] != .queued { commandStates[commandId] = .unknown }
                     } else {
                         commandStates[commandId] = .failed
                     }
@@ -7225,7 +7355,8 @@ final class WorkspaceStore: ObservableObject {
                       machine.id == activeMachineId, !isSuspended else { return }
                 // History and status reads can overlap. A delayed queued/unknown
                 // response must not revive a command another read already settled.
-                if commandStates[command.commandId] == .completed || commandStates[command.commandId] == .failed { continue }
+                if commandStates[command.commandId] == .completed || commandStates[command.commandId] == .failed
+                    || commandStates[command.commandId] == .executing { continue }
                 guard response.ok, let result = response.result?.objectValue else { continue }
                 let status = result["status"]?.stringValue
                 guard status == "COMPLETED" || status == "FAILED",
@@ -7242,6 +7373,9 @@ final class WorkspaceStore: ObservableObject {
                         await saveCLISendRecord(record)
                     }
                     if !queued { try? await cache.remove(key: Self.pendingCommandKey(command.commandId, machineId: activeMachineId)) }
+                    if let text = command.payload["text"]?.stringValue {
+                        try? await cache.clearDraft(matching: text, sessionId: sessionId)
+                    }
                     let nativeQueue = ["native-queue-accepted", "native-inbox-dispatched"].contains(outcome.result?.objectValue?["delivery"]?.stringValue ?? "")
                     cliReceipts[sessionId] = nativeQueue ? CLISendRecord.pendingNativeLabel(runtimeId: command.runtimeId)
                         : queued ? "Windows 已将指令加入队列，尚未执行。" : "已核对 Windows 回执：指令已发送至 CLI。"

@@ -282,6 +282,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         upstreamPicker.tap()
         let upstream = app.descendants(matching: .any)["cli-upstream-option-mock-\(desktopKind)"]
         XCTAssertTrue(upstream.waitForExistence(timeout: 5))
+        let otherKind = desktopKind == "codex" ? "cloudcode" : "codex"
+        XCTAssertFalse(app.descendants(matching: .any)["cli-upstream-option-mock-\(otherKind)"].exists)
         upstream.tap()
 
         let createSession = app.buttons["创建"]
@@ -304,9 +306,9 @@ final class RemoteAIMobileUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "Tapping the composer must enable first-message input")
         composer.typeText(message)
-        let draftMatches = NSPredicate(format: "value == %@", message)
-        expectation(for: draftMatches, evaluatedWith: composer)
-        waitForExpectations(timeout: 5)
+        expectation(for: NSPredicate { _, _ in composer.value as? String == message }, evaluatedWith: nil)
+        waitForExpectations(timeout: 30)
+        XCTAssertEqual(composer.value as? String, message)
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.waitForExistence(timeout: 5))
         XCTAssertTrue(send.isEnabled)

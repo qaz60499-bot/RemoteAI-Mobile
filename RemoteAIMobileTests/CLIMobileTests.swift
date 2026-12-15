@@ -511,6 +511,101 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(textView.text, draft)
     }
 
+    @MainActor
+    func testKeyboardSendReadsLastCharacterBeforeSubmitting() {
+        var draft = "首条消"
+        var submissions: [String] = []
+        let input = CLIComposerInput(text: Binding(get: { draft }, set: { draft = $0 }), submit: { submissions.append(draft) })
+        let view = UITextView()
+        view.text = "首条消息"
+        let insertNewline = input.makeCoordinator().textView(view, shouldChangeTextIn: NSRange(location: 4, length: 0), replacementText: "\n")
+        XCTAssertFalse(insertNewline)
+        XCTAssertEqual(submissions, ["首条消息"])
+    }
+
+    func testCLIComposerChecksOriginalAttemptAndProtectsNewInput() {
+        let first = PendingAttachment(name: "first.txt", contentType: "text/plain", data: Data([1]))
+        let second = PendingAttachment(name: "second.txt", contentType: "text/plain", data: Data([2]))
+        let draft = CLIComposerDraft()
+        draft.text = "首条消息"
+        draft.attachments = [first]
+        let original = draft.nextAttempt()
+        draft.pendingSend = original
+        XCTAssertFalse(draft.finish(accepted: false, state: .unknown))
+        XCTAssertEqual(draft.nextAttempt(retryingUpload: true).id, original.id)
+        draft.text = "新输入"
+        XCTAssertNotEqual(draft.nextAttempt(retryingUpload: true).id, original.id)
+        XCTAssertEqual(draft.nextAttempt(retryingUpload: true).text, "新输入")
+        XCTAssertEqual(draft.nextAttempt().id, original.id)
+        XCTAssertEqual(draft.nextAttempt().text, "首条消息")
+        XCTAssertFalse(draft.settle(.completed))
+        XCTAssertEqual(draft.text, "新输入")
+        draft.pendingSend = draft.nextAttempt()
+        draft.attachments = [second]
+        XCTAssertEqual(draft.nextAttempt(retryingUpload: true).attachments, [second])
+        XCTAssertFalse(draft.settle(.queued))
+        XCTAssertEqual(draft.attachments, [second])
+        draft.pendingSend = draft.nextAttempt()
+        XCTAssertFalse(draft.finish(accepted: false, state: nil))
+        XCTAssertNil(draft.pendingSend)
+        XCTAssertEqual(draft.text, "新输入")
+        draft.pendingSend = draft.nextAttempt()
+        XCTAssertTrue(draft.finish(accepted: true, state: .completed))
+        XCTAssertEqual(draft.text, "")
+        XCTAssertTrue(draft.attachments.isEmpty)
+        draft.text = "同一句话"
+        draft.pendingSend = CLIComposerAttempt(id: UUID(), text: draft.text, attachments: [], ownsDraft: false)
+        XCTAssertFalse(draft.settle(.completed))
+        XCTAssertEqual(draft.text, "同一句话")
+        XCTAssertNil(draft.pendingSend)
+    }
+
+    func testCLIBatchStatusWritePreservesExistingKeysAndSkipsOversizedRows() async throws {
+        let cache = try SQLiteStore.inMemory()
+        try await cache.putCLIStatuses(["kept": ["pid": .number(1)], "updated": ["pid": .number(2)]])
+        try await cache.putCLIStatuses([
+            "oversized": ["value": .string(String(repeating: "x", count: SQLiteStore.maxKVBytes + 1))],
+            "updated": ["pid": .number(3)]
+        ])
+        let previous = try await cache.get([String: JSONValue].self, key: "cli.status.kept")
+        let latest = try await cache.get([String: JSONValue].self, key: "cli.status.updated")
+        let oversized = try await cache.get([String: JSONValue].self, key: "cli.status.oversized")
+        XCTAssertEqual(previous?["pid"], .number(1))
+        XCTAssertEqual(latest?["pid"], .number(3))
+        XCTAssertNil(oversized)
+    }
+
+    func testDesktopCreationRejectsOtherRuntimeAndMismatchedStation() {
+        var item = CLIUpstream(id: "test", label: "test", host: "mock.local", models: ["test"],
+            defaultModel: "test", credentialAvailable: true, health: "healthy", source: "nativecloud",
+            editable: false, removable: false, availabilityReason: nil, cliKind: "codex", desktopKind: "codex")
+        XCTAssertTrue(item.supportsDesktopCreation(runtimeId: "runtime.codex"))
+        XCTAssertFalse(item.supportsDesktopCreation(runtimeId: "runtime.cloudcode"))
+        item.desktopKind = "cloudcode"
+        XCTAssertFalse(item.supportsDesktopCreation(runtimeId: "runtime.codex"))
+        XCTAssertFalse(item.supportsDesktopCreation(runtimeId: "runtime.cloudcode"))
+    }
+
+    func testLiveDirectoryCollectsWindowAfterFiftySubtasksWithoutLoadingHistory() async throws {
+        let now = Date()
+        let rows = (0...50).map { index in
+            ServerSession(sessionId: "row-\(index)", runtimeId: "runtime.codex", instanceId: "codex.observed-test",
+                externalId: nil, title: "Test", canonicalUrl: nil, status: "idle",
+                metadata: ["sessionScope": .string(index == 50 ? "current" : "subtask")],
+                createdAt: now, updatedAt: now, lastVisited: now)
+        }
+        for legacy in [false, true] {
+            let transport = WorkbenchProbeTransport(liveSessionOverride: rows, legacyDirectory: legacy)
+            let directory = try await transport.listSessions(machineId: "my-pc", runtimeId: "runtime.codex",
+                instanceId: "codex.observed-test", limit: 50, liveOnly: true)
+            XCTAssertEqual(directory.map(\.id), rows.map(\.sessionId))
+            let requests = await transport.commands
+            XCTAssertEqual(requests.count, 2)
+            XCTAssertTrue(requests.allSatisfy { $0.action == "listSessions" && $0.payload["liveOnly"]?.boolValue == true })
+            XCTAssertEqual(requests.last?.payload["liveAfter"]?.stringValue, legacy ? nil : "row-49")
+        }
+    }
+
     func testFreshPushSuppressesStatusPollAndQuietGapRequiresLightStatusOnly() {
         let now = Date()
         XCTAssertFalse(CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: now.addingTimeInterval(-30), now: now))
@@ -546,6 +641,37 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(after.filter { $0.action == "listSessions" }.count, lists.count * 2)
         XCTAssertFalse(after.contains { $0.action == "getSessionStatus" || $0.action == "getHistory" })
         XCTAssertFalse(after.contains { ["sendMessage", "createSession", "listCLIUpstreams"].contains($0.action) })
+        await store.suspend()
+    }
+
+    @MainActor
+    func testHomeRechecksLiveDirectoryForReactivatedHistoryAndWindowCount() async throws {
+        let mock = MockTransport(historyCount: 0, cliMobile: true)
+        let store = WorkspaceStore(transport: mock, cache: try SQLiteStore.inMemory())
+        await store.start()
+        await store.refreshCLIWorkbench()
+        let instanceID = "codex.observed-fixture"
+        let live = try XCTUnwrap(store.currentCLIWorkbenchSessions.first { $0.id == "native-cli" })
+        let metadata = try XCTUnwrap(live.cliMetadata)
+        store.sessions.append(SessionDescriptor(id: "cached-only", instanceId: instanceID, title: "Cached", state: .idle,
+            updatedAt: .distantPast, cliMetadata: ["sessionScope": .string("history")]))
+        let before = await mock.actionAttemptCount("listSessions")
+        for index in 0..<2 {
+            let event = RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: Int64(1201 + index),
+                machineId: store.machine.id, runtimeId: "runtime.codex", instanceId: instanceID,
+                sessionId: index == 0 ? "cached-only" : nil, type: index == 0 ? "CLI_STATUS" : "INSTANCE_UPDATED",
+                payload: index == 0 ? metadata : ["activeProcessCount": .number(2)], createdAt: Date())
+            await mock.injectEvent(event, deliverLive: true)
+            for _ in 0..<100 {
+                if await mock.actionAttemptCount("listSessions") >= before + index + 1 { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let count = await mock.actionAttemptCount("listSessions")
+            XCTAssertEqual(count, before + index + 1)
+        }
+        XCTAssertFalse(store.currentCLIWorkbenchSessions.contains { $0.id == "cached-only" })
+        let sends = await mock.actionAttemptCount("sendMessage")
+        XCTAssertEqual(sends, 0)
         await store.suspend()
     }
 
@@ -587,6 +713,10 @@ final class CLIMobileTests: XCTestCase {
         store.sessions = staleRows
         XCTAssertEqual(store.sessions.count, 6)
         XCTAssertTrue(store.currentCLIWorkbenchSessions.isEmpty, "Cached process flags cannot populate the live home count")
+        XCTAssertEqual(store.confirmedCLISection(.current, for: staleRows[0]), .history)
+        XCTAssertEqual(store.confirmedCLISection(.related, for: staleRows[0]), .history)
+        XCTAssertEqual(store.confirmedCLISection(.subtask, for: staleRows[0]), .history)
+        XCTAssertEqual(store.confirmedCLISection(.managed, for: staleRows[0]), .managed)
 
         await store.refreshCLIWorkbench()
 
@@ -597,6 +727,18 @@ final class CLIMobileTests: XCTestCase {
             "codex.observed-fixture": Set(["codex-live-1", "codex-live-2"]),
             "cloudcode.remoteai": [], "codex.remoteai": []
         ]))
+        let live = try XCTUnwrap(store.currentCLIWorkbenchSessions.first)
+        XCTAssertEqual(store.confirmedCLISection(.current, for: live), .current)
+        XCTAssertEqual(store.confirmedCLISection(.related, for: live), .related)
+        XCTAssertEqual(store.confirmedCLISection(.subtask, for: live), .subtask)
+        XCTAssertEqual(store.confirmedCLISection(.current, for: staleRows[0]), .history)
+        store.machine.state = .offline
+        XCTAssertEqual(store.confirmedCLISection(.current, for: live), .history)
+        XCTAssertEqual(store.confirmedCLISection(.subtask, for: live), .history)
+        store.machine.state = .online
+        XCTAssertEqual(store.confirmedCLISection(.related, for: live), .history)
+        await store.refreshCLIWorkbench()
+        XCTAssertEqual(store.confirmedCLISection(.current, for: live), .current)
         await store.suspend()
     }
 
@@ -666,6 +808,21 @@ final class CLIMobileTests: XCTestCase {
         let commands = await transport.commands
         XCTAssertEqual(commands.filter { $0.action == "getSessionStatus" }.count, 2)
         XCTAssertEqual(commands.filter { $0.action == "sendMessage" }.count, 1)
+        await store.suspend()
+    }
+
+    @MainActor
+    func testCLIStartupStopsOnFirstFailedStatusWithoutSubmitting() async throws {
+        let transport = CLIReceiptTransport(status: "UNKNOWN", queryError: .timeout)
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+        store.cliStatus["s"] = ["desktopNative": .bool(true), "controlMode": .string("native-starting")]
+        let ready = await store.waitForNativeCLIInputReady(runtime: runtime, instance: instance, sessionId: "s", maxPolls: 3)
+        XCTAssertFalse(ready)
+        let actions = await transport.actions
+        XCTAssertEqual(actions, ["getSessionStatus"])
         await store.suspend()
     }
 
@@ -757,6 +914,31 @@ final class CLIMobileTests: XCTestCase {
         let createCommands = commandsAfterReplay.filter { $0.action == "createSession" }
         XCTAssertEqual(createCommands.map(\.commandId), [createCommand.commandId, createCommand.commandId])
         await store.suspend()
+    }
+
+    @MainActor
+    func testCLICreateLostReplyReusesCommittedWindowOnExplicitRetry() async throws {
+        for failure in [TransportError.offline, .malformedData] {
+            let transport = WorkbenchProbeTransport()
+            try await transport.connect()
+            let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+            store.machine.state = .online
+            let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id, kind: .cloudcode, name: "Cloud Code")
+            let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id, name: "Cloud Code", subtitle: nil,
+                config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+            let title = "Lost creation receipt"
+            await transport.loseNextCreateReply(failure)
+            let first = await store.createSessionWithResult(runtime: runtime, instance: instance, title: title, upstreamId: "provider-a")
+            XCTAssertNil(first)
+            let retry = await store.createSessionWithResult(runtime: runtime, instance: instance, title: title, upstreamId: "provider-a")
+            let created = try XCTUnwrap(retry)
+            let requests = await transport.commands.filter { $0.action == "createSession" }
+            XCTAssertEqual(requests.count, 2)
+            XCTAssertEqual(Set(requests.map(\.commandId)).count, 1)
+            let rows = try await transport.serverSessions(machineId: store.machine.id, runtimeId: runtime.id, instanceId: instance.id)
+            XCTAssertEqual(rows.filter { $0.title == title }.map(\.id), [created.id])
+            await store.suspend()
+        }
     }
 
     @MainActor
@@ -1531,6 +1713,142 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testCLISuspendDuringSendOrReceiptCheckKeepsOriginalPendingCommand() async throws {
+        for checking in [false, true] {
+            let transport = CLIReceiptTransport(status: "COMPLETED", sendError: checking ? .remote("CLI_SEND_DELIVERY_UNKNOWN", "Pending") : nil)
+            let cache = try SQLiteStore.inMemory()
+            let store = WorkspaceStore(transport: transport, cache: cache)
+            store.machine.state = .online
+            let id = UUID()
+            if checking {
+                _ = await store.send(text: "once", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+                await transport.delayNextReceipt()
+            } else {
+                await transport.delayNextSend()
+            }
+            let request = Task { await store.send(text: "once", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id) }
+            for _ in 0..<100 {
+                if await transport.receiptReadPaused { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let paused = await transport.receiptReadPaused
+            XCTAssertTrue(paused)
+            let inFlight = await store.pendingCLIReceipt(runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s")
+            XCTAssertEqual(inFlight?.commandId, id)
+            XCTAssertEqual(store.dispatchedCLISends["s"], id)
+            XCTAssertEqual(store.commandStates[id], .executing)
+            await store.suspend()
+            await transport.releaseReceipt()
+            let accepted = await request.value
+            XCTAssertFalse(accepted)
+            XCTAssertEqual(store.commandStates[id], .unknown)
+            let reopened = WorkspaceStore(transport: transport, cache: cache)
+            reopened.machine.state = .online
+            let pending = await reopened.pendingCLIReceipt(runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s")
+            XCTAssertEqual(pending?.commandId, id)
+            let confirmed = await reopened.send(text: "once", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+            XCTAssertTrue(confirmed)
+            XCTAssertEqual(reopened.commandStates[id], .completed)
+            let actions = await transport.actions
+            XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+            await reopened.suspend()
+        }
+    }
+
+    @MainActor
+    func testCLIReopenDuringFirstSendTracksUnknownAndSettlesBeforeSlowHistory() async throws {
+        let transport = CLIReceiptTransport(status: "COMPLETED", sendError: .remote("CLI_SEND_DELIVERY_UNKNOWN", "Pending"))
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil, config: ["cliMobile": .bool(true)])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+        store.sessions = [SessionDescriptor(id: "s", instanceId: instance.id, title: "CLI", state: .idle, updatedAt: Date())]
+        let id = UUID()
+        await transport.delayNextSend()
+        let first = Task { await store.send(text: "once", runtimeId: runtime.id, instanceId: instance.id, sessionId: "s", commandId: id) }
+        for _ in 0..<100 {
+            if await transport.receiptReadPaused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let original = await store.pendingCLIReceipt(runtimeId: runtime.id, instanceId: instance.id, sessionId: "s")
+        XCTAssertEqual(original?.commandId, id)
+        XCTAssertEqual(store.commandStates[id], .executing)
+        await transport.releaseReceipt()
+        _ = await first.value
+        XCTAssertEqual(store.commandStates[id], .unknown)
+        await transport.delayNextHistory()
+        let check = Task { await store.send(text: "once", runtimeId: runtime.id, instanceId: instance.id, sessionId: "s", commandId: id) }
+        for _ in 0..<100 {
+            if await transport.receiptReadPaused, store.dispatchedCLISends["s"] == nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let historyPaused = await transport.receiptReadPaused
+        XCTAssertTrue(historyPaused)
+        XCTAssertEqual(store.commandStates[id], .completed)
+        XCTAssertNil(store.dispatchedCLISends["s"])
+        await transport.releaseReceipt()
+        let confirmed = await check.value
+        XCTAssertTrue(confirmed)
+        let actions = await transport.actions
+        XCTAssertEqual(actions.filter { $0 == "sendMessage" }.count, 1)
+        await store.suspend()
+    }
+
+    @MainActor
+    func testRejectedCLITextRestoresOnlyIntoUntouchedDraftAndClearsOnSuccess() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = CLIReceiptTransport(status: "FAILED", sendError: .remote("CAPABILITY_DENIED", "Not ready"))
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        _ = await store.send(text: "保留文字", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s")
+        let reopened = WorkspaceStore(transport: CLIReceiptTransport(status: "COMPLETED"), cache: cache)
+        reopened.machine.state = .online
+        let saved = await reopened.draft(sessionId: "s")
+        let draft = CLIComposerDraft()
+        draft.restoreFailedText(saved)
+        XCTAssertEqual(draft.text, "保留文字")
+        let edited = CLIComposerDraft()
+        edited.text = "新的内容"
+        edited.text = ""
+        edited.restoreFailedText(saved)
+        XCTAssertEqual(edited.text, "")
+        let sent = await reopened.send(text: draft.text, runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s")
+        XCTAssertTrue(sent)
+        let after = await reopened.draft(sessionId: "s")
+        XCTAssertEqual(after, "")
+        try await cache.saveDraft("新草稿", sessionId: "s")
+        try await cache.clearDraft(matching: saved, sessionId: "s")
+        let newer = await reopened.draft(sessionId: "s")
+        XCTAssertEqual(newer, "新草稿")
+    }
+
+    @MainActor
+    func testCLIRefusesSendWhenPendingCommandCannotBeSaved() async throws {
+        let transport = CLIReceiptTransport(status: "COMPLETED")
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let id = UUID()
+        let accepted = await store.send(text: String(repeating: "x", count: SQLiteStore.maxKVBytes + 1),
+            runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", commandId: id)
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(store.commandStates[id], .failed)
+        let actions = await transport.actions
+        XCTAssertFalse(actions.contains("sendMessage"))
+        await store.suspend()
+    }
+
+    func testExpiredCLIConnectionCannotReplayMissingReceipt() async throws {
+        let transport = CLIReceiptTransport(status: "NOT_FOUND")
+        let command = RemoteCommand.make(machineId: "my-pc", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s", action: "sendMessage")
+        let state = try await transport.reconcileCLISend(command) { false }
+        XCTAssertEqual(state, .unknown)
+        let actions = await transport.actions
+        XCTAssertEqual(actions, ["getCommandOutcome"])
+    }
+
+    @MainActor
     func testReopenedCLIRecoversExactUnknownReceiptWithoutAnOptimisticBubble() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = CLIReceiptTransport(status: "UNKNOWN_DELIVERY", sendError: .remote("CLI_SEND_DELIVERY_UNKNOWN", "No receipt"))
@@ -2115,6 +2433,8 @@ private actor CLIReceiptTransport: Transport {
     var queued: Bool
     var cancelled = false
     private var delayReceipt = false
+    private var delaySend = false
+    private var delayHistory = false
     private var receiptContinuation: CheckedContinuation<Void, Never>?
     private(set) var receiptReadPaused = false
     init(status: String, queryError: TransportError? = nil, queued: Bool = false, sendError: TransportError? = nil, cancelSend: Bool = false, receiptResponse: CommandResponseEnvelope? = nil) {
@@ -2127,7 +2447,13 @@ private actor CLIReceiptTransport: Transport {
         queued = false
     }
     func delayNextReceipt() { delayReceipt = true }
-    func releaseReceipt() { receiptContinuation?.resume(); receiptContinuation = nil }
+    func delayNextSend() { delaySend = true }
+    func delayNextHistory() { delayHistory = true }
+    func releaseReceipt() {
+        receiptReadPaused = false
+        receiptContinuation?.resume()
+        receiptContinuation = nil
+    }
     var isConnected: Bool { true }
     func connect() async throws {}
     func disconnect() async {}
@@ -2135,6 +2461,17 @@ private actor CLIReceiptTransport: Transport {
     func healthStream() async -> AsyncStream<TransportHealthEvent> { AsyncStream { $0.finish() } }
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
         actions.append(command.action)
+        if (command.action == "sendMessage" && delaySend) || (command.action == "loadRecentMessages" && delayHistory) {
+            delaySend = false
+            delayHistory = false
+            await withCheckedContinuation { continuation in
+                receiptContinuation = continuation
+                receiptReadPaused = true
+            }
+            if command.action == "loadRecentMessages" {
+                return CommandResponseEnvelope(ok: true, result: .array([]), error: nil, idempotentReplay: nil)
+            }
+        }
         if command.action == "sendMessage", cancelSend { throw CancellationError() }
         if command.action == "sendMessage", let sendError { throw sendError }
         if command.action == "getSessionStatus", let queryError { throw queryError }
@@ -2219,13 +2556,17 @@ private actor DelayedCLIDirectoryTransport: Transport {
 private actor WorkbenchProbeTransport: Transport {
     let base: MockTransport
     let liveSessionOverride: [ServerSession]?
+    let legacyDirectory: Bool
     let nativeStatusSnapshots: [[String: JSONValue]]
     private(set) var commands: [RemoteCommand] = []
     private var nextNativeStatusSnapshot = 0
+    private var lostCreateReply: TransportError?
+    func loseNextCreateReply(_ error: TransportError) { lostCreateReply = error }
     init(scenario: MockScenario = .normal, liveSessionOverride: [ServerSession]? = nil,
-         nativeStatusSnapshots: [[String: JSONValue]] = []) {
+         nativeStatusSnapshots: [[String: JSONValue]] = [], legacyDirectory: Bool = false) {
         base = MockTransport(scenario: scenario, historyCount: 0, cliMobile: true)
         self.liveSessionOverride = liveSessionOverride
+        self.legacyDirectory = legacyDirectory
         self.nativeStatusSnapshots = nativeStatusSnapshots
     }
     var isConnected: Bool { true }
@@ -2237,8 +2578,17 @@ private actor WorkbenchProbeTransport: Transport {
         commands.append(command)
         if command.action == "listSessions", command.payload["liveOnly"]?.boolValue == true,
            let liveSessionOverride {
-            let instanceRows = liveSessionOverride.filter { $0.runtimeId == command.runtimeId && $0.instanceId == command.instanceId }
+            var instanceRows = liveSessionOverride.filter { $0.runtimeId == command.runtimeId && $0.instanceId == command.instanceId }
             let limit = Int(command.payload["limit"]?.intValue ?? Int64(instanceRows.count))
+            if !legacyDirectory, let cursor = command.payload["liveAfter"]?.stringValue {
+                if let previous = instanceRows.firstIndex(where: { $0.sessionId == cursor }) {
+                    instanceRows.removeFirst(previous + 1)
+                }
+                if limit > 0, instanceRows.count > limit {
+                    let next = instanceRows[limit - 1].sessionId
+                    instanceRows[limit - 1].liveNext = next
+                }
+            }
             return CommandResponseEnvelope(ok: true,
                 result: try JSONValue.encode(Array(instanceRows.prefix(max(0, limit)))), error: nil, idempotentReplay: nil)
         }
@@ -2247,7 +2597,12 @@ private actor WorkbenchProbeTransport: Transport {
             return CommandResponseEnvelope(ok: true,
                 result: .object(nativeStatusSnapshots[nextNativeStatusSnapshot]), error: nil, idempotentReplay: nil)
         }
-        return try await base.execute(command)
+        let response = try await base.execute(command)
+        if command.action == "createSession", let failure = lostCreateReply {
+            lostCreateReply = nil
+            throw failure
+        }
+        return response
     }
     func setResponseDelay(action: String, nanoseconds: UInt64) async {
         await base.setResponseDelay(action: action, nanoseconds: nanoseconds)

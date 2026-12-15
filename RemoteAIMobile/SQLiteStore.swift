@@ -57,6 +57,33 @@ actor SQLiteStore {
         try putData(encoder.encode(value), key: key)
     }
 
+    func pendingCLIKey(_ key: String) throws -> UUID {
+        if let saved = try get(String.self, key: key) {
+            guard let id = UUID(uuidString: saved) else { throw StoreError.corruptData }
+            return id
+        }
+        let id = UUID()
+        try put(id.uuidString.lowercased(), key: key)
+        return id
+    }
+
+    func putCLIStatuses(_ statuses: [String: [String: JSONValue]]) throws {
+        guard !statuses.isEmpty else { return }
+        try exec("BEGIN IMMEDIATE;")
+        defer { protectDatabaseFiles() }
+        do {
+            for (sessionId, metadata) in statuses {
+                let data = try encoder.encode(metadata)
+                guard data.count <= Self.maxKVBytes else { continue }
+                try putData(data, key: "cli.status.\(sessionId)", protectFiles: false)
+            }
+            try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
     func get<T: Decodable>(_ type: T.Type, key: String) throws -> T? {
         guard let data = try getData(key: key) else { return nil }
         do { return try decoder.decode(T.self, from: data) }
@@ -91,6 +118,10 @@ actor SQLiteStore {
     func lastSequence() throws -> Int64 { max(0, Int64(try get(String.self, key: "sync.lastSequence") ?? "0") ?? 0) }
     func saveDraft(_ text: String, sessionId: String) throws { try put(text, key: "draft.\(sessionId)") }
     func draft(sessionId: String) throws -> String { try get(String.self, key: "draft.\(sessionId)") ?? "" }
+    func clearDraft(matching text: String, sessionId: String) throws {
+        guard !text.isEmpty, try draft(sessionId: sessionId) == text else { return }
+        try remove(key: "draft.\(sessionId)")
+    }
     func saveUIState(_ value: String, key: String) throws { try put(value, key: "ui.\(key)") }
 
     func remove(key: String) throws {
@@ -230,7 +261,7 @@ actor SQLiteStore {
         return result
     }
 
-    private func putData(_ data: Data, key: String) throws {
+    private func putData(_ data: Data, key: String, protectFiles: Bool = true) throws {
         guard data.count <= Self.maxKVBytes else { throw StoreError.valueTooLarge }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)", -1, &stmt, nil) == SQLITE_OK else { throw StoreError.prepareFailed }
@@ -240,7 +271,7 @@ actor SQLiteStore {
             _ = sqlite3_bind_blob(stmt, 2, ptr.baseAddress, Int32(data.count), transient)
         }
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.stepFailed }
-        protectDatabaseFiles()
+        if protectFiles { protectDatabaseFiles() }
     }
 
     private func getData(key: String) throws -> Data? {
