@@ -8,7 +8,7 @@ on:
       gate:
         description: Validation scope
         type: choice
-        options: [candidate, streaming, sync, cli, cli-new-session, cli-focused, queue-receipt, queue-receipt-ui, home-ui]
+        options: [candidate, streaming, sync, cli, cli-package, cli-new-session, cli-focused, queue-receipt, queue-receipt-ui, home-ui]
         default: candidate
       resume_failed_run:
         description: Reuse verified unchanged-source successes from run 46887523663; rerun its single failing test
@@ -194,7 +194,7 @@ jobs:
           grep -E 'Executed [0-9]+ tests?, with 0 failures' build/protocol-security.log | tail -1
 
       - name: Unit tests
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli' && inputs.gate != 'cli-new-session' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui' && inputs.gate != 'home-ui' && inputs.gate != 'cli-focused'
+        if: inputs.gate != 'streaming' && inputs.gate != 'cli' && inputs.gate != 'cli-package' && inputs.gate != 'cli-new-session' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui' && inputs.gate != 'home-ui' && inputs.gate != 'cli-focused'
         shell: bash
         run: |
           set -euo pipefail
@@ -221,7 +221,7 @@ jobs:
           grep -E 'Executed [0-9]+ tests?, with 0 failures' build/tests.log | tail -1
 
       - name: CLI unit regression tests
-        if: inputs.gate == 'cli'
+        if: inputs.gate == 'cli' || inputs.gate == 'cli-package'
         run: |
           set -euo pipefail
           xcodebuild test -project RemoteAIMobile.xcodeproj -scheme RemoteAIMobile -configuration Debug -destination 'platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}' -only-testing:RemoteAIMobileTests/CLIMobileTests -only-testing:RemoteAIMobileTests/DesktopNetworkTests -only-testing:RemoteAIMobileTests/AssistantStreamTests | tee build/cli-unit.log
@@ -265,7 +265,7 @@ jobs:
           xcodebuild test -project RemoteAIMobile.xcodeproj -scheme RemoteAIMobile -configuration Debug -destination 'platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}' -only-testing:RemoteAIMobileTests/AssistantStreamTests | tee build/stream-unit.log
 
       - name: UI tests with isolated simulator process lifecycle
-        if: inputs.gate != 'cli-focused'
+        if: inputs.gate != 'cli-focused' && inputs.gate != 'cli-package'
         shell: bash
         run: |
           set -euo pipefail
@@ -320,7 +320,7 @@ jobs:
           grep -E 'CANDIDATE_UI_TESTS_PASS=[1-9][0-9]*' build/ui-tests.log
 
       - name: Streaming cadence and process samples without accessibility polling
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli' && inputs.gate != 'cli-new-session' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui' && inputs.gate != 'home-ui' && inputs.gate != 'cli-focused'
+        if: inputs.gate != 'streaming' && inputs.gate != 'cli' && inputs.gate != 'cli-package' && inputs.gate != 'cli-new-session' && inputs.gate != 'queue-receipt' && inputs.gate != 'queue-receipt-ui' && inputs.gate != 'home-ui' && inputs.gate != 'cli-focused'
         run: |
           set -euo pipefail
           python3 scripts/sample_streaming_performance.py --udid '${{ steps.simulator.outputs.udid }}' | tee build/stream-performance.log
@@ -447,6 +447,9 @@ jobs:
               echo '- Focused managed CLI create/offline-response regression: PASS'
               echo '- Focused managed CLI UI: PASS (Codex and Cloud Code new-session first send, reopen, and no duplicates)'
               echo '- General unit, streaming cadence, and full-history UI suites: not run in this focused gate'
+            elif [[ '${{ inputs.gate }}' == 'cli-package' ]]; then
+              echo '- CLI unit regression: PASS'
+              echo '- CLI UI regression: intentionally skipped in package gate; use cli/candidate for AX UI validation'
             elif [[ '${{ inputs.gate }}' == 'queue-receipt' || '${{ inputs.gate }}' == 'queue-receipt-ui' ]]; then
               echo '- Queue-event regressions: PASS (or verified identical source evidence); CLI UI: PASS'
               echo '- Prior CLI/protocol evidence: run 47141355856 (not rerun; protocol source unchanged)'
