@@ -636,7 +636,9 @@ final class CLIMobileTests: XCTestCase {
         let sessionId = "native-starting-session"
         func status(_ mode: String, at: Date) -> [String: JSONValue] {
             ["sessionId": .string(sessionId), "desktopNative": .bool(true), "processAlive": .bool(true),
-             "stale": .bool(false), "pid": .number(1550), "sessionScope": .string("current"),
+             "stale": .bool(false), "pid": .number(1550),
+             "processStartedAt": .string(RemoteAIDate.string(now.addingTimeInterval(-60))),
+             "sessionScope": .string("current"),
              "nativeRole": .string("primary"), "controlMode": .string(mode),
              "cliState": .string("initializing"), "lastObservedAt": .string(RemoteAIDate.string(at))]
         }
@@ -1115,6 +1117,34 @@ final class CLIMobileTests: XCTestCase {
         await store.refreshSessions(runtime: runtime, instance: instance)
         XCTAssertEqual(store.cliStatus["snapshot-session"], fresh)
         XCTAssertEqual(store.sessions.first?.cliMetadata, fresh)
+    }
+
+    func testComposerMetadataKeepsMissingControlFieldsFromOlderSnapshot() {
+        let directory: [String: JSONValue] = [
+            "cliMobile": .bool(true),
+            "controlMode": .string("managed"),
+            "desktopNative": .bool(false),
+            "lastObservedAt": .string("2026-12-14T10:00:00Z"),
+        ]
+        let cached: [String: JSONValue] = [
+            "cliMobile": .bool(true),
+            "cliState": .string("idle"),
+            "lastObservedAt": .string("2026-12-14T10:01:00Z"),
+        ]
+
+        let merged = CLISessionDirectory.composerMetadata(directory, cached: cached)
+        XCTAssertEqual(merged["controlMode"]?.stringValue, "managed")
+        XCTAssertEqual(merged["desktopNative"]?.boolValue, false)
+        XCTAssertEqual(merged["cliState"]?.stringValue, "idle")
+        XCTAssertEqual(merged["lastObservedAt"]?.stringValue, "2026-12-14T10:01:00Z")
+
+        var latestReadOnly = cached
+        latestReadOnly["controlMode"] = .string("read-only")
+        let changed = CLISessionDirectory.composerMetadata(directory, cached: latestReadOnly)
+        XCTAssertEqual(changed["controlMode"]?.stringValue, "read-only")
+
+        let cachedOnly = CLISessionDirectory.composerMetadata([:], cached: ["cliState": .string("running")])
+        XCTAssertEqual(cachedOnly["cliState"]?.stringValue, "running")
     }
     @MainActor
     func testCLIErrorSeparatesAgentOfflineFromRelayAndProvider() async throws {
