@@ -653,6 +653,7 @@ final class CLIMobileTests: XCTestCase {
         await store.start()
         await store.refreshCLIWorkbench()
         let instanceID = "codex.observed-fixture"
+        XCTAssertTrue(store.currentCLIWorkbenchSessions.contains { $0.id == "cloud-workbench" })
         let live = try XCTUnwrap(store.currentCLIWorkbenchSessions.first { $0.id == "native-cli" })
         let metadata = try XCTUnwrap(live.cliMetadata)
         store.sessions.append(SessionDescriptor(id: "cached-only", instanceId: instanceID, title: "Cached", state: .idle,

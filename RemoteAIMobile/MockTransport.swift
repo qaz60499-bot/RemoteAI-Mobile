@@ -100,7 +100,7 @@ actor MockTransport: Transport {
         if cliMobile {
             sessions.append(ServerSession(sessionId: "cloud-workbench", runtimeId: "runtime.cloudcode", instanceId: "cloudcode.remoteai", externalId: nil, title: "CloudCode 当前任务", canonicalUrl: nil, status: "idle", metadata: [
                 "cliMobile": .bool(true), "controlMode": .string("native-queue"), "desktopNative": .bool(true),
-                "nativeRole": .string("primary"), "sessionScope": .string("current"),
+                "nativeRole": .string("primary"), "sessionScope": .string("current"), "stale": .bool(false),
                 "cliState": .string(ProcessInfo.processInfo.environment["REMOTEAI_UI_CLI_LONG"] == "1" ? "running" : "completed"),
                 "pid": .number(1235), "processStartedAt": .string(mockProcessStartedAt), "processAlive": .bool(true), "lastObservedAt": .string(RemoteAIDate.string(now)), "cwd": .string("D:\\CLI-Test")
             ], createdAt: now, updatedAt: now, lastVisited: now))
