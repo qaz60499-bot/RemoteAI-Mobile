@@ -320,6 +320,21 @@ enum CLISessionDirectory {
         return listedAt >= cachedAt ? directory : cached
     }
 
+    static func composerMetadata(_ directory: [String: JSONValue], cached: [String: JSONValue]?) -> [String: JSONValue] {
+        guard let cached else { return directory }
+        guard !directory.isEmpty else { return cached }
+        let listedAt = directory["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse) ?? .distantPast
+        let cachedAt = cached["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse) ?? .distantPast
+        let directoryIsLatest = listedAt >= cachedAt
+        let latest = directoryIsLatest ? directory : cached
+        let fallback = directoryIsLatest ? cached : directory
+        var merged = latest
+        for key in ["controlMode", "desktopNative"] where merged[key] == nil {
+            merged[key] = fallback[key]
+        }
+        return merged
+    }
+
     static func isInactiveFailure(_ meta: [String: JSONValue]) -> Bool {
         meta["controlMode"]?.stringValue == "managed" && meta["processAlive"]?.boolValue == false &&
             meta["pid"]?.intValue == nil && meta["cliState"]?.stringValue == "failed"
@@ -1726,7 +1741,9 @@ struct CLIConversationView: View {
     @State private var approvalAnswers: [String: String] = [:]
     @State private var approvalBusyIds = Set<String>()
     @State private var followsLatest = true
-    private var snapshot: [String: JSONValue] { store.cliStatus[session.id] ?? session.cliMetadata ?? [:] }
+    private var snapshot: [String: JSONValue] {
+        CLISessionDirectory.composerMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
+    }
     private var managedRuntime: Bool {
         (instance.id == "cloudcode.remoteai" && instance.runtimeId == runtime.id && runtime.kind == .cloudcode)
             || (instance.id == "codex.remoteai" && instance.runtimeId == runtime.id && runtime.kind == .codex)
