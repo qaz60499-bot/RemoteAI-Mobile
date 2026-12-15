@@ -320,11 +320,13 @@ final class CLIMobileTests: XCTestCase {
         let completedListCount = await transport.completedListCount
         let listRequestModes = await transport.listRequestModes
         let listRequestLimits = await transport.listRequestLimits
+        let listRequestCursors = await transport.listRequestCursors
         let sessionLimit = store.codexSessionLimits[instance.id]
         XCTAssertEqual(listCount, 2, "A user-requested full refresh must not be lost behind a live-only refresh")
         XCTAssertEqual(completedListCount, 2)
         XCTAssertEqual(listRequestModes, [true, false])
-        XCTAssertEqual(listRequestLimits, [100, 200])
+        XCTAssertEqual(listRequestLimits, [50, 200])
+        XCTAssertEqual(listRequestCursors, ["", nil])
         XCTAssertEqual(sessionLimit, 200)
         await store.suspend()
     }
@@ -2517,6 +2519,7 @@ private actor DelayedCLIDirectoryTransport: Transport {
     private(set) var completedListCount = 0
     private(set) var listRequestModes: [Bool] = []
     private(set) var listRequestLimits: [Int] = []
+    private(set) var listRequestCursors: [String?] = []
     private var historyCount: Int?
     init(directoryInstanceId: String = "codex.regression") { self.directoryInstanceId = directoryInstanceId }
     func setHistoryCount(_ count: Int) { historyCount = count }
@@ -2532,6 +2535,7 @@ private actor DelayedCLIDirectoryTransport: Transport {
             listCount += 1
             listRequestModes.append(command.payload["liveOnly"]?.boolValue ?? false)
             listRequestLimits.append(Int(command.payload["limit"]?.intValue ?? 100))
+            listRequestCursors.append(command.payload["liveAfter"]?.stringValue)
             let ids = historyCount.map { count in (0..<min(count, Int(command.payload["limit"]?.intValue ?? 100))).map { $0 == 100 ? "01a23702-history" : "history-\($0)" } } ?? ["existing", "new-session", "deleted"]
             let rows = ids.map {
                 ServerSession(sessionId: $0, runtimeId: command.runtimeId, instanceId: command.instanceId,
