@@ -144,6 +144,9 @@ final class WorkspaceStore: ObservableObject {
     @Published var upstreamCatalogRevision: Int = 0
     var transport: Transport
     let cache: SQLiteStore
+#if DEBUG
+    var cachedTranscriptReadBarrierForTesting: (() async -> Void)?
+#endif
     private var tracker = SequenceTracker()
     private var eventReplayGuard = BoundedReplayGuard(capacity: 8192)
     private var eventTask: Task<Void, Never>?
@@ -2485,6 +2488,9 @@ final class WorkspaceStore: ObservableObject {
         }
         if messagesBySession[sessionId] == nil {
             var local = (try? await cache.recentMessages(sessionId: sessionId, limit: 50)) ?? []
+#if DEBUG
+            await cachedTranscriptReadBarrierForTesting?()
+#endif
             var normalizedCachedAssistantMessages: [ChatMessage] = []
             if routeForSession(sessionId)?.runtimeId == "runtime.web" {
                 for index in local.indices where local[index].role == .assistant && local[index].kind == .text {
@@ -2516,7 +2522,11 @@ final class WorkspaceStore: ObservableObject {
                 }
                 if changed { await persistTranscriptMessages(local) }
             }
-            messagesBySession[sessionId] = local
+            let currentMessages = messagesBySession[sessionId, default: []]
+            let currentMessageIDs = Set(currentMessages.map(\.id))
+            local.removeAll { currentMessageIDs.contains($0.id) }
+            local.append(contentsOf: currentMessages)
+            messagesBySession[sessionId] = sortedMessages(local)
         }
         let cachedMessages = messagesBySession[sessionId, default: []]
         // Never let a cached optimistic user bubble prove its own delivery. Unknown

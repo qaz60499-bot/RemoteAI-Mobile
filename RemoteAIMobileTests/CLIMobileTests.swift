@@ -1162,6 +1162,71 @@ final class CLIMobileTests: XCTestCase {
         }
     }
     @MainActor
+    func testCachedTranscriptReadPreservesLiveMessagesAndRefreshesSharedIDs() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let mock = MockTransport(historyCount: 0)
+        let store = WorkspaceStore(transport: mock, cache: cache)
+        await store.start()
+        let runtime = try XCTUnwrap(store.runtimes.first { $0.id == "runtime.codex" })
+        await store.refreshRuntime(runtime)
+        let instance = try XCTUnwrap(store.instances.first { $0.id == "codex.6" })
+        await store.refreshSessions(runtime: runtime, instance: instance)
+
+        let startedAt = Date(timeIntervalSince1970: 1_790_000_000)
+        let cachedOnly = ChatMessage(id: "cached-only", sessionId: "codex6-a", sequence: nil,
+            role: .user, kind: .text, text: "cached user", toolName: nil, toolStatus: nil, detail: nil,
+            createdAt: startedAt)
+        let staleShared = ChatMessage(id: "shared", sessionId: "codex6-a", sequence: nil,
+            role: .assistant, kind: .text, text: "cached version", toolName: nil, toolStatus: nil, detail: nil,
+            createdAt: startedAt.addingTimeInterval(1))
+        try await cache.upsertMessages([cachedOnly, staleShared])
+
+        let liveShared = ServerMessage(messageId: "shared", sessionId: "codex6-a", role: "assistant",
+            content: "live version", externalId: nil, createdAt: startedAt.addingTimeInterval(2))
+        let liveOnly = ServerMessage(messageId: "live-only", sessionId: "codex6-a", role: "assistant",
+            content: "live-only reply", externalId: nil, createdAt: startedAt.addingTimeInterval(3))
+        let sharedEvent = RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: 1201, machineId: "my-pc",
+            runtimeId: "runtime.codex", instanceId: "codex.6", sessionId: "codex6-a", type: "MESSAGE_ADDED",
+            payload: try JSONValue.encode(liveShared).objectValue ?? [:], createdAt: liveShared.createdAt)
+        let liveEvent = RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: 1202, machineId: "my-pc",
+            runtimeId: "runtime.codex", instanceId: "codex.6", sessionId: "codex6-a", type: "MESSAGE_ADDED",
+            payload: try JSONValue.encode(liveOnly).objectValue ?? [:], createdAt: liveOnly.createdAt)
+        let gate = TranscriptCacheReadGate()
+        store.cachedTranscriptReadBarrierForTesting = { await gate.pause() }
+        let loading = Task { await store.loadSession("codex6-a") }
+        for _ in 0..<100 {
+            if await gate.paused { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let cacheReadPaused = await gate.paused
+        XCTAssertTrue(cacheReadPaused, "The cache read must pause before publishing its snapshot")
+        guard cacheReadPaused else {
+            await gate.release()
+            await loading.value
+            await store.suspend()
+            return
+        }
+
+        await mock.injectEvent(sharedEvent, deliverLive: true)
+        await mock.injectEvent(liveEvent, deliverLive: true)
+        for _ in 0..<100 {
+            if store.messagesBySession["codex6-a"]?.contains(where: { $0.id == "live-only" }) == true { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let liveWasApplied = store.messagesBySession["codex6-a"]?.contains(where: { $0.id == "live-only" }) == true
+        XCTAssertTrue(liveWasApplied, "The live event must arrive while cached messages are paused")
+
+        await gate.release()
+        await loading.value
+        let transcript = store.messagesBySession["codex6-a", default: []]
+        XCTAssertEqual(transcript.count, 3)
+        XCTAssertEqual(Set(transcript.map(\.id)), Set(["cached-only", "shared", "live-only"]))
+        XCTAssertEqual(transcript.first(where: { $0.id == "shared" })?.text, "live version")
+        XCTAssertEqual(transcript.first(where: { $0.id == "live-only" })?.text, "live-only reply")
+        await store.suspend()
+    }
+
+    @MainActor
     func testManagedToolLiveAndHistoryUseOneEventIdentityAndReplaceLegacyRow() async throws {
         let cache = try SQLiteStore.inMemory()
         let mock = MockTransport(historyCount: 0)
@@ -2373,6 +2438,26 @@ final class CLIQueueEventTests: XCTestCase {
         let actions = await transport.receipts.actions
         XCTAssertFalse(actions.contains("sendMessage"))
         await store.suspend()
+    }
+}
+
+private actor TranscriptCacheReadGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var paused = false
+    private var released = false
+
+    func pause() async {
+        paused = true
+        guard !released else { return }
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }
 
