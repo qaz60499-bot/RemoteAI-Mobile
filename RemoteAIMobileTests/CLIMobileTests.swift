@@ -46,7 +46,7 @@ final class CLIMobileTests: XCTestCase {
             XCTAssertFalse(CLISessionDirectory.isVisibleOnHome(incomplete, activeProcessCount: 1), key)
             XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: incomplete), key)
             XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: incompleteCodex), key)
-            XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", incomplete), "可新建托管会话", key)
+            XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", incomplete), "不可直接发送", key)
         }
 
         var stale = cloud
@@ -82,6 +82,12 @@ final class CLIMobileTests: XCTestCase {
         let managed: [String: JSONValue] = ["controlMode": .string("managed"), "desktopNative": .bool(true)]
         XCTAssertEqual(CLISessionDirectory.section(managed, managed: true), .managed)
         XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", managed), "可发送 · RemoteAI")
+    }
+
+    func testCLIComposerSendRouteUsesSelectedSessionAndNeverFallsBack() {
+        XCTAssertEqual(CLIComposerPolicy.sendRoute(sessionId: "selected-session", isSendable: true),
+                       .currentSession("selected-session"))
+        XCTAssertEqual(CLIComposerPolicy.sendRoute(sessionId: "selected-session", isSendable: false), .unavailable)
     }
 
     @MainActor

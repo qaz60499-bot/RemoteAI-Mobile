@@ -1549,7 +1549,16 @@ struct CLINextCallView: View {
     }
 }
 
+enum CLIComposerSendRoute: Equatable {
+    case currentSession(String)
+    case unavailable
+}
+
 enum CLIComposerPolicy {
+    static func sendRoute(sessionId: String, isSendable: Bool) -> CLIComposerSendRoute {
+        isSendable ? .currentSession(sessionId) : .unavailable
+    }
+
     static func canSendNative(runtimeId: String, metadata: [String: JSONValue]) -> Bool {
         guard metadata["controlMode"]?.stringValue != "managed",
               CLISessionDirectory.hasVerifiedNativeProcessIdentity(metadata) else { return false }
@@ -1567,7 +1576,7 @@ enum CLIComposerPolicy {
     static func controlLabel(runtimeId: String, _ metadata: [String: JSONValue]) -> String {
         if metadata["controlMode"]?.stringValue == "managed" { return "可发送 · RemoteAI" }
         if canSendNative(runtimeId: runtimeId, metadata: metadata) { return "可发送 · 原进程" }
-        return "可新建托管会话"
+        return "不可直接发送"
     }
 
     static func canSubmit(_ text: String, online: Bool, busy: Bool, deliveryUnknown: Bool = false,
@@ -1947,7 +1956,7 @@ struct CLIConversationView: View {
                     .foregroundColor(.red).lineLimit(2).padding(6)
             }
             if !sendable && continuationTarget == nil && snapshot["controlMode"]?.stringValue != "native-starting" {
-                Text("发送时会创建一个托管会话，并沿用当前项目路径。")
+                Text("此会话当前不可直接发送。普通发送会保留草稿，不会自动新建或切换会话。")
                     .font(.caption).foregroundColor(.secondary).padding(.horizontal)
                     .accessibilityIdentifier("CLIManagedSendRouteNotice")
             }
@@ -2112,22 +2121,15 @@ struct CLIConversationView: View {
             return await store.send(text: text, runtimeId: runtime.id, instanceId: instance.id,
                 sessionId: session.id, attachments: attachments, commandId: commandId)
         }
-        if sendable {
+        if !sendable { await refresh() }
+        switch CLIComposerPolicy.sendRoute(sessionId: session.id, isSendable: sendable) {
+        case .currentSession(let targetSessionId):
             return await store.send(text: text, runtimeId: runtime.id, instanceId: instance.id,
-                sessionId: session.id, attachments: attachments, commandId: commandId)
-        }
-        var destination = managedDestination
-        if destination == nil {
-            await store.refreshCLIWorkbench()
-            destination = managedDestination
-        }
-        guard destination != nil else {
-            store.errors[session.id] = "托管发送入口正在同步；消息仍保留在输入框中，请稍候重试。"
+                sessionId: targetSessionId, attachments: attachments, commandId: commandId)
+        case .unavailable:
+            store.errors[session.id] = "此对话当前仍不可发送；消息和附件保留在输入框中，普通发送不会自动新建或切换会话。请切换到电脑端对应的可发送对话。"
             return false
         }
-        pendingContinuation = CLIComposerAttempt(id: commandId, text: text, attachments: attachments)
-        showNewManaged = true
-        return false
     }
     private func recordHistoryLoad(startedAt: Date) {
         let durationMs = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))
