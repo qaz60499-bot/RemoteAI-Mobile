@@ -1483,7 +1483,7 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: metadata))
         XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.cloudcode", metadata: metadata))
         XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", metadata), "可发送 · 原进程")
-        XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", metadata), "可新建托管会话")
+        XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.cloudcode", metadata), "不可直接发送")
         let subtask = metadata.merging(["sessionScope": .string("subtask"), "nativeRole": .string("subtask")]) { _, new in new }
         XCTAssertTrue(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: subtask))
         let related = metadata.merging(["sessionScope": .string("related"), "nativeRole": .string("primary")]) { _, new in new }
@@ -1494,7 +1494,7 @@ final class CLIMobileTests: XCTestCase {
         for change in changes {
             let updated = metadata.merging(change) { _, new in new }
             XCTAssertFalse(CLIComposerPolicy.canSendNative(runtimeId: "runtime.codex", metadata: updated))
-            XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", updated), "可新建托管会话")
+            XCTAssertEqual(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", updated), "不可直接发送")
             XCTAssertFalse(CLIComposerPolicy.controlLabel(runtimeId: "runtime.codex", updated).contains("只读"))
         }
         let managed = metadata.merging(["controlMode": .string("managed")]) { _, new in new }
