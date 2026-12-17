@@ -1143,9 +1143,14 @@ struct CLICreateView: View {
                             accountFingerprint: account?.fingerprint
                         )
                         busy = true
+                        let createStartedAt = Date()
+                        DiagnosticsLog.shared.record("cli_create_ui_stage", fields: [
+                            "stage": "started",
+                            "instance": instance.id
+                        ])
                         creationStatus = "正在创建 Windows 会话…"
                         Task {
-                            if let created = await CLICreateSessionFlow.createAndRemember(
+                            let result = await CLICreateSessionFlow.createAndRemember(
                                 selection: selection,
                                 runtimeId: runtime.id,
                                 instanceId: instance.id,
@@ -1158,7 +1163,14 @@ struct CLICreateView: View {
                                         cliAccountFingerprint: request.accountFingerprint
                                     )
                                 }
-                            ) {
+                            )
+                            DiagnosticsLog.shared.record("cli_create_ui_stage", fields: [
+                                "stage": "store_returned",
+                                "instance": instance.id,
+                                "hasSession": String(result != nil),
+                                "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
+                            ])
+                            if let created = result {
                                 if let continuation {
                                     let attempt = continuation.attempt
                                     let sendAccepted: Bool
@@ -1184,6 +1196,11 @@ struct CLICreateView: View {
                                     dismiss()
                                 } else {
                                     createdSession = created
+                                    DiagnosticsLog.shared.record("cli_create_ui_stage", fields: [
+                                        "stage": "conversation_state_assigned",
+                                        "instance": instance.id,
+                                        "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
+                                    ])
                                 }
                             }
                             busy = false

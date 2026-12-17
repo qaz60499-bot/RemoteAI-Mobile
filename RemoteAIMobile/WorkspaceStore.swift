@@ -3859,6 +3859,7 @@ final class WorkspaceStore: ObservableObject {
     ) async -> SessionDescriptor? {
         guard creatingSessions.insert(instance.id).inserted else { return nil }
         defer { creatingSessions.remove(instance.id) }
+        let createStartedAt = Date()
         if instance.isManagedCLI && instance.runtimeId != runtime.id {
             errors[instance.id] = "会话类型与所选终端不匹配，请重新选择。"
             return nil
@@ -3958,10 +3959,27 @@ final class WorkspaceStore: ObservableObject {
             } else {
                 commandId = await pendingOperationCommandId(key: operationKey, machineId: activeMachineId)
             }
+            DiagnosticsLog.shared.record("cli_session_create_stage", fields: [
+                "stage": "command_id_ready",
+                "instance": instance.id,
+                "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
+            ])
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
-            if let created = try await activeTransport.createSession(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, payload: payload, commandId: commandId) {
+            let createResult = try await activeTransport.createSession(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, payload: payload, commandId: commandId)
+            DiagnosticsLog.shared.record("cli_session_create_stage", fields: [
+                "stage": "transport_returned",
+                "instance": instance.id,
+                "hasSession": String(createResult != nil),
+                "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
+            ])
+            if let created = createResult {
                 guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
                 await finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
+                DiagnosticsLog.shared.record("cli_session_create_stage", fields: [
+                    "stage": "pending_operation_finished",
+                    "instance": instance.id,
+                    "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
+                ])
                 sessionRevisions[instance.id, default: 0] &+= 1
                 if instance.isManagedCLI { cliDirectoryChanges[created.id] = Date() }
                 sessions.removeAll { $0.id == created.id }
@@ -3969,6 +3987,11 @@ final class WorkspaceStore: ObservableObject {
                 if instance.isManagedCLI { focusCLISession(created.id) }
                 errors[instance.id] = nil
                 await persistMetadata()
+                DiagnosticsLog.shared.record("cli_session_create_stage", fields: [
+                    "stage": "metadata_persisted",
+                    "instance": instance.id,
+                    "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
+                ])
                 return created
             } else if activeTransport is MockTransport {
                 guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
@@ -3988,6 +4011,12 @@ final class WorkspaceStore: ObservableObject {
                 return nil
             }
         } catch {
+            DiagnosticsLog.shared.record("cli_session_create_stage", fields: [
+                "stage": "failed",
+                "instance": instance.id,
+                "errorType": String(describing: type(of: error)),
+                "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
+            ])
             if generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended {
                 if instance.isManagedCLI, isUnknownDelivery(error) || error is CancellationError
                     || (error as? TransportError) == .offline || (error as? TransportError) == .malformedData {
