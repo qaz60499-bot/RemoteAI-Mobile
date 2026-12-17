@@ -69,6 +69,8 @@ def run_test(command, evidence):
                      "testNativeCLISendReplyAndReopenHistoryWithoutDuplicates",
                      "testNativeClaudeSendReplyAndReopenOriginalHistory",
                      "testCLICreateAndUpstreamButtonsOpenDistinctSheets",
+                     "testNewManagedCodexSessionFirstSendReopensWithoutDuplicates",
+                     "testNewManagedCloudCodeSessionFirstSendReopensWithoutDuplicates",
                      "testCLIChatLongHistoryKeepsComposerAndNavigationUsable")
         if any(part.endswith(cli_cases) for part in command):
             timeout = 600

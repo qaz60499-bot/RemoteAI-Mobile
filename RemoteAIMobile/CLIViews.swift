@@ -705,7 +705,15 @@ struct CLIRuntimeView: View {
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .create(let instance):
-                CLICreateView(runtime: runtime, instance: instance).environmentObject(store)
+                let environment = ProcessInfo.processInfo.environment
+                let initialTitle = environment["REMOTEAI_UI_TEST_MOCK"] == "1"
+                    ? environment["REMOTEAI_UI_CLI_NEW_SESSION_TITLE"]
+                    : nil
+                CLICreateView(
+                    runtime: runtime,
+                    instance: instance,
+                    initialTitle: initialTitle
+                ).environmentObject(store)
             case .manage(let instance):
                 NavigationView {
                     CLIUpstreamManagementView(runtime: runtime, instance: instance).environmentObject(store)

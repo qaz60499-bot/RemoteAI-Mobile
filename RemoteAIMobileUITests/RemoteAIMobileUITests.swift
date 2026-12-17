@@ -297,8 +297,10 @@ final class RemoteAIMobileUITests: XCTestCase {
     }
 
     private func verifyManagedCLINewConversation(runtimeName: String, desktopKind: String) throws {
+        let title = "RemoteAI new \(desktopKind) smoke"
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launchEnvironment["REMOTEAI_UI_CLI_NEW_SESSION_TITLE"] = title
         app.launch()
         openCLIWorkbench(app)
 
@@ -310,11 +312,10 @@ final class RemoteAIMobileUITests: XCTestCase {
         create.tap()
         XCTAssertTrue(app.navigationBars["新建 CLI 会话"].waitForExistence(timeout: 5))
 
-        let title = "RemoteAI new \(desktopKind) smoke"
         let titleField = app.textFields["会话名称"]
         XCTAssertTrue(titleField.waitForExistence(timeout: 5))
-        titleField.tap()
-        titleField.typeText(title)
+        expectation(for: NSPredicate(format: "value == %@", title), evaluatedWith: titleField)
+        waitForExpectations(timeout: 5)
 
         let upstreamPicker = app.descendants(matching: .any)["cli-upstream-picker"]
         XCTAssertTrue(upstreamPicker.waitForExistence(timeout: 10))
