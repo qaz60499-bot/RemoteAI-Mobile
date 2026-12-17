@@ -935,6 +935,7 @@ final class CLIMobileTests: XCTestCase {
         await store.suspend()
     }
 
+    @MainActor
     func testHomeRechecksLiveDirectoryForReactivatedHistoryAndWindowCount() async throws {
         let mock = MockTransport(historyCount: 0, cliMobile: true)
         let store = WorkspaceStore(transport: mock, cache: try SQLiteStore.inMemory())
@@ -2200,6 +2201,7 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertNil(draft.pendingSend)
     }
 
+    @MainActor
     func testCLIRefusesSendWhenPendingCommandCannotBeSaved() async throws {
         let transport = CLIReceiptTransport(status: "COMPLETED")
         let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
