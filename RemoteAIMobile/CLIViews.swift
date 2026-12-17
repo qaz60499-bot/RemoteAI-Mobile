@@ -1824,11 +1824,6 @@ enum CLIComposerPolicy {
     }
 }
 
-enum CLIComposerSendRoute: Equatable {
-    case currentSession(String)
-    case unavailable
-}
-
 struct CLIComposerInput: UIViewRepresentable {
     @Binding var text: String
     let submit: () -> Void
