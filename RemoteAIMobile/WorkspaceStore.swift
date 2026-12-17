@@ -203,6 +203,7 @@ final class WorkspaceStore: ObservableObject {
     private var runtimeRefreshes: [String: (id: UUID, task: Task<Bool, Never>)] = [:]
     private var cliWorkbenchRefreshTask: Task<Void, Never>?
     private var cliWorkbenchRequestID: UUID?
+    private(set) var cliWorkbenchRefreshRequested = false
     private var sessionRefreshes = Set<String>()
     private var pendingFullSessionRefreshes = Set<String>()
     private var sessionLoads = Set<String>()
@@ -2155,19 +2156,27 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func invalidateCLIWorkbench() {
+        let preservePendingRefresh = cliWorkbenchRefreshRequested && machine.state == .online && !isSuspended
         cliWorkbenchRefreshTask?.cancel()
         cliWorkbenchRefreshTask = nil
         cliWorkbenchRequestID = nil
+        cliWorkbenchRefreshRequested = preservePendingRefresh
         cliMissingDirectoryRows.removeAll()
         if cliWorkbenchInventory != .unverified { cliWorkbenchInventory = .unverified }
     }
 
     func refreshCLIWorkbench() async {
         guard machine.state == .online, !isSuspended else { return }
-        if let task = cliWorkbenchRefreshTask { await task.value; return }
+        if let task = cliWorkbenchRefreshTask {
+            cliWorkbenchRefreshRequested = true
+            await task.value
+            await awaitPendingCLIWorkbenchRefreshes()
+            return
+        }
         let targets = cliWorkbenchRuntimes
         // An empty cached runtime catalog during startup cannot prove there are no CLI windows.
         guard !targets.isEmpty || connectionPhase == .online else { return }
+        cliWorkbenchRefreshRequested = false
         let requestID = UUID()
         cliWorkbenchRequestID = requestID
         switch cliWorkbenchInventory {
@@ -2180,6 +2189,20 @@ final class WorkspaceStore: ObservableObject {
         }
         cliWorkbenchRefreshTask = task
         await task.value
+        await awaitPendingCLIWorkbenchRefreshes()
+    }
+
+    private func awaitPendingCLIWorkbenchRefreshes() async {
+        while machine.state == .online, !isSuspended {
+            if cliWorkbenchRefreshRequested {
+                cliWorkbenchRefreshRequested = false
+                await refreshCLIWorkbench()
+                return
+            }
+            guard let task = cliWorkbenchRefreshTask else { return }
+            await task.value
+        }
+        cliWorkbenchRefreshRequested = false
     }
 
     private func loadCLIWorkbench(runtimes: [RuntimeDescriptor], requestID: UUID) async {
@@ -3102,7 +3125,12 @@ final class WorkspaceStore: ObservableObject {
             before = cliHistoryBefore[sessionId] ?? firstVisible.cursor
         }
         do {
-            let previousMessageIDs = Set(messagesBySession[sessionId, default: []].map(\.id))
+            let previousMessageIDs: Set<String>
+            if isWebRemoteRead {
+                previousMessageIDs = Set(messagesBySession[sessionId, default: []].map(\.id))
+            } else {
+                previousMessageIDs = []
+            }
             let page: Page<ChatMessage>
             if machine.state == .online, let route = routeForSession(sessionId) {
                 page = try await transport.loadBefore(machineId: machine.id, runtimeId: route.runtimeId, instanceId: route.instanceId, sessionId: sessionId, before: before, limit: 40)
@@ -7539,12 +7567,54 @@ final class WorkspaceStore: ObservableObject {
                   let tool = raw as? [String: Any], let toolId = tool["id"] as? String else { continue }
             legacyIDs.insert("tool-\(sessionId)-\(toolId)")
         }
-        // Publish the replacement once, before yielding to cache writes. An
-        // unchanged tool page must not invalidate the whole conversation for
-        // every tool, nor briefly remove old rows before their replacements.
-        let visibleLegacyIDs = Set(messagesBySession[sessionId, default: []].map(\.id)).intersection(legacyIDs)
-        merge(incoming, into: sessionId, removing: visibleLegacyIDs)
+        let current = messagesBySession[sessionId, default: []]
+        var incomingByID: [String: ChatMessage] = [:]
+        for message in incoming where !(message.kind == .toolEvent
+            && message.toolName == "ChatGPT Web"
+            && isTransientWebProcessDetail(message.detail)) {
+            incomingByID[message.id] = message
+        }
+        let incomingIDs = Set(incomingByID.keys)
+        let visibleExisting = current.filter {
+            !legacyIDs.contains($0.id)
+                && !incomingIDs.contains($0.id)
+                && !($0.kind == .toolEvent
+                    && $0.toolName == "ChatGPT Web"
+                    && isTransientWebProcessDetail($0.detail))
+        }
+        let visibleIncoming = sortedMessages(Array(incomingByID.values))
+        let merged = mergeSortedMessages(visibleExisting, visibleIncoming)
+        if current != merged { messagesBySession[sessionId] = merged }
         for id in legacyIDs { try? await cache.deleteMessage(id: id) }
+    }
+
+    private func mergeSortedMessages(_ current: [ChatMessage], _ incoming: [ChatMessage]) -> [ChatMessage] {
+        var merged: [ChatMessage] = []
+        merged.reserveCapacity(current.count + incoming.count)
+        var currentIndex = 0
+        var incomingIndex = 0
+        while currentIndex < current.count && incomingIndex < incoming.count {
+            let currentMessage = current[currentIndex]
+            let incomingMessage = incoming[incomingIndex]
+            if currentMessage.createdAt == incomingMessage.createdAt {
+                if currentMessage.id < incomingMessage.id {
+                    merged.append(currentMessage)
+                    currentIndex += 1
+                } else {
+                    merged.append(incomingMessage)
+                    incomingIndex += 1
+                }
+            } else if currentMessage.createdAt < incomingMessage.createdAt {
+                merged.append(currentMessage)
+                currentIndex += 1
+            } else {
+                merged.append(incomingMessage)
+                incomingIndex += 1
+            }
+        }
+        merged.append(contentsOf: current[currentIndex...])
+        merged.append(contentsOf: incoming[incomingIndex...])
+        return merged
     }
 
     private func persistTranscriptMessages(_ messages: [ChatMessage], runtimeId: String? = nil) async {

@@ -65,6 +65,7 @@ def run_test(command, evidence):
         # the CLI case began. Keep assertion deadlines intact while allowing
         # these three CLI cases to cover startup plus their navigation steps.
         cli_cases = ("testHomeListsCurrentCLIsAndNeverAutoOpensRememberedChat",
+                     "testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation",
                      "testNativeCLISendReplyAndReopenHistoryWithoutDuplicates",
                      "testNativeClaudeSendReplyAndReopenOriginalHistory",
                      "testCLICreateAndUpstreamButtonsOpenDistinctSheets",

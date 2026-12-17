@@ -241,6 +241,29 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(groups.filter { $0.processId == nil }.count, 2)
     }
 
+    func testCLIWindowDetailResolvesMembershipByStableProcessIdentity() throws {
+        let startedAt = "2026-11-27T09:00:00Z"
+        func makeSession(_ id: String, started: String = "2026-11-27T09:00:00Z", scope: String) -> SessionDescriptor {
+            SessionDescriptor(id: id, instanceId: "codex", title: id, state: .idle, updatedAt: Date(), cliMetadata: [
+                "pid": .number(42), "processStartedAt": .string(started), "sessionScope": .string(scope)
+            ])
+        }
+        let metadata: (SessionDescriptor) -> [String: JSONValue] = { $0.cliMetadata ?? [:] }
+        let original = try XCTUnwrap(CLIWindowGroup.matching(id: "process:42:\(startedAt)",
+            in: [makeSession("current", scope: "current"), makeSession("related", scope: "related")], metadata: metadata))
+
+        let expanded = try XCTUnwrap(CLIWindowGroup.matching(id: original.id,
+            in: [makeSession("current", scope: "current"), makeSession("related", scope: "related"),
+                 makeSession("new-related", scope: "related")], metadata: metadata))
+        XCTAssertEqual(Set(expanded.sessions.map(\.id)), ["current", "related", "new-related"])
+
+        let reduced = try XCTUnwrap(CLIWindowGroup.matching(id: original.id,
+            in: [makeSession("current", scope: "current")], metadata: metadata))
+        XCTAssertEqual(reduced.sessions.map(\.id), ["current"])
+        XCTAssertNil(CLIWindowGroup.matching(id: original.id,
+            in: [makeSession("restarted", started: "2026-11-27T10:00:00Z", scope: "current")], metadata: metadata))
+    }
+
     @MainActor
     func testCLIHistoryLoadsBeyond100AndStopsAtServer500Boundary() async throws {
         let transport = DelayedCLIDirectoryTransport()
@@ -583,15 +606,157 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertNil(oversized)
     }
 
+    func testProjectPathValidationAcceptsWindowsAbsolutePathsAndRejectsRelativePaths() {
+        XCTAssertNil(CLIProjectPathValidator.errorMessage(for: ""))
+        XCTAssertNil(CLIProjectPathValidator.errorMessage(for: "  D:\\Projects\\RemoteAI  "))
+        XCTAssertNil(CLIProjectPathValidator.errorMessage(for: "\\\\server\\share\\RemoteAI"))
+        XCTAssertEqual(CLIProjectPathValidator.normalizedPath("  D:\\Projects\\RemoteAI  "), "D:\\Projects\\RemoteAI")
+        XCTAssertNotNil(CLIProjectPathValidator.errorMessage(for: "Projects\\RemoteAI"))
+        XCTAssertNotNil(CLIProjectPathValidator.errorMessage(for: "D:Projects\\RemoteAI"))
+        XCTAssertNotNil(CLIProjectPathValidator.errorMessage(for: "D:\\Projects\nRemoteAI"))
+        XCTAssertNotNil(CLIProjectPathValidator.errorMessage(for: "\nD:\\Projects\\RemoteAI"))
+        XCTAssertNotNil(CLIProjectPathValidator.errorMessage(for: "D:\\Projects\\RemoteAI\n"))
+    }
+
     func testDesktopCreationRejectsOtherRuntimeAndMismatchedStation() {
         var item = CLIUpstream(id: "test", label: "test", host: "mock.local", models: ["test"],
             defaultModel: "test", credentialAvailable: true, health: "healthy", source: "nativecloud",
             editable: false, removable: false, availabilityReason: nil, cliKind: "codex", desktopKind: "codex")
         XCTAssertTrue(item.supportsDesktopCreation(runtimeId: "runtime.codex"))
+        XCTAssertTrue(item.isSelectableForDesktopCreation(runtimeId: "runtime.codex"))
         XCTAssertFalse(item.supportsDesktopCreation(runtimeId: "runtime.cloudcode"))
+        item.enabled = false
+        XCTAssertFalse(item.isSelectableForDesktopCreation(runtimeId: "runtime.codex"))
+        item.enabled = true
+        let modelLessItem = CLIUpstream(id: "model-less", label: "model-less", host: "mock.local", models: [],
+            defaultModel: nil, credentialAvailable: true, health: "healthy", source: "nativecloud",
+            editable: false, removable: false, availabilityReason: nil, cliKind: "codex", desktopKind: "codex")
+        XCTAssertFalse(modelLessItem.isSelectableForDesktopCreation(runtimeId: "runtime.codex"))
         item.desktopKind = "cloudcode"
         XCTAssertFalse(item.supportsDesktopCreation(runtimeId: "runtime.codex"))
+        XCTAssertFalse(item.isSelectableForDesktopCreation(runtimeId: "runtime.codex"))
         XCTAssertFalse(item.supportsDesktopCreation(runtimeId: "runtime.cloudcode"))
+    }
+
+    func testCreateSelectionPreferenceRestoresKnownRouteWithoutGuessing() throws {
+        func makeUpstream(_ id: String, active: Bool, accounts: [CLIAccount]? = nil) -> CLIUpstream {
+            var item = CLIUpstream(id: id, label: id, host: "mock.local", models: ["model"],
+                defaultModel: "model", credentialAvailable: true, health: "healthy", source: "nativecloud",
+                editable: false, removable: false, availabilityReason: nil, cliKind: "codex", desktopKind: "codex")
+            item.inUseByActiveSession = active
+            item.accounts = accounts
+            return item
+        }
+
+        let activeUpstream = makeUpstream("active", active: true)
+        let inactiveUpstream = makeUpstream("inactive", active: false)
+        let activeDefault = CLICreateSelectionPreferences.resolve(
+            saved: nil, candidates: [inactiveUpstream, activeUpstream], runtimeId: "runtime.codex")
+        XCTAssertEqual(activeDefault?.upstreamId, "active")
+        XCTAssertEqual(activeDefault?.model, "model")
+
+        let secondActiveUpstream = makeUpstream("second-active", active: true)
+        XCTAssertNil(CLICreateSelectionPreferences.resolve(
+            saved: nil, candidates: [activeUpstream, secondActiveUpstream], runtimeId: "runtime.codex"))
+
+        let account = CLIAccount(slot: 2, fingerprint: "key-fingerprint", label: "Key 2", models: ["model"])
+        let rememberedUpstream = makeUpstream("remembered", active: false, accounts: [account])
+        let remembered = CLICreateSelectionPreference(
+            upstreamId: "remembered", model: "model", accountFingerprint: "key-fingerprint")
+        XCTAssertEqual(CLICreateSelectionPreferences.resolve(
+            saved: remembered, candidates: [activeUpstream, rememberedUpstream], runtimeId: "runtime.codex"), remembered)
+
+        let suiteName = "CLICreateSelectionPreferencesTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        CLICreateSelectionPreferences.save(remembered, runtimeId: "runtime.codex", instanceId: "codex.remoteai", defaults: defaults)
+        XCTAssertEqual(CLICreateSelectionPreferences.load(
+            runtimeId: "runtime.codex", instanceId: "codex.remoteai", defaults: defaults), remembered)
+        XCTAssertNil(CLICreateSelectionPreferences.load(
+            runtimeId: "runtime.codex", instanceId: "cloudcode.remoteai", defaults: defaults))
+    }
+
+    @MainActor
+    func testManagedCLICreateForwardsResolvedSelectionAndRemembersOnlyAfterSuccess() async throws {
+        let suiteName = "ManagedCLICreateFlowTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let runtimeId = "runtime.codex"
+        let instanceId = "codex.remoteai"
+        let previous = CLICreateSelectionPreference(
+            upstreamId: "removed-upstream", model: "old-model", accountFingerprint: nil)
+        CLICreateSelectionPreferences.save(previous, runtimeId: runtimeId, instanceId: instanceId, defaults: defaults)
+
+        let account = CLIAccount(slot: 2, fingerprint: "restored-key-fingerprint", label: "Key 2", models: ["model-a"])
+        var upstream = CLIUpstream(id: "active-upstream", label: "Active", host: "mock.local", models: ["model-a"],
+            defaultModel: "model-a", credentialAvailable: true, health: "healthy", source: "nativecloud",
+            editable: false, removable: false, availabilityReason: nil, cliKind: "codex", desktopKind: "codex")
+        upstream.inUseByActiveSession = true
+        upstream.accounts = [account]
+        let restored = try XCTUnwrap(CLICreateSelectionPreferences.resolve(
+            saved: CLICreateSelectionPreferences.load(runtimeId: runtimeId, instanceId: instanceId, defaults: defaults),
+            candidates: [upstream], runtimeId: runtimeId))
+        XCTAssertEqual(restored, CLICreateSelectionPreference(
+            upstreamId: "active-upstream", model: "model-a", accountFingerprint: account.fingerprint))
+        let selectedAccount = try XCTUnwrap(upstream.accounts?.first { $0.fingerprint == restored.accountFingerprint })
+        let selection = CLICreateSessionSelection(
+            upstreamId: restored.upstreamId, model: restored.model,
+            accountSlot: selectedAccount.slot, accountFingerprint: restored.accountFingerprint)
+
+        let transport = WorkbenchProbeTransport()
+        try await transport.connect()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: runtimeId, machineId: store.machine.id, kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: instanceId, runtimeId: runtimeId, name: "Codex", subtitle: nil,
+            config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+        let created = await CLICreateSessionFlow.createAndRemember(
+            selection: selection, runtimeId: runtimeId, instanceId: instanceId, defaults: defaults,
+            createSession: { request in
+                await store.createSessionWithResult(
+                    runtime: runtime, instance: instance, title: "Restored route", model: request.model,
+                    reasoningEffort: "high", codexProjectPath: "D:\\CLI-Test", upstreamId: request.upstreamId,
+                    cliPermissionMode: "desktop", cliAccountSlot: request.accountSlot,
+                    cliAccountFingerprint: request.accountFingerprint)
+            })
+
+        XCTAssertNotNil(created)
+        let commands = await transport.commands
+        let command = try XCTUnwrap(commands.first { $0.action == "createSession" })
+        XCTAssertEqual(command.payload["upstreamId"]?.stringValue, selection.upstreamId)
+        XCTAssertEqual(command.payload["model"]?.stringValue, selection.model)
+        XCTAssertEqual(command.payload["accountSlot"]?.intValue, 2)
+        XCTAssertEqual(command.payload["accountFingerprint"]?.stringValue, account.fingerprint)
+        XCTAssertEqual(CLICreateSelectionPreferences.load(
+            runtimeId: runtimeId, instanceId: instanceId, defaults: defaults), selection.preference)
+        await store.suspend()
+
+        let failedTransport = WorkbenchProbeTransport(scenario: .commandFailure)
+        try await failedTransport.connect()
+        let failedStore = WorkspaceStore(transport: failedTransport, cache: try SQLiteStore.inMemory())
+        failedStore.machine.state = .online
+        let failedRuntime = RuntimeDescriptor(id: runtimeId, machineId: failedStore.machine.id, kind: .codex, name: "Codex")
+        let failedInstance = InstanceDescriptor(id: instanceId, runtimeId: runtimeId, name: "Codex", subtitle: nil,
+            config: ["cliMobile": .bool(true), "projectPath": .string("D:\\CLI-Test")])
+        let failedSelection = CLICreateSessionSelection(
+            upstreamId: "not-created", model: "model-b", accountSlot: 1, accountFingerprint: "other-key-fingerprint")
+        let failed = await CLICreateSessionFlow.createAndRemember(
+            selection: failedSelection, runtimeId: runtimeId, instanceId: instanceId, defaults: defaults,
+            createSession: { request in
+                await failedStore.createSessionWithResult(
+                    runtime: failedRuntime, instance: failedInstance, title: "Should not persist", model: request.model,
+                    reasoningEffort: "high", codexProjectPath: "D:\\CLI-Test", upstreamId: request.upstreamId,
+                    cliPermissionMode: "desktop", cliAccountSlot: request.accountSlot,
+                    cliAccountFingerprint: request.accountFingerprint)
+            })
+
+        XCTAssertNil(failed)
+        XCTAssertEqual(CLICreateSelectionPreferences.load(
+            runtimeId: runtimeId, instanceId: instanceId, defaults: defaults), selection.preference)
+        let failedCommands = await failedTransport.commands
+        XCTAssertEqual(failedCommands.filter { $0.action == "createSession" }.count, 1)
+        await failedStore.suspend()
     }
 
     func testLiveDirectoryCollectsWindowAfterFiftySubtasksWithoutLoadingHistory() async throws {
@@ -653,6 +818,123 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testOverlappingHomeRefreshRepeatsDirectoryReadAfterFirstSnapshot() async throws {
+        let transport = DelayedCLIDirectoryTransport(directoryInstanceId: "codex.remoteai")
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        try await transport.connect()
+        store.machine.state = .online
+        store.runtimes = [RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")]
+        await transport.pauseNextList()
+
+        let firstRefresh = Task { @MainActor in await store.refreshCLIWorkbench() }
+        for _ in 0..<100 {
+            if await transport.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let firstRequestPaused = await transport.paused
+        XCTAssertTrue(firstRequestPaused, "The first live directory read must be in flight")
+
+        let secondRefresh = Task { @MainActor in await store.refreshCLIWorkbench() }
+        for _ in 0..<100 {
+            if store.cliWorkbenchRefreshRequested { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(store.cliWorkbenchRefreshRequested, "The overlapping refresh must be queued before releasing the first read")
+        await transport.setHistoryCount(2)
+        await transport.releaseList()
+        await firstRefresh.value
+        await secondRefresh.value
+
+        let listCount = await transport.listCount
+        let completedCountsAtStart = await transport.listRequestCompletionCounts
+        XCTAssertEqual(listCount, 2)
+        XCTAssertEqual(completedCountsAtStart, [0, 1], "The second directory read must start after the first completes")
+        if case let .verified(inventory) = store.cliWorkbenchInventory {
+            XCTAssertEqual(inventory["codex.remoteai"], Set(["history-0", "history-1"]))
+        } else {
+            XCTFail("The final live directory snapshot must be verified")
+        }
+        await store.suspend()
+    }
+
+    @MainActor
+    func testQueuedHomeRefreshSurvivesOnlineWorkbenchInvalidation() async throws {
+        let transport = DelayedCLIDirectoryTransport(directoryInstanceId: "codex.remoteai")
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        try await transport.connect()
+        store.machine.state = .online
+        store.runtimes = [RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")]
+        await transport.pauseNextList()
+
+        let firstRefresh = Task { @MainActor in await store.refreshCLIWorkbench() }
+        for _ in 0..<100 {
+            if await transport.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let firstRequestPaused = await transport.paused
+        XCTAssertTrue(firstRequestPaused, "The first live directory read must be in flight")
+
+        let secondRefresh = Task { @MainActor in await store.refreshCLIWorkbench() }
+        for _ in 0..<100 {
+            if store.cliWorkbenchRefreshRequested { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(store.cliWorkbenchRefreshRequested, "The second refresh must be queued before invalidation")
+
+        await transport.setHistoryCount(2)
+        store.machine = MachineMetadata(id: "replacement-machine", name: "Replacement", state: .online)
+        store.runtimes = [RuntimeDescriptor(id: "runtime.codex", machineId: "replacement-machine", kind: .codex, name: "Codex")]
+        XCTAssertTrue(store.cliWorkbenchRefreshRequested, "Online invalidation must preserve the queued refresh")
+        await transport.releaseList()
+        await firstRefresh.value
+        await secondRefresh.value
+
+        let listCount = await transport.listCount
+        XCTAssertEqual(listCount, 2)
+        if case let .verified(inventory) = store.cliWorkbenchInventory {
+            XCTAssertEqual(inventory["codex.remoteai"], Set(["history-0", "history-1"]))
+        } else {
+            XCTFail("The post-invalidation directory snapshot must be verified")
+        }
+        await store.suspend()
+    }
+
+    @MainActor
+    func testQueuedHomeRefreshIsDiscardedWhenWorkbenchGoesOffline() async throws {
+        let transport = DelayedCLIDirectoryTransport(directoryInstanceId: "codex.remoteai")
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        try await transport.connect()
+        store.machine.state = .online
+        store.runtimes = [RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")]
+        await transport.pauseNextList()
+
+        let firstRefresh = Task { @MainActor in await store.refreshCLIWorkbench() }
+        for _ in 0..<100 {
+            if await transport.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let firstRequestPaused = await transport.paused
+        XCTAssertTrue(firstRequestPaused, "The first live directory read must be in flight")
+
+        let secondRefresh = Task { @MainActor in await store.refreshCLIWorkbench() }
+        for _ in 0..<100 {
+            if store.cliWorkbenchRefreshRequested { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(store.cliWorkbenchRefreshRequested, "The second refresh must be queued before disconnect")
+
+        store.machine.state = .offline
+        XCTAssertFalse(store.cliWorkbenchRefreshRequested, "Going offline must discard the queued refresh")
+        await transport.releaseList()
+        await firstRefresh.value
+        await secondRefresh.value
+
+        let listCount = await transport.listCount
+        XCTAssertEqual(listCount, 1, "An offline workbench must not issue another directory read")
+        XCTAssertFalse(store.cliWorkbenchRefreshRequested)
+        await store.suspend()
+    }
+
     func testHomeRechecksLiveDirectoryForReactivatedHistoryAndWindowCount() async throws {
         let mock = MockTransport(historyCount: 0, cliMobile: true)
         let store = WorkspaceStore(transport: mock, cache: try SQLiteStore.inMemory())
@@ -1649,16 +1931,22 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(actions.last, "getCommandOutcome")
     }
 
-    func testCLIComposerKeepsManagedFallbackAvailableAndDisablesOnlyUnavailableOrEmptySubmission() {
+    func testCLIComposerSubmissionRequiresOnlineNonemptyInputAndNoUnresolvedReceipt() {
         for state in ["initializing", "running", "calling_tool", "waiting_approval", "waiting_user"] {
             XCTAssertTrue(CLIComposerPolicy.isActive(state))
             XCTAssertTrue(CLIComposerPolicy.canSubmit("instruction", online: true, busy: false))
         }
         XCTAssertFalse(CLIComposerPolicy.isActive("recovery_pending"))
-        XCTAssertTrue(CLIComposerPolicy.canSubmit("instruction", online: true, busy: false), "Fallback managed-session route keeps unsupported original sessions sendable")
+        XCTAssertTrue(CLIComposerPolicy.canSubmit("instruction", online: true, busy: false))
         XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", online: false, busy: false))
         XCTAssertFalse(CLIComposerPolicy.canSubmit("instruction", online: true, busy: true))
         XCTAssertFalse(CLIComposerPolicy.canSubmit(" \n", online: true, busy: false))
+    }
+
+    func testCLIComposerSendRouteUsesSelectedSessionAndNeverFallsBackToAnotherSession() {
+        XCTAssertEqual(CLIComposerPolicy.sendRoute(sessionId: "selected-session", isSendable: true),
+                       .currentSession("selected-session"))
+        XCTAssertEqual(CLIComposerPolicy.sendRoute(sessionId: "selected-session", isSendable: false), .unavailable)
     }
 
     @MainActor
@@ -1899,6 +2187,19 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testUnavailableConversationSendKeepsTextAndAttachmentsInDraft() {
+        let attachment = PendingAttachment(name: "note.txt", contentType: "text/plain", data: Data([1, 2, 3]))
+        let draft = CLIComposerDraft()
+        draft.text = "保留在当前对话"
+        draft.attachments = [attachment]
+        draft.pendingSend = draft.nextAttempt()
+
+        XCTAssertFalse(draft.finish(accepted: false, state: nil))
+        XCTAssertEqual(draft.text, "保留在当前对话")
+        XCTAssertEqual(draft.attachments, [attachment])
+        XCTAssertNil(draft.pendingSend)
+    }
+
     func testCLIRefusesSendWhenPendingCommandCannotBeSaved() async throws {
         let transport = CLIReceiptTransport(status: "COMPLETED")
         let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
@@ -2227,6 +2528,12 @@ final class CLIMobileTests: XCTestCase {
         try await cache.put([record], key: "cli.errors.s-err")
         await store.loadSession("s-err")
         XCTAssertEqual(store.cliErrorHistoryBySession["s-err"]?.count, 1)
+        let unstamped = ["code": JSONValue.string("PROVIDER_TIMEOUT"), "message": JSONValue.string("provider timed out")]
+        let first = CLIErrorRecord.fromJSON(unstamped, fallbackSessionId: "s-err")
+        let second = CLIErrorRecord.fromJSON(unstamped, fallbackSessionId: "s-err")
+        XCTAssertEqual(first.id, second.id)
+        XCTAssertNil(first.at)
+        XCTAssertEqual(first.source, "model-api")
     }
 }
 
@@ -2609,6 +2916,7 @@ private actor DelayedCLIDirectoryTransport: Transport {
     private(set) var paused = false
     private(set) var listCount = 0
     private(set) var completedListCount = 0
+    private(set) var listRequestCompletionCounts: [Int] = []
     private(set) var listRequestModes: [Bool] = []
     private(set) var listRequestLimits: [Int] = []
     private(set) var listRequestCursors: [String?] = []
@@ -2625,6 +2933,7 @@ private actor DelayedCLIDirectoryTransport: Transport {
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
         if command.action == "listSessions", command.instanceId == directoryInstanceId {
             listCount += 1
+            listRequestCompletionCounts.append(completedListCount)
             listRequestModes.append(command.payload["liveOnly"]?.boolValue ?? false)
             listRequestLimits.append(Int(command.payload["limit"]?.intValue ?? 100))
             listRequestCursors.append(command.payload["liveAfter"]?.stringValue)

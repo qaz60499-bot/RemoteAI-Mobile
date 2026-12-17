@@ -72,6 +72,10 @@ struct CLIUpstream: Codable, Identifiable, Hashable {
         guard let cliKind, source == "nativecloud", desktopKind == cliKind else { return false }
         return runtimeId == "runtime.\(cliKind)"
     }
+
+    func isSelectableForDesktopCreation(runtimeId: String) -> Bool {
+        credentialAvailable && isEnabled && !models.isEmpty && supportsDesktopCreation(runtimeId: runtimeId)
+    }
 }
 
 extension InstanceDescriptor {
@@ -79,6 +83,132 @@ extension InstanceDescriptor {
     var cliRecentDirectories: [String] { (try? config["recentDirectories"]?.decode([String].self)) ?? [] }
     var cliUpstreamRevision: Int { config["upstreamCatalogRevision"]?.intValue.map(Int.init) ?? 0 }
     var isManagedCLI: Bool { id == "cloudcode.remoteai" || id == "codex.remoteai" }
+}
+
+enum CLIProjectPathValidator {
+    static func normalizedPath(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func errorMessage(for value: String) -> String? {
+        guard !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return "路径不能包含换行或控制字符。"
+        }
+        let path = normalizedPath(value)
+        guard !path.isEmpty else { return nil }
+        let characters = Array(path)
+        let firstScalar = path.unicodeScalars.first?.value ?? 0
+        let isDriveLetter = (65...90).contains(firstScalar) || (97...122).contains(firstScalar)
+        let hasDriveRoot = characters.count >= 3
+            && isDriveLetter
+            && characters[1] == ":"
+            && (characters[2] == "\\" || characters[2] == "/")
+        let isNetworkPath = (path.hasPrefix("\\\\") || path.hasPrefix("//"))
+            && path.split(whereSeparator: { $0 == "\\" || $0 == "/" }).count >= 2
+        guard hasDriveRoot || isNetworkPath else {
+            return "请输入 Windows 绝对路径，例如 D:\\Projects 或 \\\\server\\share\\project。"
+        }
+        return nil
+    }
+}
+
+struct CLICreateSelectionPreference: Codable, Equatable {
+    let upstreamId: String
+    let model: String
+    let accountFingerprint: String?
+}
+
+enum CLICreateSelectionPreferences {
+    static func load(runtimeId: String, instanceId: String, defaults: UserDefaults = .standard) -> CLICreateSelectionPreference? {
+        guard let data = defaults.data(forKey: storageKey(runtimeId: runtimeId, instanceId: instanceId)) else { return nil }
+        return try? JSONDecoder().decode(CLICreateSelectionPreference.self, from: data)
+    }
+
+    static func save(
+        _ preference: CLICreateSelectionPreference,
+        runtimeId: String,
+        instanceId: String,
+        defaults: UserDefaults = .standard
+    ) {
+        guard let data = try? JSONEncoder().encode(preference) else { return }
+        defaults.set(data, forKey: storageKey(runtimeId: runtimeId, instanceId: instanceId))
+    }
+
+    static func resolve(
+        saved: CLICreateSelectionPreference?,
+        candidates: [CLIUpstream],
+        runtimeId: String
+    ) -> CLICreateSelectionPreference? {
+        let selectable = candidates.filter { $0.isSelectableForDesktopCreation(runtimeId: runtimeId) }
+        if let saved, let upstream = selectable.first(where: { $0.id == saved.upstreamId }),
+           let restored = makePreference(for: upstream, model: saved.model, accountFingerprint: saved.accountFingerprint) {
+            return restored
+        }
+        let active = selectable.filter { $0.inUseByActiveSession == true }
+        guard active.count == 1, let upstream = active.first else { return nil }
+        return makePreference(for: upstream, model: nil, accountFingerprint: nil)
+    }
+
+    private static func storageKey(runtimeId: String, instanceId: String) -> String {
+        "cli-create-selection.\(runtimeId).\(instanceId)"
+    }
+
+    private static func makePreference(
+        for upstream: CLIUpstream,
+        model preferredModel: String?,
+        accountFingerprint preferredAccountFingerprint: String?
+    ) -> CLICreateSelectionPreference? {
+        let model = preferredModel.flatMap { upstream.models.contains($0) ? $0 : nil }
+            ?? upstream.defaultModel.flatMap { upstream.models.contains($0) ? $0 : nil }
+            ?? upstream.models.first
+        guard let model else { return nil }
+        let eligibleAccounts = upstream.accounts?.filter { $0.models.contains(model) } ?? []
+        let preferredAccount = preferredAccountFingerprint.flatMap { fingerprint in
+            eligibleAccounts.first { $0.fingerprint == fingerprint }?.fingerprint
+        }
+        let accountFingerprint = preferredAccount
+            ?? (eligibleAccounts.count == 1 ? eligibleAccounts[0].fingerprint : nil)
+        return CLICreateSelectionPreference(
+            upstreamId: upstream.id,
+            model: model,
+            accountFingerprint: accountFingerprint
+        )
+    }
+}
+
+struct CLICreateSessionSelection: Equatable {
+    let upstreamId: String
+    let model: String
+    let accountSlot: Int?
+    let accountFingerprint: String?
+
+    var preference: CLICreateSelectionPreference {
+        CLICreateSelectionPreference(
+            upstreamId: upstreamId,
+            model: model,
+            accountFingerprint: accountFingerprint
+        )
+    }
+}
+
+enum CLICreateSessionFlow {
+    @MainActor
+    static func createAndRemember(
+        selection: CLICreateSessionSelection,
+        runtimeId: String,
+        instanceId: String,
+        defaults: UserDefaults = .standard,
+        createSession: @MainActor (CLICreateSessionSelection) async -> SessionDescriptor?
+    ) async -> SessionDescriptor? {
+        guard let created = await createSession(selection) else { return nil }
+        CLICreateSelectionPreferences.save(
+            selection.preference,
+            runtimeId: runtimeId,
+            instanceId: instanceId,
+            defaults: defaults
+        )
+        return created
+    }
 }
 
 struct CLIApproval: Decodable, Identifiable {
@@ -492,7 +622,7 @@ struct CLIRuntimeView: View {
             if !windowGroups.isEmpty {
                 Section("当前电脑 CLI · \(windowGroups.count) 个窗口") {
                     ForEach(windowGroups) { group in
-                        NavigationLink(destination: CLIWindowSessionsView(group: group)) {
+                        NavigationLink(destination: CLIWindowSessionsView(group: group, runtimeID: runtime.id)) {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text("\(runtime.kind.displayName) 窗口").font(.caption).foregroundColor(.secondary)
@@ -594,11 +724,51 @@ struct CLIRuntimeView: View {
 struct CLIWindowSessionsView: View {
     @EnvironmentObject var store: WorkspaceStore
     let group: CLIWindowGroup
+    let runtimeID: String?
+
+    init(group: CLIWindowGroup, runtimeID: String? = nil) {
+        self.group = group
+        self.runtimeID = runtimeID
+    }
+
+    private var hasVerifiedInventory: Bool {
+        guard store.machine.state == .online else { return false }
+        if case .verified = store.cliWorkbenchInventory { return true }
+        return false
+    }
+
+    private var refreshedGroup: CLIWindowGroup? {
+        guard hasVerifiedInventory, case let .verified(confirmed) = store.cliWorkbenchInventory else { return nil }
+        let instancesByID = Dictionary(uniqueKeysWithValues: store.instances.map { ($0.id, $0) })
+        let processCounts = Dictionary(store.instances.compactMap { instance in
+            instance.config["activeProcessCount"]?.intValue.map { (instance.id, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        let metadata: (SessionDescriptor) -> [String: JSONValue] = { session in
+            CLISessionDirectory.latestMetadata(session.cliMetadata ?? [:], cached: store.cliStatus[session.id])
+        }
+        let currentSessions = store.sessions.filter { session in
+            guard let instance = instancesByID[session.instanceId],
+                  runtimeID == nil || instance.runtimeId == runtimeID,
+                  confirmed[instance.id]?.contains(session.id) == true else { return false }
+            let section = CLISessionDirectory.section(metadata(session),
+                activeProcessCount: processCounts[instance.id], managed: instance.isManagedCLI)
+            return section == .current || section == .related
+        }
+        return CLIWindowGroup.matching(id: group.id, in: currentSessions, metadata: metadata)
+    }
 
     var body: some View {
+        let displayedGroup = refreshedGroup
+        let displayedSessions = displayedGroup?.sessions ?? group.sessions
         List {
-            Section("此窗口的会话 · \(group.sessions.count)") {
-                ForEach(group.sessions) { session in
+            Section(displayedGroup == nil ? "最近确认的会话 · \(displayedSessions.count)" : "此窗口的会话 · \(displayedSessions.count)") {
+                if displayedGroup == nil {
+                    Text(hasVerifiedInventory
+                         ? "此窗口已不在当前在线列表，保留打开时确认的会话以便查看历史。"
+                         : "当前状态暂不可验证，保留打开时确认的会话。")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                ForEach(displayedSessions) { session in
                     if let instance = store.instances.first(where: { $0.id == session.instanceId }),
                        let runtime = store.runtimes.first(where: { $0.id == instance.runtimeId }) {
                         NavigationLink(destination: CLIConversationView(runtime: runtime, instance: instance, session: session)) {
@@ -706,9 +876,15 @@ private struct CLIUpstreamPicker: View {
     @Binding var account: CLIAccount?
     var desktopCreation = false
     @State private var catalog: [CLIUpstream] = []
+    @State private var rawCatalog: [CLIUpstream] = []
     @State private var loading = true
     @State private var errorMessage: String?
-    private var selected: CLIUpstream? { catalog.first { $0.id == upstreamId && $0.credentialAvailable } }
+    private var selectableUpstreams: [CLIUpstream] {
+        desktopCreation
+            ? catalog.filter { $0.isSelectableForDesktopCreation(runtimeId: runtime.id) }
+            : catalog.filter(\.credentialAvailable)
+    }
+    private var selected: CLIUpstream? { selectableUpstreams.first { $0.id == upstreamId } }
     private var revision: Int {
         store.instances.first(where: { $0.id == instance.id })?.cliUpstreamRevision ?? instance.cliUpstreamRevision
     }
@@ -725,7 +901,7 @@ private struct CLIUpstreamPicker: View {
                 validate()
             })) {
                 Text("请选择").tag("")
-            ForEach(catalog.filter(\.credentialAvailable)) {
+            ForEach(selectableUpstreams) {
                 Text("\($0.label) · \($0.host)").tag($0.id)
                     .accessibilityIdentifier("cli-upstream-option-\($0.id)")
             }
@@ -752,8 +928,8 @@ private struct CLIUpstreamPicker: View {
                     Text(detail).font(.caption2).foregroundColor(.secondary)
                 }
             }
-            if !loading && errorMessage == nil && !catalog.contains(where: \.credentialAvailable) {
-                Text(catalog.first?.availabilityReason ?? "没有可复用的模型配置，请在中转站管理中查看或添加。")
+            if !loading && errorMessage == nil && selectableUpstreams.isEmpty {
+                Text(noSelectableMessage)
                     .font(.caption).foregroundColor(.secondary)
             }
         }
@@ -770,20 +946,56 @@ private struct CLIUpstreamPicker: View {
     private func options(_ rows: [CLIUpstream]) -> [CLIUpstream] {
         desktopCreation ? rows.filter { $0.supportsDesktopCreation(runtimeId: runtime.id) } : rows
     }
+
+    private var noSelectableMessage: String {
+        guard desktopCreation else {
+            return rawCatalog.first?.availabilityReason ?? "没有可复用的模型配置，请在中转站管理中查看或添加。"
+        }
+        let compatible = rawCatalog.filter { $0.supportsDesktopCreation(runtimeId: runtime.id) }
+        if compatible.contains(where: { $0.credentialAvailable && !$0.isEnabled }) {
+            return "没有已启用的可复用中转站，请在中转站管理中启用或查看。"
+        }
+        if compatible.contains(where: { $0.credentialAvailable && $0.isEnabled && $0.models.isEmpty }) {
+            return "匹配当前 CLI 的中转站尚未提供可用模型，请在中转站管理中刷新模型。"
+        }
+        if rawCatalog.contains(where: \.credentialAvailable) {
+            return "没有匹配当前 CLI 的可复用中转站，请在中转站管理中查看或启用。"
+        }
+        return rawCatalog.first?.availabilityReason ?? "没有可复用的模型配置，请在中转站管理中查看或添加。"
+    }
+
     @MainActor private func load() async {
         let startedAt = Date()
         valid = false
         loading = true
         errorMessage = nil
         let latest = store.instances.first(where: { $0.id == instance.id }) ?? instance
-        catalog = options(latest.cliUpstreams)
+        rawCatalog = latest.cliUpstreams
+        catalog = options(rawCatalog)
         let cachedCount = catalog.count
         let outcome = await store.cliUpstreamAction(runtime: runtime, instance: latest, action: "listCLIUpstreams")
         guard !Task.isCancelled else { return }
         let value = outcome.result?.objectValue?["upstreams"] ?? outcome.result
         if outcome.succeeded, let rows = try? value?.decode([CLIUpstream].self) {
+            rawCatalog = rows
             catalog = options(rows)
-            if selected == nil {
+            if desktopCreation {
+                let saved = CLICreateSelectionPreferences.load(runtimeId: runtime.id, instanceId: instance.id)
+                if let restored = CLICreateSelectionPreferences.resolve(
+                    saved: saved, candidates: selectableUpstreams, runtimeId: runtime.id
+                ) {
+                    upstreamId = restored.upstreamId
+                    model = restored.model
+                    let restoredUpstream = selectableUpstreams.first { $0.id == restored.upstreamId }
+                    account = restored.accountFingerprint.flatMap { fingerprint in
+                        restoredUpstream?.accounts?.first { $0.fingerprint == fingerprint }
+                    }
+                } else {
+                    upstreamId = ""
+                    model = ""
+                    account = nil
+                }
+            } else if selected == nil {
                 upstreamId = ""
                 model = ""
             }
@@ -820,6 +1032,8 @@ struct CLICreateView: View {
     @State private var account: CLIAccount?
     @State private var reasoningEffort = "high"
     @State private var createdSession: SessionDescriptor?
+    private var normalizedProjectPath: String { CLIProjectPathValidator.normalizedPath(projectPath) }
+    private var projectPathError: String? { CLIProjectPathValidator.errorMessage(for: projectPath) }
     var body: some View {
         NavigationView {
             if let createdSession {
@@ -830,6 +1044,12 @@ struct CLICreateView: View {
                 Section("Windows 会话") {
                     TextField("会话名称", text: $title)
                     TextField("项目完整路径", text: $projectPath).autocapitalization(.none).disableAutocorrection(true)
+                    if let projectPathError {
+                        Text(projectPathError)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                            .accessibilityIdentifier("cli-project-path-error")
+                    }
                     if !instance.cliRecentDirectories.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -871,15 +1091,29 @@ struct CLICreateView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(busy ? "创建中…" : "创建") {
-                        guard !busy, selectionValid, store.machine.state == .online else { return }
+                        guard !busy, selectionValid, projectPathError == nil, store.machine.state == .online else { return }
+                        let selection = CLICreateSessionSelection(
+                            upstreamId: upstreamId,
+                            model: model,
+                            accountSlot: account?.slot,
+                            accountFingerprint: account?.fingerprint
+                        )
                         busy = true
                         creationStatus = "正在创建 Windows 会话…"
                         Task {
-                            if let created = await store.createSessionWithResult(
-                                runtime: runtime, instance: instance, title: title, model: model, reasoningEffort: reasoningEffort,
-                                codexProjectPath: projectPath, upstreamId: upstreamId,
-                                cliPermissionMode: "desktop",
-                                cliAccountSlot: account?.slot, cliAccountFingerprint: account?.fingerprint
+                            if let created = await CLICreateSessionFlow.createAndRemember(
+                                selection: selection,
+                                runtimeId: runtime.id,
+                                instanceId: instance.id,
+                                createSession: { request in
+                                    await store.createSessionWithResult(
+                                        runtime: runtime, instance: instance, title: title, model: request.model,
+                                        reasoningEffort: reasoningEffort, codexProjectPath: normalizedProjectPath,
+                                        upstreamId: request.upstreamId, cliPermissionMode: "desktop",
+                                        cliAccountSlot: request.accountSlot,
+                                        cliAccountFingerprint: request.accountFingerprint
+                                    )
+                                }
                             ) {
                                 if let continuation {
                                     let attempt = continuation.attempt
@@ -910,7 +1144,7 @@ struct CLICreateView: View {
                             }
                             busy = false
                         }
-                    }.disabled(busy || !selectionValid || store.machine.state != .online)
+                    }.disabled(busy || !selectionValid || projectPathError != nil || store.machine.state != .online)
                 }
             }
             .onAppear {
@@ -1590,6 +1824,11 @@ enum CLIComposerPolicy {
     }
 }
 
+enum CLIComposerSendRoute: Equatable {
+    case currentSession(String)
+    case unavailable
+}
+
 struct CLIComposerInput: UIViewRepresentable {
     @Binding var text: String
     let submit: () -> Void
@@ -1673,15 +1912,13 @@ struct CLIConversationView: View {
     let session: SessionDescriptor
     var sharedDraft: CLIComposerDraft? = nil
     @State private var search = ""
+    @State private var appliedSearch = ""
     @State private var confirmStop = false
     @State private var confirmRecovery = false
     @State private var approval: CLIApproval?
     @State private var busy = false
     @State private var localDraft = CLIComposerDraft()
     private var composerDraft: CLIComposerDraft { sharedDraft ?? localDraft }
-    @State private var pendingContinuation: CLIComposerAttempt?
-    @State private var continuationTarget: (session: SessionDescriptor, instance: InstanceDescriptor)?
-    @State private var openContinuation = false
     @State private var stopping = false
     @State private var recoveryBusy = false
     @State private var showProcessDetails = false
@@ -1689,10 +1926,10 @@ struct CLIConversationView: View {
     @State private var showSendRecords = false
     @State private var showComputerRecovery = false
     @State private var showNativeRecovery = false
-    @State private var showNewManaged = false
     @State private var showNextCall = false
     @State private var showTechnicalLogs = false
     @State private var showErrorSheet = false
+    @State private var showGlobalErrorSheet = false
     @State private var expandedToolGroups = Set<String>()
     @State private var approvalAnswers: [String: String] = [:]
     @State private var approvalBusyIds = Set<String>()
@@ -1707,9 +1944,6 @@ struct CLIConversationView: View {
     private var controllable: Bool { managedRuntime && snapshot["controlMode"]?.stringValue == "managed" }
     private var nativeSendable: Bool { CLIComposerPolicy.canSendNative(runtimeId: runtime.id, metadata: snapshot) }
     private var sendable: Bool { controllable || nativeSendable }
-    private var managedDestination: InstanceDescriptor? {
-        store.instances.first { $0.runtimeId == runtime.id && $0.isManagedCLI }
-    }
     private var cliState: String? { snapshot["cliState"]?.stringValue }
     private var active: Bool { CLIComposerPolicy.isActive(cliState) }
     private var online: Bool { store.machine.state == .online }
@@ -1760,9 +1994,6 @@ struct CLIConversationView: View {
             )
             merge(rec)
         }
-        for globalErr in store.globalTransportErrors {
-            if !rows.contains(where: { $0.id == globalErr.id }) { rows.append(globalErr) }
-        }
         return rows.sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
     }
     private var activeErrors: [CLIErrorRecord] {
@@ -1770,7 +2001,7 @@ struct CLIConversationView: View {
         return CLISessionDirectory.isInactiveFailure(metadata) ? [] : combinedErrors.filter { !$0.recovered }
     }
     private func makeDisplayWindow(from messages: [ChatMessage]) -> CLIConversationFormatter.TranscriptWindow {
-        if !search.isEmpty {
+        if !appliedSearch.isEmpty {
             return CLIConversationFormatter.TranscriptWindow(
                 rows: CLIConversationFormatter.transcriptRows(messages, includeTools: true),
                 hasMore: false
@@ -1795,7 +2026,7 @@ struct CLIConversationView: View {
         let sourceMessages = store.messagesBySession[session.id] ?? []
         let displayWindow = makeDisplayWindow(from: sourceMessages)
         let rows = rawMessages(from: displayWindow.rows)
-        let entries = CLIConversationFormatter.groupMessages(rows, search: search, showTechnicalLogs: showTechnicalLogs)
+        let entries = CLIConversationFormatter.groupMessages(rows, search: appliedSearch, showTechnicalLogs: showTechnicalLogs)
         let errorRecords = combinedErrors
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
@@ -1955,30 +2186,21 @@ struct CLIConversationView: View {
                 Text(CLIErrorRecord.redactSensitiveText(error)).font(.caption)
                     .foregroundColor(.red).lineLimit(2).padding(6)
             }
-            if !sendable && continuationTarget == nil && snapshot["controlMode"]?.stringValue != "native-starting" {
+            if !sendable && snapshot["controlMode"]?.stringValue != "native-starting" {
                 Text("此会话当前不可直接发送。普通发送会保留草稿，不会自动新建或切换会话。")
                     .font(.caption).foregroundColor(.secondary).padding(.horizontal)
-                    .accessibilityIdentifier("CLIManagedSendRouteNotice")
+                    .accessibilityIdentifier("CLIUnavailableSendRouteNotice")
             }
-            if !sendable && managedDestination == nil && continuationTarget == nil {
-                NavigationLink("前往会话列表创建托管会话", destination: CLIRuntimeView(runtime: runtime))
+            if !sendable && snapshot["controlMode"]?.stringValue != "native-starting" {
+                NavigationLink("选择电脑端对应的可发送会话", destination: CLIRuntimeView(runtime: runtime))
                     .font(.caption).padding(.horizontal)
             }
-            if let continuationTarget {
-                Button { openContinuation = true } label: {
-                    Label("打开续聊会话：\(continuationTarget.session.title)", systemImage: "arrow.right.circle")
-                        .lineLimit(1).frame(minHeight: 44)
-                }
-                .accessibilityIdentifier("CLIOpenContinuation")
-            } else {
-                CLIConversationComposer(runtime: runtime, instance: instance, session: session,
-                    active: active, online: online, stopping: stopping, deliveryUnknown: cliState == "delivery_unknown",
-                    queuedCount: queuedCount, sending: $busy, draft: composerDraft, restoreSavedDraft: sharedDraft == nil,
-                    sendInstruction: sendFromConversation)
-                    .id(session.id)
-            }
+            CLIConversationComposer(runtime: runtime, instance: instance, session: session,
+                active: active, online: online, stopping: stopping, deliveryUnknown: cliState == "delivery_unknown",
+                queuedCount: queuedCount, sending: $busy, draft: composerDraft, restoreSavedDraft: sharedDraft == nil,
+                sendInstruction: sendFromConversation)
+                .id(session.id)
         }
-        .background(continuationNavigation)
         .navigationTitle(session.title).navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "搜索当前输出")
         .toolbar {
@@ -1990,6 +2212,9 @@ struct CLIConversationView: View {
                     .accessibilityIdentifier("CLISendRecords")
                 if !errorRecords.isEmpty {
                     Button("错误记录（\(errorRecords.count)）") { showErrorSheet = true }
+                }
+                if !store.globalTransportErrors.isEmpty {
+                    Button("电脑连接错误（\(store.globalTransportErrors.count)）") { showGlobalErrorSheet = true }
                 }
                 Toggle("显示技术日志", isOn: $showTechnicalLogs)
                 NavigationLink("切换对话", destination: CLIRuntimeView(runtime: runtime))
@@ -2030,33 +2255,26 @@ struct CLIConversationView: View {
             CLINativeRecoveryView(runtime: runtime, instance: instance, session: session).environmentObject(store)
         }
         .sheet(isPresented: $showComputerRecovery) { ComputerRecoveryView(session: session).environmentObject(store) }
-        .sheet(isPresented: $showNewManaged, onDismiss: {
-            pendingContinuation = nil
-            if continuationTarget != nil { openContinuation = true }
-        }) {
-            if let managedDestination, let pendingContinuation {
-                CLICreateView(runtime: runtime, instance: managedDestination,
-                    initialTitle: "继续 · \(session.title)",
-                    initialProjectPath: session.workingDirectory,
-                    continuation: (attempt: pendingContinuation, onCreated: { created, accepted in
-                        composerDraft.pendingSend = pendingContinuation
-                        composerDraft.finish(accepted: accepted, state: store.commandStates[pendingContinuation.id])
-                        continuationTarget = (created, managedDestination)
-                    })).environmentObject(store)
-            } else {
-                CLIRuntimeView(runtime: runtime).environmentObject(store)
-            }
-        }
         .sheet(isPresented: $showNextCall) { CLINextCallView(runtime: runtime, instance: instance, session: session).environmentObject(store) }
         .sheet(isPresented: $showConversationDetails) { conversationDetails }
         .sheet(isPresented: $showSendRecords) {
             CLISendRecordsView(sessionId: session.id).environmentObject(store)
         }
         .sheet(isPresented: $showErrorSheet) { CLIErrorHistorySheet(sessionTitle: snapshot["sessionTitle"]?.stringValue ?? session.title, errors: combinedErrors) }
+        .sheet(isPresented: $showGlobalErrorSheet) { CLIErrorHistorySheet(sessionTitle: "电脑连接", errors: store.globalTransportErrors) }
         .alert("允许当前会话执行这次工具调用？", isPresented: Binding(get: { approval != nil }, set: { if !$0 { approval = nil } })) {
             Button("取消", role: .cancel) { approval = nil }
             Button("允许一次") { if let item = approval { Task { await respond(item, decision: "allow") } }; approval = nil }
         } message: { Text(approval?.summary ?? "") }
+        .task(id: search) {
+            if search.isEmpty {
+                appliedSearch = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            appliedSearch = search
+        }
         .onAppear {
             visible = true
             store.focusCLISession(session.id)
@@ -2089,16 +2307,6 @@ struct CLIConversationView: View {
                     lastRequestedAt = Date()
                 }
             }
-        }
-    }
-    @ViewBuilder
-    private var continuationNavigation: some View {
-        if let continuationTarget {
-            NavigationLink(
-                destination: CLIConversationView(runtime: runtime, instance: continuationTarget.instance,
-                    session: continuationTarget.session, sharedDraft: composerDraft).environmentObject(store),
-                isActive: $openContinuation
-            ) { EmptyView() }.hidden()
         }
     }
     private func sendFromConversation(_ text: String, attachments: [PendingAttachment], commandId: UUID) async -> Bool {

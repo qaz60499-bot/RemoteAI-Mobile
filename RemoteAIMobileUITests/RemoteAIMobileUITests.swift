@@ -125,6 +125,45 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.buttons["cli-workbench-runtime.cloudcode"].exists)
     }
 
+    func testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation() throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launch()
+        openCLIWorkbench(app)
+
+        let cloudCode = app.buttons["cli-workbench-runtime.cloudcode"]
+        XCTAssertTrue(cloudCode.waitForExistence(timeout: 5))
+        cloudCode.tap()
+        let loadHistory = app.buttons["cli-load-history"]
+        XCTAssertTrue(loadHistory.waitForExistence(timeout: 5))
+        loadHistory.tap()
+
+        let historicalSession = app.buttons.containing(.staticText, identifier: "历史任务 0").firstMatch
+        XCTAssertTrue(historicalSession.waitForExistence(timeout: 10))
+        historicalSession.tap()
+        XCTAssertTrue(app.staticTexts["CLIUnavailableSendRouteNotice"].waitForExistence(timeout: 5))
+
+        let composer = app.textViews["CLIMessageComposer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap()
+        composer.typeText("keep this draft in the selected history conversation")
+        expectation(for: NSPredicate { _, _ in
+            composer.value as? String == "keep this draft in the selected history conversation"
+        }, evaluatedWith: nil)
+        waitForExpectations(timeout: 10)
+
+        let send = app.buttons["CLISendInstruction"]
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+
+        let unavailableMessage = app.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS %@", "不会自动新建或切换会话"
+        )).firstMatch
+        XCTAssertTrue(unavailableMessage.waitForExistence(timeout: 10))
+        XCTAssertEqual(composer.value as? String, "keep this draft in the selected history conversation")
+        XCTAssertFalse(app.navigationBars["新建 CLI 会话"].exists)
+    }
+
     func testCLIChatLongHistoryKeepsComposerAndNavigationUsable() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"

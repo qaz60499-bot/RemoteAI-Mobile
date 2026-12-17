@@ -242,8 +242,12 @@ jobs:
           set -euo pipefail
           xcodebuild test -project RemoteAIMobile.xcodeproj -scheme RemoteAIMobile -configuration Debug -destination 'platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}' \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCreateSessionRetainsConfirmedResponseAcrossOfflineTransition \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCreateSelectionPreferenceRestoresKnownRouteWithoutGuessing \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testManagedCLICreateForwardsResolvedSelectionAndRemembersOnlyAfterSuccess \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testProjectPathValidationAcceptsWindowsAbsolutePathsAndRejectsRelativePaths \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testDesktopCreationRejectsOtherRuntimeAndMismatchedStation \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 1 test, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 5 tests?, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'
@@ -279,6 +283,7 @@ jobs:
           elif [[ '${{ inputs.gate }}' == 'cli-new-session' ]]; then
             python3 scripts/run_candidate_ui_tests.py \
               --udid '${{ steps.simulator.outputs.udid }}' \
+              --only testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation \
               --only testNewManagedCodexSessionFirstSendReopensWithoutDuplicates \
               --only testNewManagedCloudCodeSessionFirstSendReopensWithoutDuplicates \
               | tee build/ui-tests.log
@@ -445,7 +450,7 @@ jobs:
             echo '- External Live iOS Relay pairing smoke: intentionally excluded from this workflow'
             if [[ '${{ inputs.gate }}' == 'cli-new-session' ]]; then
               echo '- Focused managed CLI create/offline-response regression: PASS'
-              echo '- Focused managed CLI UI: PASS (Codex and Cloud Code new-session first send, reopen, and no duplicates)'
+              echo '- Focused managed CLI UI: PASS (unavailable history retains the draft; Codex and Cloud Code new sessions reopen without duplicates)'
               echo '- General unit, streaming cadence, and full-history UI suites: not run in this focused gate'
             elif [[ '${{ inputs.gate }}' == 'cli-package' ]]; then
               echo '- CLI unit regression: PASS'

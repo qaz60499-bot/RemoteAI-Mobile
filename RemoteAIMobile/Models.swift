@@ -933,9 +933,9 @@ struct CLIErrorRecord: Codable, Identifiable, Hashable {
     static func fromJSON(_ object: [String: JSONValue], fallbackSessionId: String?, fallbackModel: String? = nil, fallbackHost: String? = nil, fallbackLabel: String? = nil) -> CLIErrorRecord {
         let code = object["code"]?.stringValue ?? "PROVIDER_ERROR"
         let msg = object["message"]?.stringValue ?? "未知错误"
-        let atStr = object["at"]?.stringValue ?? Date().formatted(.iso8601)
+        let atStr = object["at"]?.stringValue ?? "未知时间"
         let parsedDate = RemoteAIDate.parse(atStr)
-        let source = object["source"]?.stringValue ?? (code.hasPrefix("HTTP_") ? "model-api" : (code.hasPrefix("AGENT_") ? "windows-agent" : "cli"))
+        let source = object["source"]?.stringValue ?? (code.hasPrefix("HTTP_") || code.hasPrefix("PROVIDER_") ? "model-api" : (code.hasPrefix("AGENT_") ? "windows-agent" : "cli"))
         let retrySec = object["retryAfterSeconds"]?.intValue.map { Int($0) }
         var record = make(
             code: code,

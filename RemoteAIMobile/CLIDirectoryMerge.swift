@@ -105,4 +105,9 @@ struct CLIWindowGroup: Identifiable {
             $0.latestActivity == $1.latestActivity ? $0.id < $1.id : $0.latestActivity > $1.latestActivity
         }
     }
+
+    static func matching(id: String, in sessions: [SessionDescriptor],
+                         metadata: (SessionDescriptor) -> [String: JSONValue]) -> CLIWindowGroup? {
+        make(sessions, metadata: metadata).first { $0.id == id }
+    }
 }
