@@ -346,7 +346,8 @@ extension Transport {
 
     // Resolve the durable receipt before a CLI send retry. A missing receipt may
     // be submitted once with its original identity; pending/unknown is read-only.
-    func reconcileCLISend(_ command: RemoteCommand, allowSubmissionIfMissing: Bool = true) async throws -> CommandState {
+    func reconcileCLISend(_ command: RemoteCommand, allowSubmissionIfMissing: Bool = true,
+                          submissionStillCurrent: @MainActor () -> Bool = { true }) async throws -> CommandState {
         let query = RemoteCommand.make(machineId: command.machineId, runtimeId: command.runtimeId,
             instanceId: command.instanceId, sessionId: command.sessionId, action: "getCommandOutcome",
             payload: ["targetCommandId": .string(command.commandId.uuidString)])
@@ -359,7 +360,10 @@ extension Transport {
         guard let result = response.result?.objectValue, let status = result["status"]?.stringValue else {
             throw TransportError.remote("CLI_RECEIPT_UNKNOWN", "Windows 未返回可核对的发送回执")
         }
-        if status == "NOT_FOUND" { return allowSubmissionIfMissing ? try await send(command) : .unknown }
+        if status == "NOT_FOUND" {
+            guard allowSubmissionIfMissing, !Task.isCancelled, await submissionStillCurrent() else { return .unknown }
+            return try await send(command)
+        }
         if ["RUNNING", "UNKNOWN", "UNKNOWN_DELIVERY"].contains(status) { return .unknown }
         guard ["COMPLETED", "FAILED"].contains(status),
               let outcome = try? result["outcome"]?.decode(CommandResponseEnvelope.self),
@@ -410,10 +414,33 @@ extension Transport {
 
     func listSessions(machineId: String, runtimeId: String, instanceId: String, limit: Int? = nil, liveOnly: Bool = false) async throws -> [SessionDescriptor] {
         var payload: [String: JSONValue] = limit.map { ["limit": .number(Double($0))] } ?? [:]
-        if liveOnly { payload["liveOnly"] = .bool(true) }
-        let command = RemoteCommand.make(machineId: machineId, runtimeId: runtimeId, instanceId: instanceId, action: "listSessions", payload: payload)
-        let response = try await requireSuccess(execute(command))
-        return try response.decode([ServerSession].self).map(\.descriptor)
+        if liveOnly {
+            payload["liveOnly"] = .bool(true)
+            payload["limit"] = .number(50)
+            payload["liveAfter"] = .string("")
+        }
+        var result: [SessionDescriptor] = []
+        var seen = Set<String>()
+        while true {
+            try Task.checkCancellation()
+            let command = RemoteCommand.make(machineId: machineId, runtimeId: runtimeId, instanceId: instanceId, action: "listSessions", payload: payload)
+            let response = try await requireSuccess(execute(command))
+            let page = try response.decode([ServerSession].self)
+            guard liveOnly, let last = page.last else { return result + page.map(\.descriptor) }
+            if last.liveNext == nil, page.count == 50, payload["liveAfter"]?.stringValue == "" {
+                payload.removeValue(forKey: "liveAfter")
+                payload["limit"] = .number(100)
+                continue
+            }
+            for row in page {
+                guard row.instanceId == instanceId, row.runtimeId == runtimeId,
+                      seen.insert(row.sessionId).inserted else { throw TransportError.malformedData }
+                result.append(row.descriptor)
+            }
+            guard let next = last.liveNext, !next.isEmpty else { return result }
+            guard next == last.sessionId, result.count < 5000 else { throw TransportError.malformedData }
+            payload["liveAfter"] = .string(next)
+        }
     }
 
     func sessionStatus(machineId: String, runtimeId: String, instanceId: String, sessionId: String) async throws -> RemoteSessionStatusSnapshot {

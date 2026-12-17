@@ -2,6 +2,54 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+struct CLIComposerAttempt {
+    let id: UUID
+    let text: String
+    let attachments: [PendingAttachment]
+    var ownsDraft = true
+}
+
+final class CLIComposerDraft: ObservableObject {
+    @Published var text = "" { didSet { touched = true } }
+    @Published var attachments: [PendingAttachment] = [] { didSet { touched = true } }
+    @Published var pendingSend: CLIComposerAttempt?
+    private var touched = false
+
+    func restoreFailedText(_ saved: String) {
+        guard !touched, pendingSend == nil, text.isEmpty, attachments.isEmpty, !saved.isEmpty else { return }
+        text = saved
+    }
+
+    var matchesPendingInput: Bool {
+        guard let pendingSend, pendingSend.ownsDraft else { return false }
+        return text == pendingSend.text && attachments.map(\.id) == pendingSend.attachments.map(\.id)
+    }
+
+    func nextAttempt(retryingUpload: Bool = false) -> CLIComposerAttempt {
+        if let pendingSend, !retryingUpload || matchesPendingInput { return pendingSend }
+        return CLIComposerAttempt(id: UUID(), text: text, attachments: attachments)
+    }
+
+    @discardableResult
+    func finish(accepted: Bool, state: CommandState?) -> Bool {
+        if accepted { return settle(.completed) }
+        if state == .unknown { return false }
+        return settle(state == .completed || state == .queued ? state : .failed)
+    }
+
+    @discardableResult
+    func settle(_ state: CommandState?) -> Bool {
+        guard let attempt = pendingSend, state == .completed || state == .queued || state == .failed else { return false }
+        let clear = state != .failed && matchesPendingInput
+        pendingSend = nil
+        if state == .failed && !attempt.ownsDraft { restoreFailedText(attempt.text) }
+        guard clear else { return false }
+        text = ""
+        attachments.removeAll()
+        return true
+    }
+}
+
 // Keystrokes and speech partials stay local to this view. They must not trigger
 // history conversion/grouping and long-message layout in CLIConversationView.
 struct CLIConversationComposer: View {
@@ -16,11 +64,10 @@ struct CLIConversationComposer: View {
     let deliveryUnknown: Bool
     let queuedCount: Int64
     @Binding var sending: Bool
-    @Binding var text: String
-    @Binding var attachments: [PendingAttachment]
+    @ObservedObject var draft: CLIComposerDraft
+    let restoreSavedDraft: Bool
     let sendInstruction: (String, [PendingAttachment], UUID) async -> Bool
-    var initialCommandId: UUID? = nil
-    @State private var pendingSend: (id: UUID, text: String)?
+    @State private var checkingReceipt = true
     @State private var showPhotoPicker = false
     @State private var showFilePicker = false
     @State private var attachmentError: String?
@@ -28,14 +75,23 @@ struct CLIConversationComposer: View {
     @State private var speechPrefix = ""
     @State private var visible = false
 
-    private var unknownReceipt: Bool {
-        pendingSend.map { store.commandStates[$0.id] == .unknown } ?? false
+    private var pendingState: CommandState? { draft.pendingSend.flatMap { store.commandStates[$0.id] } }
+    private var waitingForSend: Bool { sending || store.dispatchedCLISends[session.id] != nil }
+    private var interruptedUpload: Bool {
+        guard let attempt = draft.pendingSend else { return false }
+        return store.interruptedCLIUploads[session.id] == attempt.id
+    }
+    private var unknownReceipt: Bool { pendingState == .unknown && !interruptedUpload }
+    private var submitLabel: String {
+        if unknownReceipt { return "核对发送" }
+        if interruptedUpload && draft.matchesPendingInput { return "重试发送" }
+        return active ? "加入队列" : "发送"
     }
     private var canSubmit: Bool {
-        CLIComposerPolicy.canSubmit(text, online: online,
-            busy: sending || stopping || speech.isRecording || speech.isStarting,
+        CLIComposerPolicy.canSubmit(draft.text, online: online,
+            busy: checkingReceipt || waitingForSend || stopping || speech.isRecording || speech.isStarting || (draft.pendingSend != nil && pendingState != .unknown),
             deliveryUnknown: deliveryUnknown, hasPendingReceipt: unknownReceipt,
-            hasAttachments: !attachments.isEmpty)
+            hasAttachments: !draft.attachments.isEmpty)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -54,15 +110,15 @@ struct CLIConversationComposer: View {
             if let attachmentError {
                 Text(attachmentError).font(.caption).foregroundColor(.red)
             }
-            if !attachments.isEmpty {
+            if !draft.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(attachments) { attachment in
+                        ForEach(draft.attachments) { attachment in
                             HStack(spacing: 5) {
                                 Image(systemName: attachment.contentType.hasPrefix("image/") ? "photo" : "doc")
                                 Text(attachment.name).font(.caption).lineLimit(1)
                                 Button {
-                                    attachments.removeAll { $0.id == attachment.id }
+                                    draft.attachments.removeAll { $0.id == attachment.id }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
                                 }
@@ -88,13 +144,13 @@ struct CLIConversationComposer: View {
                 } label: {
                     Image(systemName: "plus.circle").font(.title2).frame(width: 40, height: 44)
                 }
-                .disabled(sending || stopping || attachments.count >= 8)
+                .disabled(sending || stopping || draft.attachments.count >= 8)
                 .accessibilityLabel("附件")
                 .accessibilityIdentifier("CLIAttachments")
                 Button {
-                    if !speech.isRecording && !speech.isStarting { speechPrefix = text }
+                    if !speech.isRecording && !speech.isStarting { speechPrefix = draft.text }
                     speech.toggle { transcript in
-                        text = speechPrefix + (speechPrefix.isEmpty ? "" : "\n") + transcript
+                        draft.text = speechPrefix + (speechPrefix.isEmpty ? "" : "\n") + transcript
                     }
                 } label: {
                     Image(systemName: speech.isRecording || speech.isStarting ? "stop.circle.fill" : "mic")
@@ -103,25 +159,27 @@ struct CLIConversationComposer: View {
                 .accessibilityLabel(speech.isRecording || speech.isStarting ? "结束语音输入" : "语音输入")
                 .accessibilityIdentifier("CLIVoiceInput")
                 .disabled(sending || stopping)
-                CLIComposerInput(text: $text, submit: submitInstruction).frame(height: 64)
+                CLIComposerInput(text: $draft.text, submit: submitInstruction).frame(height: 64)
                     .disabled(sending || stopping || speech.isRecording || speech.isStarting)
                     .overlay(alignment: .topLeading) {
-                        if text.isEmpty {
+                        if draft.text.isEmpty {
                             Text("发送到当前会话").foregroundColor(.secondary)
                                 .padding(.leading, 5).padding(.top, 8)
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }
                     }
-                Button(unknownReceipt ? "核对发送" : active ? "加入队列" : "发送", action: submitInstruction)
+                Button(submitLabel, action: submitInstruction)
                     .frame(minWidth: 48, minHeight: 44).disabled(!canSubmit)
                     .accessibilityIdentifier("CLISendInstruction")
+                    .opacity(waitingForSend ? 0 : 1)
+                    .overlay { if waitingForSend { ProgressView().accessibilityLabel("正在提交") } }
             }
         }.padding(.horizontal).padding(.vertical, 8)
         .alert("语音输入", isPresented: Binding(get: { speech.errorMessage != nil }, set: { if !$0 { speech.dismissError() } })) {
             Button("好") { speech.dismissError() }
         } message: { Text(speech.errorMessage ?? "") }
         .sheet(isPresented: $showPhotoPicker) {
-            PhotoLibraryAttachmentPicker(maxSelection: max(1, 8 - attachments.count)) { picked in
+            PhotoLibraryAttachmentPicker(maxSelection: max(1, 8 - draft.attachments.count)) { picked in
                 appendAttachments(picked)
                 showPhotoPicker = false
             }
@@ -135,32 +193,41 @@ struct CLIConversationComposer: View {
         .onAppear { visible = true }
         .onDisappear { visible = false; speech.stop() }
         .onChange(of: scenePhase) { if $0 != .active { speech.stop() } }
-        .task {
-            if let initialCommandId, store.commandStates[initialCommandId] == .unknown {
-                pendingSend = (initialCommandId, text)
-                return
-            }
-            if let command = await store.pendingCLIReceipt(runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id) {
-                pendingSend = (command.commandId, command.payload["text"]?.stringValue ?? "")
+        .onChange(of: pendingState) { state in
+            if !sending { draft.settle(state) }
+        }
+        .task(id: store.dispatchedCLISends[session.id]) {
+            checkingReceipt = true
+            defer { if !Task.isCancelled { checkingReceipt = false } }
+            guard !sending else { return }
+            draft.settle(pendingState)
+            guard draft.pendingSend == nil else { return }
+            let command = await store.pendingCLIReceipt(runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id)
+            guard !Task.isCancelled, !sending, draft.pendingSend == nil else { return }
+            if let command {
+                let state = store.commandStates[command.commandId]
+                if state == .unknown || state == .executing {
+                    draft.pendingSend = CLIComposerAttempt(id: command.commandId, text: command.payload["text"]?.stringValue ?? "", attachments: [], ownsDraft: false)
+                }
+            } else if restoreSavedDraft {
+                let text = await store.draft(sessionId: session.id)
+                if !Task.isCancelled && !sending { draft.restoreFailedText(text) }
             }
         }
     }
     private func submitInstruction() {
         guard canSubmit else { return }
-        let attempt = unknownReceipt ? pendingSend! : (id: UUID(), text: text)
-        let attemptAttachments = attachments
-        pendingSend = attempt
+        let attempt = draft.nextAttempt(retryingUpload: interruptedUpload)
+        draft.pendingSend = attempt
         sending = true
         Task {
-            let accepted = await sendInstruction(attempt.text, attemptAttachments, attempt.id)
-            if accepted, text == attempt.text {
-                text = ""
-                attachments.removeAll()
+            let accepted = await sendInstruction(attempt.text, attempt.attachments, attempt.id)
+            let state = store.commandStates[attempt.id]
+            if draft.pendingSend?.id == attempt.id, draft.finish(accepted: accepted, state: state) {
                 if visible, scenePhase == .active {
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 }
             }
-            if store.commandStates[attempt.id] != .unknown { pendingSend = nil }
             sending = false
             if accepted, !instance.isManagedCLI {
                 // Native desktop sends have no RemoteAI message event until the
@@ -172,7 +239,7 @@ struct CLIConversationComposer: View {
     }
 
     private func appendAttachments(_ incoming: [PendingAttachment]) {
-        var merged = attachments
+        var merged = draft.attachments
         for attachment in incoming {
             guard merged.count < 8 else { attachmentError = "一次最多添加 8 个附件。"; break }
             guard attachment.sizeBytes > 0 && attachment.sizeBytes <= 20 * 1024 * 1024 else {
@@ -181,13 +248,13 @@ struct CLIConversationComposer: View {
             }
             merged.append(attachment)
         }
-        attachments = merged
+        draft.attachments = merged
         if !incoming.isEmpty { attachmentError = nil }
     }
 
     private func appendFileURLs(_ urls: [URL]) {
         var loaded: [PendingAttachment] = []
-        for url in urls.prefix(max(0, 8 - attachments.count)) {
+        for url in urls.prefix(max(0, 8 - draft.attachments.count)) {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {

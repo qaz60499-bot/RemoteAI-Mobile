@@ -125,6 +125,45 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.buttons["cli-workbench-runtime.cloudcode"].exists)
     }
 
+    func testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation() throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launch()
+        openCLIWorkbench(app)
+
+        let cloudCode = app.buttons["cli-workbench-runtime.cloudcode"]
+        XCTAssertTrue(cloudCode.waitForExistence(timeout: 5))
+        cloudCode.tap()
+        let loadHistory = app.buttons["cli-load-history"]
+        XCTAssertTrue(loadHistory.waitForExistence(timeout: 5))
+        loadHistory.tap()
+
+        let historicalSession = app.buttons.containing(.staticText, identifier: "历史任务 0").firstMatch
+        XCTAssertTrue(historicalSession.waitForExistence(timeout: 10))
+        historicalSession.tap()
+        XCTAssertTrue(app.staticTexts["CLIUnavailableSendRouteNotice"].waitForExistence(timeout: 5))
+
+        let composer = app.textViews["CLIMessageComposer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap()
+        composer.typeText("keep this draft in the selected history conversation")
+        expectation(for: NSPredicate { _, _ in
+            composer.value as? String == "keep this draft in the selected history conversation"
+        }, evaluatedWith: nil)
+        waitForExpectations(timeout: 10)
+
+        let send = app.buttons["CLISendInstruction"]
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+
+        let unavailableMessage = app.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS %@", "不会自动新建或切换会话"
+        )).firstMatch
+        XCTAssertTrue(unavailableMessage.waitForExistence(timeout: 10))
+        XCTAssertEqual(composer.value as? String, "keep this draft in the selected history conversation")
+        XCTAssertFalse(app.navigationBars["新建 CLI 会话"].exists)
+    }
+
     func testCLIChatLongHistoryKeepsComposerAndNavigationUsable() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
@@ -282,6 +321,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         upstreamPicker.tap()
         let upstream = app.descendants(matching: .any)["cli-upstream-option-mock-\(desktopKind)"]
         XCTAssertTrue(upstream.waitForExistence(timeout: 5))
+        let otherKind = desktopKind == "codex" ? "cloudcode" : "codex"
+        XCTAssertFalse(app.descendants(matching: .any)["cli-upstream-option-mock-\(otherKind)"].exists)
         upstream.tap()
 
         let createSession = app.buttons["创建"]
@@ -304,9 +345,9 @@ final class RemoteAIMobileUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "Tapping the composer must enable first-message input")
         composer.typeText(message)
-        let draftMatches = NSPredicate(format: "value == %@", message)
-        expectation(for: draftMatches, evaluatedWith: composer)
-        waitForExpectations(timeout: 5)
+        expectation(for: NSPredicate { _, _ in composer.value as? String == message }, evaluatedWith: nil)
+        waitForExpectations(timeout: 30)
+        XCTAssertEqual(composer.value as? String, message)
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.waitForExistence(timeout: 5))
         XCTAssertTrue(send.isEnabled)
@@ -349,12 +390,16 @@ final class RemoteAIMobileUITests: XCTestCase {
         row.tap()
         let composer = app.textViews["CLIMessageComposer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.navigationBars.buttons[claude ? "Claude Code" : "Codex"].exists,
-                      "Remembering the home focus must preserve the current navigation stack")
+        let backToWindow = app.navigationBars.buttons["窗口会话"]
+        XCTAssertTrue(backToWindow.waitForExistence(timeout: 5),
+                      "The original process conversation must stay inside its window")
         XCTAssertTrue(app.staticTexts["原 CLI 历史已同步"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["可发送 · 原进程"].exists)
         composer.tap()
         composer.typeText("native-sync-once")
+        expectation(for: NSPredicate { _, _ in composer.value as? String == "native-sync-once" }, evaluatedWith: nil)
+        waitForExpectations(timeout: 10)
+        XCTAssertEqual(composer.value as? String, "native-sync-once")
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.isEnabled)
         send.tap()
@@ -378,7 +423,10 @@ final class RemoteAIMobileUITests: XCTestCase {
         screenshot.name = "Native CLI send and synchronized reply"
         screenshot.lifetime = .keepAlways
         add(screenshot)
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        backToWindow.tap()
+        XCTAssertTrue(app.navigationBars["窗口会话"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars.buttons[claude ? "Claude Code" : "Codex"].exists,
+                      "Remembering the home focus must preserve the runtime behind the window")
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.tap()
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
