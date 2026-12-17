@@ -665,15 +665,37 @@ final class CLIMobileTests: XCTestCase {
             upstreamId: "remembered", model: "model", accountFingerprint: "key-fingerprint")
         XCTAssertEqual(CLICreateSelectionPreferences.resolve(
             saved: remembered, candidates: [activeUpstream, rememberedUpstream], runtimeId: "runtime.codex"), remembered)
+        XCTAssertEqual(CLICreateSelectionPreferences.resolve(
+            saved: CLICreateSelectionPreference(upstreamId: "remembered", model: "model", accountFingerprint: nil),
+            candidates: [rememberedUpstream], runtimeId: "runtime.codex")?.accountFingerprint, "key-fingerprint")
+        XCTAssertNil(CLICreateSelectionPreferences.resolve(
+            saved: CLICreateSelectionPreference(upstreamId: "removed", model: "model", accountFingerprint: nil),
+            candidates: [activeUpstream], runtimeId: "runtime.codex"))
+        XCTAssertNil(CLICreateSelectionPreferences.resolve(
+            saved: CLICreateSelectionPreference(upstreamId: "remembered", model: "removed-model", accountFingerprint: nil),
+            candidates: [activeUpstream, rememberedUpstream], runtimeId: "runtime.codex"))
+        XCTAssertNil(CLICreateSelectionPreferences.resolve(
+            saved: CLICreateSelectionPreference(upstreamId: "remembered", model: "model", accountFingerprint: "removed-key"),
+            candidates: [activeUpstream, rememberedUpstream], runtimeId: "runtime.codex"))
 
         let suiteName = "CLICreateSelectionPreferencesTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         CLICreateSelectionPreferences.save(remembered, runtimeId: "runtime.codex", instanceId: "codex.remoteai", defaults: defaults)
         XCTAssertEqual(CLICreateSelectionPreferences.load(
-            runtimeId: "runtime.codex", instanceId: "codex.remoteai", defaults: defaults), remembered)
-        XCTAssertNil(CLICreateSelectionPreferences.load(
-            runtimeId: "runtime.codex", instanceId: "cloudcode.remoteai", defaults: defaults))
+            runtimeId: "runtime.codex", instanceId: "codex.remoteai", defaults: defaults), .saved(remembered))
+        XCTAssertEqual(CLICreateSelectionPreferences.load(
+            runtimeId: "runtime.codex", instanceId: "cloudcode.remoteai", defaults: defaults), .missing)
+        let corruptKey = "cli-create-selection.runtime.codex.codex.remoteai"
+        defaults.set(Data("not-json".utf8), forKey: corruptKey)
+        let corruptData = CLICreateSelectionPreferences.load(
+            runtimeId: "runtime.codex", instanceId: "codex.remoteai", defaults: defaults)
+        XCTAssertEqual(corruptData, .invalid)
+        XCTAssertNil(CLICreateSelectionPreferences.resolve(
+            loaded: corruptData, candidates: [activeUpstream], runtimeId: "runtime.codex"))
+        defaults.set("not-data", forKey: corruptKey)
+        XCTAssertEqual(CLICreateSelectionPreferences.load(
+            runtimeId: "runtime.codex", instanceId: "codex.remoteai", defaults: defaults), .invalid)
     }
 
     @MainActor
@@ -685,7 +707,7 @@ final class CLIMobileTests: XCTestCase {
         let runtimeId = "runtime.codex"
         let instanceId = "codex.remoteai"
         let previous = CLICreateSelectionPreference(
-            upstreamId: "removed-upstream", model: "old-model", accountFingerprint: nil)
+            upstreamId: "active-upstream", model: "model-a", accountFingerprint: "restored-key-fingerprint")
         CLICreateSelectionPreferences.save(previous, runtimeId: runtimeId, instanceId: instanceId, defaults: defaults)
 
         let account = CLIAccount(slot: 2, fingerprint: "restored-key-fingerprint", label: "Key 2", models: ["model-a"])
@@ -695,7 +717,7 @@ final class CLIMobileTests: XCTestCase {
         upstream.inUseByActiveSession = true
         upstream.accounts = [account]
         let restored = try XCTUnwrap(CLICreateSelectionPreferences.resolve(
-            saved: CLICreateSelectionPreferences.load(runtimeId: runtimeId, instanceId: instanceId, defaults: defaults),
+            loaded: CLICreateSelectionPreferences.load(runtimeId: runtimeId, instanceId: instanceId, defaults: defaults),
             candidates: [upstream], runtimeId: runtimeId))
         XCTAssertEqual(restored, CLICreateSelectionPreference(
             upstreamId: "active-upstream", model: "model-a", accountFingerprint: account.fingerprint))
@@ -729,7 +751,7 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(command.payload["accountSlot"]?.intValue, 2)
         XCTAssertEqual(command.payload["accountFingerprint"]?.stringValue, account.fingerprint)
         XCTAssertEqual(CLICreateSelectionPreferences.load(
-            runtimeId: runtimeId, instanceId: instanceId, defaults: defaults), selection.preference)
+            runtimeId: runtimeId, instanceId: instanceId, defaults: defaults), .saved(selection.preference))
         await store.suspend()
 
         let failedTransport = WorkbenchProbeTransport(scenario: .commandFailure)
@@ -753,7 +775,7 @@ final class CLIMobileTests: XCTestCase {
 
         XCTAssertNil(failed)
         XCTAssertEqual(CLICreateSelectionPreferences.load(
-            runtimeId: runtimeId, instanceId: instanceId, defaults: defaults), selection.preference)
+            runtimeId: runtimeId, instanceId: instanceId, defaults: defaults), .saved(selection.preference))
         let failedCommands = await failedTransport.commands
         XCTAssertEqual(failedCommands.filter { $0.action == "createSession" }.count, 1)
         await failedStore.suspend()

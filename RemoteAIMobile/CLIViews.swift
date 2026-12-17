@@ -118,10 +118,19 @@ struct CLICreateSelectionPreference: Codable, Equatable {
     let accountFingerprint: String?
 }
 
+enum CLICreateSelectionPreferenceState: Equatable {
+    case missing
+    case saved(CLICreateSelectionPreference)
+    case invalid
+}
+
 enum CLICreateSelectionPreferences {
-    static func load(runtimeId: String, instanceId: String, defaults: UserDefaults = .standard) -> CLICreateSelectionPreference? {
-        guard let data = defaults.data(forKey: storageKey(runtimeId: runtimeId, instanceId: instanceId)) else { return nil }
-        return try? JSONDecoder().decode(CLICreateSelectionPreference.self, from: data)
+    static func load(runtimeId: String, instanceId: String, defaults: UserDefaults = .standard) -> CLICreateSelectionPreferenceState {
+        let key = storageKey(runtimeId: runtimeId, instanceId: instanceId)
+        guard defaults.object(forKey: key) != nil else { return .missing }
+        guard let data = defaults.data(forKey: key),
+              let preference = try? JSONDecoder().decode(CLICreateSelectionPreference.self, from: data) else { return .invalid }
+        return .saved(preference)
     }
 
     static func save(
@@ -140,13 +149,31 @@ enum CLICreateSelectionPreferences {
         runtimeId: String
     ) -> CLICreateSelectionPreference? {
         let selectable = candidates.filter { $0.isSelectableForDesktopCreation(runtimeId: runtimeId) }
-        if let saved, let upstream = selectable.first(where: { $0.id == saved.upstreamId }),
-           let restored = makePreference(for: upstream, model: saved.model, accountFingerprint: saved.accountFingerprint) {
+        if let saved {
+            guard let upstream = selectable.first(where: { $0.id == saved.upstreamId }),
+                  upstream.models.contains(saved.model),
+                  let restored = makePreference(for: upstream, model: saved.model, accountFingerprint: saved.accountFingerprint),
+                  saved.accountFingerprint == nil || restored.accountFingerprint == saved.accountFingerprint else { return nil }
             return restored
         }
         let active = selectable.filter { $0.inUseByActiveSession == true }
         guard active.count == 1, let upstream = active.first else { return nil }
         return makePreference(for: upstream, model: nil, accountFingerprint: nil)
+    }
+
+    static func resolve(
+        loaded: CLICreateSelectionPreferenceState,
+        candidates: [CLIUpstream],
+        runtimeId: String
+    ) -> CLICreateSelectionPreference? {
+        switch loaded {
+        case .missing:
+            return resolve(saved: nil, candidates: candidates, runtimeId: runtimeId)
+        case .saved(let preference):
+            return resolve(saved: preference, candidates: candidates, runtimeId: runtimeId)
+        case .invalid:
+            return nil
+        }
     }
 
     private static func storageKey(runtimeId: String, instanceId: String) -> String {
@@ -879,6 +906,7 @@ private struct CLIUpstreamPicker: View {
     @State private var rawCatalog: [CLIUpstream] = []
     @State private var loading = true
     @State private var errorMessage: String?
+    @State private var selectionNotice: String?
     private var selectableUpstreams: [CLIUpstream] {
         desktopCreation
             ? catalog.filter { $0.isSelectableForDesktopCreation(runtimeId: runtime.id) }
@@ -896,6 +924,7 @@ private struct CLIUpstreamPicker: View {
                 Button("重新读取配置") { Task { await load() } }.disabled(loading)
             }
             Picker("中转站", selection: Binding(get: { upstreamId }, set: { value in
+                selectionNotice = nil
                 upstreamId = value
                 model = selected?.defaultModel ?? selected?.models.first ?? ""
                 validate()
@@ -907,6 +936,9 @@ private struct CLIUpstreamPicker: View {
             }
         }.disabled(loading)
             .accessibilityIdentifier("cli-upstream-picker")
+            if let selectionNotice {
+                Text(selectionNotice).font(.caption).foregroundColor(.orange)
+            }
             if let selected {
                 Picker("模型", selection: $model) {
                     Text("请选择").tag("")
@@ -969,6 +1001,7 @@ private struct CLIUpstreamPicker: View {
         valid = false
         loading = true
         errorMessage = nil
+        selectionNotice = nil
         let latest = store.instances.first(where: { $0.id == instance.id }) ?? instance
         rawCatalog = latest.cliUpstreams
         catalog = options(rawCatalog)
@@ -980,9 +1013,9 @@ private struct CLIUpstreamPicker: View {
             rawCatalog = rows
             catalog = options(rows)
             if desktopCreation {
-                let saved = CLICreateSelectionPreferences.load(runtimeId: runtime.id, instanceId: instance.id)
+                let loaded = CLICreateSelectionPreferences.load(runtimeId: runtime.id, instanceId: instance.id)
                 if let restored = CLICreateSelectionPreferences.resolve(
-                    saved: saved, candidates: selectableUpstreams, runtimeId: runtime.id
+                    loaded: loaded, candidates: selectableUpstreams, runtimeId: runtime.id
                 ) {
                     upstreamId = restored.upstreamId
                     model = restored.model
@@ -994,6 +1027,9 @@ private struct CLIUpstreamPicker: View {
                     upstreamId = ""
                     model = ""
                     account = nil
+                    if loaded != .missing {
+                        selectionNotice = "上次使用的中转站或模型已不可用，请核对后重新选择。"
+                    }
                 }
             } else if selected == nil {
                 upstreamId = ""
