@@ -138,11 +138,10 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(loadHistory.waitForExistence(timeout: 5))
         loadHistory.tap()
 
-        let historyDisclosure = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS %@", "历史与待恢复会话")
-        ).firstMatch
-        XCTAssertTrue(historyDisclosure.waitForExistence(timeout: 10))
-        historyDisclosure.tap()
+        let historySearch = app.searchFields.firstMatch
+        XCTAssertTrue(historySearch.waitForExistence(timeout: 10))
+        historySearch.tap()
+        historySearch.typeText("cloud-history-0")
 
         let historicalSession = app.descendants(matching: .any)["cli-session-row-cloud-history-0"]
         XCTAssertTrue(historicalSession.waitForExistence(timeout: 10))
