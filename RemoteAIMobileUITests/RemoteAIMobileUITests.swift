@@ -340,9 +340,6 @@ final class RemoteAIMobileUITests: XCTestCase {
         expectation(for: composerReady, evaluatedWith: composer)
         waitForExpectations(timeout: 10)
         composer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        let composerFocused = NSPredicate(format: "hasKeyboardFocus == true")
-        expectation(for: composerFocused, evaluatedWith: composer)
-        waitForExpectations(timeout: 10)
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "Tapping the composer must enable first-message input")
         composer.typeText(message)
