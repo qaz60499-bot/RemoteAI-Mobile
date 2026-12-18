@@ -3990,18 +3990,21 @@ final class WorkspaceStore: ObservableObject {
             ])
             if let created = createResult {
                 guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return nil }
-                await finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
-                DiagnosticsLog.shared.record("cli_session_create_stage", fields: [
-                    "stage": "pending_operation_finished",
-                    "instance": instance.id,
-                    "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
-                ])
                 sessionRevisions[instance.id, default: 0] &+= 1
                 if instance.isManagedCLI { cliDirectoryChanges[created.id] = Date() }
                 sessions.removeAll { $0.id == created.id }
                 sessions.insert(created, at: 0)
                 if instance.isManagedCLI { focusCLISession(created.id) }
                 errors[instance.id] = nil
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
+                    DiagnosticsLog.shared.record("cli_session_create_stage", fields: [
+                        "stage": "pending_operation_finished",
+                        "instance": instance.id,
+                        "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
+                    ])
+                }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     await self.persistMetadata()

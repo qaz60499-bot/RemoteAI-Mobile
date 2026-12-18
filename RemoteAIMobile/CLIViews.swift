@@ -1150,7 +1150,7 @@ struct CLICreateView: View {
                             "instance": instance.id
                         ])
                         creationStatus = "正在创建 Windows 会话…"
-                        Task {
+                        Task { @MainActor in
                             let result = await CLICreateSessionFlow.createAndRemember(
                                 selection: selection,
                                 runtimeId: runtime.id,
