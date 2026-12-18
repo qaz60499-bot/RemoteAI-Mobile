@@ -751,6 +751,7 @@ struct CLIRuntimeView: View {
                 NavigationLink(destination: CLIConversationView(runtime: runtime, instance: instance, session: session)) {
                     CLISessionRowView(session: session, store: store)
                 }
+                .accessibilityIdentifier("cli-session-row-\(session.id)")
             }
         }
     }

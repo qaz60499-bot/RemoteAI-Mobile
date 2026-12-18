@@ -17,6 +17,13 @@ ACCESSIBILITY_STARTUP_FAILURE = (
     '(The test runner failed to initialize for UI testing. '
     '(Underlying Error: Timed out while loading Accessibility.))\n'
 )
+AX_LOADED_STARTUP_FAILURE = (
+    '[Default] Failed to initialize for UI testing: '
+    'Error Domain=XCTDaemonErrorDomain Code=18 "Timed out waiting for AX loaded notification"\n'
+    'Testing failed:\nRemoteAIMobileUITests-Runner encountered an error '
+    '(The test runner failed to initialize for UI testing. '
+    '(Underlying Error: Timed out waiting for AX loaded notification))\n'
+)
 
 
 class RecoveryGateTests(unittest.TestCase):
@@ -32,27 +39,32 @@ class RecoveryGateTests(unittest.TestCase):
                 def fake_test(command, evidence):
                     state = outcomes[len(seen)]
                     seen.append(evidence)
-                    log = ACCESSIBILITY_STARTUP_FAILURE if state.startswith("accessibility") else ""
-                    if state in ("started", "accessibility-started"):
+                    log = (ACCESSIBILITY_STARTUP_FAILURE if state.startswith("accessibility") else
+                           AX_LOADED_STARTUP_FAILURE if state.startswith("ax-loaded") else "")
+                    if state in ("started", "accessibility-started", "ax-loaded-started"):
                         log += "Test Case '-[Example testExample]' started.\n"
-                    if state == "accessibility-assertion":
+                    if state in ("accessibility-assertion", "ax-loaded-assertion"):
                         log += "Example.swift:12: error: -[Example testExample] : XCTAssertTrue failed\n"
                     if state == "accessibility-swift-started":
                         log += "Test case 'Example.testExample()' started on 'iPhone'.\n"
+                    if state == "ax-loaded-wrong-code":
+                        log = log.replace("Code=18", "Code=17")
                     (evidence / "xcodebuild.log").write_text(log)
                     samples = '{"hostTime":1,"sampleComplete":true}\n'
-                    if state in ("app", "accessibility-app"):
+                    if state in ("app", "accessibility-app", "ax-loaded-app"):
                         samples = '{"pid":42}\n' + samples
-                    if state in ("accessibility-sampling-error", "sampling-error", "sampling-error-timeout"):
+                    if state in ("accessibility-sampling-error", "ax-loaded-sampling-error",
+                                 "sampling-error", "sampling-error-timeout"):
                         samples = '{"samplingError":"missing observation"}\n' + (
-                            samples if state == "accessibility-sampling-error" else "")
+                            samples if state in ("accessibility-sampling-error", "ax-loaded-sampling-error") else "")
                     (evidence / "process.jsonl").write_text(samples)
-                    if state in ("accessibility-empty-samples", "empty-samples"):
+                    if state in ("accessibility-empty-samples", "ax-loaded-empty-samples", "empty-samples"):
                         (evidence / "process.jsonl").write_text("")
-                    if state == "accessibility-missing-samples":
+                    if state in ("accessibility-missing-samples", "ax-loaded-missing-samples"):
                         (evidence / "process.jsonl").unlink()
-                    if state in ("failed", "sampling-error") or state.startswith("accessibility"):
-                        raise subprocess.CalledProcessError(70 if state == "accessibility-other-exit" else 65, command)
+                    if state in ("failed", "sampling-error") or state.startswith(("accessibility", "ax-loaded")):
+                        raise subprocess.CalledProcessError(
+                            70 if state in ("accessibility-other-exit", "ax-loaded-other-exit") else 65, command)
                     if state != "success":
                         raise subprocess.TimeoutExpired(command, 300)
                 with patch("sys.argv", ["runner", "--udid", "00000000-0000-0000-0000-000000000000"]), \
@@ -104,6 +116,14 @@ class RecoveryGateTests(unittest.TestCase):
                 self.assertEqual(len(recoveries), 1)
                 self.assertEqual(len(set(seen)), 2)
 
+    def test_xctdaemon_ax_loaded_timeout_recovers_once(self):
+        for state in ("ax-loaded", "ax-loaded-sampling-error"):
+            with self.subTest(state=state):
+                seen, recoveries = self.exercise([state, "success"])
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(len(recoveries), 1)
+                self.assertEqual(len(set(seen)), 2)
+
     def test_second_accessibility_startup_failure_is_not_hidden(self):
         seen, recoveries = self.exercise(["accessibility", "accessibility"], subprocess.CalledProcessError)
         self.assertEqual(len(seen), 2)
@@ -113,6 +133,15 @@ class RecoveryGateTests(unittest.TestCase):
         for state in ("accessibility-started", "accessibility-swift-started", "accessibility-app",
                       "accessibility-assertion", "accessibility-other-exit",
                       "accessibility-missing-samples", "accessibility-empty-samples"):
+            with self.subTest(state=state):
+                seen, recoveries = self.exercise([state], subprocess.CalledProcessError)
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(recoveries, [])
+
+    def test_ax_loaded_signature_never_overrides_execution_or_missing_evidence(self):
+        for state in ("ax-loaded-started", "ax-loaded-assertion", "ax-loaded-app",
+                      "ax-loaded-other-exit", "ax-loaded-wrong-code",
+                      "ax-loaded-missing-samples", "ax-loaded-empty-samples"):
             with self.subTest(state=state):
                 seen, recoveries = self.exercise([state], subprocess.CalledProcessError)
                 self.assertEqual(len(seen), 1)

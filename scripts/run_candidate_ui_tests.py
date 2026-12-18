@@ -154,6 +154,11 @@ def prelaunch_failure_reason(error, evidence):
             "The test runner failed to initialize for UI testing." in log and
             "Timed out while loading Accessibility." in log):
         return "xctest-accessibility-prelaunch-timeout"
+    if (isinstance(error, subprocess.CalledProcessError) and error.returncode == 65 and
+            "Failed to initialize for UI testing:" in log and
+            'Error Domain=XCTDaemonErrorDomain Code=18 "Timed out waiting for AX loaded notification"' in log and
+            "The test runner failed to initialize for UI testing." in log):
+        return "xctest-ax-loaded-notification-prelaunch-timeout"
     if sampling_error:
         return None
     if isinstance(error, subprocess.TimeoutExpired):
