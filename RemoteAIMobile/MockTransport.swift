@@ -36,6 +36,11 @@ actor MockTransport: Transport {
     private var executionDelayNanoseconds: UInt64 = 0
     private var requestDelayNanoseconds: [String: UInt64] = [:]
     private var responseDelayNanoseconds: [String: UInt64] = [:]
+#if DEBUG
+    private var shouldPauseNextRecentHistoryForTesting = false
+    private var recentHistoryPauseContinuationForTesting: CheckedContinuation<Void, Never>?
+    private(set) var recentHistoryIsPausedForTesting = false
+#endif
     private var deltaPageLimitForTests: Int? = nil
     private var finishedAttachmentData: [String: Data] = [:]
     private var activeMessageAttachmentReads = 0
@@ -235,6 +240,14 @@ actor MockTransport: Transport {
     func setExecutionDelay(nanoseconds: UInt64) { executionDelayNanoseconds = nanoseconds }
     func setRequestDelay(action: String, nanoseconds: UInt64) { requestDelayNanoseconds[action] = nanoseconds }
     func setResponseDelay(action: String, nanoseconds: UInt64) { responseDelayNanoseconds[action] = nanoseconds }
+#if DEBUG
+    func pauseNextRecentHistoryForTesting() { shouldPauseNextRecentHistoryForTesting = true }
+    func releaseRecentHistoryForTesting() {
+        shouldPauseNextRecentHistoryForTesting = false
+        recentHistoryPauseContinuationForTesting?.resume()
+        recentHistoryPauseContinuationForTesting = nil
+    }
+#endif
     func setDeltaPageLimitForTests(_ value: Int) { deltaPageLimitForTests = max(1, value) }
     func failNextAction(_ action: String, count: Int = 1) { actionFailureCounts[action] = max(0, count) }
     func actionAttemptCount(_ action: String) -> Int { commandAttempts[action, default: 0] }
@@ -505,6 +518,16 @@ actor MockTransport: Transport {
                         retryable: false, details: nil), idempotentReplay: nil)
             }
         case "loadRecentMessages":
+#if DEBUG
+            if shouldPauseNextRecentHistoryForTesting {
+                shouldPauseNextRecentHistoryForTesting = false
+                recentHistoryIsPausedForTesting = true
+                await withCheckedContinuation { continuation in
+                    recentHistoryPauseContinuationForTesting = continuation
+                }
+                recentHistoryIsPausedForTesting = false
+            }
+#endif
             let limit = Int(command.payload["limit"]?.intValue ?? 40)
             response = try success(Array(history[command.sessionId ?? "", default: []].suffix(max(1, min(limit, 100)))))
         case "loadMessagesBefore":

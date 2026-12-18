@@ -3435,8 +3435,19 @@ final class WorkspaceStore: ObservableObject {
             if !isCLI {
                 await recoverDelta()
             } else if !nativeCLI && finalState == .completed {
-                await recoverDelta()
-                await loadCLIConversation(sessionId, preferCache: false)
+                Task { [weak self] in
+                    guard let self,
+                          generation == self.lifecycleGeneration,
+                          self.transport === activeTransport,
+                          self.machine.id == activeMachineId,
+                          !self.isSuspended else { return }
+                    await self.recoverDelta()
+                    guard generation == self.lifecycleGeneration,
+                          self.transport === activeTransport,
+                          self.machine.id == activeMachineId,
+                          !self.isSuspended else { return }
+                    await self.loadCLIConversation(sessionId, preferCache: false)
+                }
             }
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
             if finalState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }

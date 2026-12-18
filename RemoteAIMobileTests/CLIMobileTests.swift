@@ -1807,6 +1807,62 @@ final class CLIMobileTests: XCTestCase {
         await store.suspend()
     }
 
+    @MainActor
+    func testManagedCLISendReturnsBeforeSlowHistoryRecoveryAndStillReconcilesEcho() async throws {
+        let mock = MockTransport(scenario: .deltaOnlySend, historyCount: 0, cliMobile: true)
+        let store = WorkspaceStore(transport: mock, cache: try SQLiteStore.inMemory())
+        await store.start()
+        let runtimeId = "runtime.codex"
+        let instanceId = "codex.remoteai"
+        store.runtimes = [RuntimeDescriptor(id: runtimeId, machineId: store.machine.id, kind: .codex, name: "Codex")]
+        store.instances = [InstanceDescriptor(id: instanceId, runtimeId: runtimeId, name: "Codex", subtitle: nil)]
+        store.sessions = [SessionDescriptor(id: "slow-first-send", instanceId: instanceId, title: "First send", state: .idle,
+            updatedAt: Date(), cliMetadata: ["cliMobile": .bool(true), "controlMode": .string("managed")])]
+        await mock.pauseNextRecentHistoryForTesting()
+        let completion = CLISendCompletionProbe()
+        let commandId = UUID()
+        let send = Task {
+            let accepted = await store.send(text: "slow history prompt", runtimeId: runtimeId,
+                instanceId: instanceId, sessionId: "slow-first-send", commandId: commandId)
+            await completion.record(accepted)
+            return accepted
+        }
+
+        var historyPaused = false
+        for _ in 0..<200 {
+            if await mock.recentHistoryIsPausedForTesting {
+                historyPaused = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        var returnedBeforeRelease = false
+        for _ in 0..<200 {
+            let result = await completion.accepted
+            if result != nil {
+                returnedBeforeRelease = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        await mock.releaseRecentHistoryForTesting()
+        let accepted = await send.value
+        XCTAssertTrue(historyPaused, "The managed CLI post-send recovery must reach the delayed history read")
+        XCTAssertTrue(returnedBeforeRelease, "A confirmed send must return while history recovery is still blocked")
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(store.commandStates[commandId], .completed)
+
+        await store.loadCLIConversation("slow-first-send", preferCache: false)
+        XCTAssertEqual(store.messagesBySession["slow-first-send", default: []].filter {
+            $0.role == .user && $0.text == "slow history prompt"
+        }.count, 1)
+        let storedUserCount = await mock.userMessageCount(sessionId: "slow-first-send", text: "slow history prompt")
+        let sendAttempts = await mock.actionAttemptCount("sendMessage")
+        XCTAssertEqual(storedUserCount, 1)
+        XCTAssertEqual(sendAttempts, 1)
+        await store.suspend()
+    }
+
     func testNativeSendCapabilityRequiresExactLiveNonHistorySession() {
         let metadata: [String: JSONValue] = ["controlMode": .string("native-queue"), "processAlive": .bool(true),
             "pid": .number(77), "processStartedAt": .string("2026-11-27T09:00:00Z"),
@@ -2822,6 +2878,14 @@ private actor TranscriptCacheReadGate {
         released = true
         continuation?.resume()
         continuation = nil
+    }
+}
+
+private actor CLISendCompletionProbe {
+    private(set) var accepted: Bool?
+
+    func record(_ accepted: Bool) {
+        self.accepted = accepted
     }
 }
 
