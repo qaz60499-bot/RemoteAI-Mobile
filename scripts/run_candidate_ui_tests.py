@@ -28,7 +28,7 @@ def sample_app_process(udid, output, stop):
         while not stop.is_set():
             try:
                 rows = subprocess.run(["ps", "-axo", "pid=,%cpu=,rss=,command="],
-                                      capture_output=True, text=True, timeout=5)
+                                      capture_output=True, text=True, timeout=5, check=True)
                 for line in rows.stdout.splitlines():
                     if udid not in line or "/RemoteAI.app/RemoteAI" not in line:
                         continue
@@ -37,8 +37,11 @@ def sample_app_process(udid, output, stop):
                                              "psAverageCPUPercent": float(cpu),
                                              "residentBytes": int(rss) * 1024}) + "\n")
                     stream.flush()
-            except (subprocess.TimeoutExpired, ValueError) as error:
+                stream.write(json.dumps({"hostTime": time.time(), "sampleComplete": True}) + "\n")
+                stream.flush()
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ValueError) as error:
                 stream.write(json.dumps({"samplingError": str(error)}) + "\n")
+                stream.flush()
             stop.wait(1)
 
 
@@ -126,18 +129,22 @@ def boot_candidate(udid):
 
 
 def prelaunch_failure_reason(error, evidence):
-    """Recognize startup failure only with complete, pre-execution evidence."""
+    """Recognize proven pre-execution failures without hiding a started test."""
     try:
         log = (evidence / "xcodebuild.log").read_text()
         samples = (evidence / "process.jsonl").read_text()
     except (OSError, UnicodeError):
         return None
-    if (re.search(r"Test [Cc]ase ['\"]", log) or "XCTAssert" in log or
-            re.search(r"\berror:", log) or '"pid"' in samples or
-            '"samplingError"' in samples):
+    try:
+        observations = [json.loads(line) for line in samples.splitlines()]
+    except json.JSONDecodeError:
         return None
-    if isinstance(error, subprocess.TimeoutExpired):
-        return "runner-prelaunch-timeout"
+    if not any(item.get("sampleComplete") is True for item in observations if isinstance(item, dict)):
+        return None
+    sampling_error = any("samplingError" in item for item in observations if isinstance(item, dict))
+    if (re.search(r"Test [Cc]ase ['\"]", log) or "XCTAssert" in log or
+            re.search(r"\berror:", log) or '"pid"' in samples):
+        return None
     # Run 47531768935: XCTest's own Accessibility timeout exits 65 before
     # Python's deadline. It belongs to the same single prelaunch recovery,
     # never the assertion/test-failure path or an arbitrary xcodebuild error.
@@ -147,6 +154,10 @@ def prelaunch_failure_reason(error, evidence):
             "The test runner failed to initialize for UI testing." in log and
             "Timed out while loading Accessibility." in log):
         return "xctest-accessibility-prelaunch-timeout"
+    if sampling_error:
+        return None
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "runner-prelaunch-timeout"
     return None
 
 
