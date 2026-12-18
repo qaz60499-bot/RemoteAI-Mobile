@@ -3986,9 +3986,17 @@ final class WorkspaceStore: ObservableObject {
                 sessions.insert(created, at: 0)
                 if instance.isManagedCLI { focusCLISession(created.id) }
                 errors[instance.id] = nil
-                await persistMetadata()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.persistMetadata()
+                    DiagnosticsLog.shared.record("cli_session_create_stage", fields: [
+                        "stage": "metadata_persisted",
+                        "instance": instance.id,
+                        "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
+                    ])
+                }
                 DiagnosticsLog.shared.record("cli_session_create_stage", fields: [
-                    "stage": "metadata_persisted",
+                    "stage": "metadata_persistence_scheduled",
                     "instance": instance.id,
                     "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
                 ])
