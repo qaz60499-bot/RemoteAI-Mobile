@@ -138,6 +138,13 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(loadHistory.waitForExistence(timeout: 5))
         loadHistory.tap()
 
+        let searchButton = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS[c] %@ OR identifier CONTAINS[c] %@ OR label CONTAINS %@",
+                        "Search", "search", "\u{641c}\u{7d22}")
+        ).firstMatch
+        XCTAssertTrue(searchButton.waitForExistence(timeout: 10))
+        searchButton.tap()
+
         let historySearch = app.searchFields.firstMatch
         XCTAssertTrue(historySearch.waitForExistence(timeout: 10))
         historySearch.tap()
