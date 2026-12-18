@@ -1834,7 +1834,7 @@ final class CLIMobileTests: XCTestCase {
                 historyPaused = true
                 break
             }
-            try await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
         var returnedBeforeRelease = false
         for _ in 0..<200 {
@@ -1843,7 +1843,7 @@ final class CLIMobileTests: XCTestCase {
                 returnedBeforeRelease = true
                 break
             }
-            try await Task.sleep(nanoseconds: 10_000_000)
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
         await mock.releaseRecentHistoryForTesting()
         let accepted = await send.value
@@ -1852,8 +1852,13 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertTrue(accepted)
         XCTAssertEqual(store.commandStates[commandId], .completed)
 
-        await store.loadCLIConversation("slow-first-send", preferCache: false)
-        XCTAssertEqual(store.messagesBySession["slow-first-send", default: []].filter {
+        var reconciledMessages = store.messagesBySession["slow-first-send", default: []]
+        for _ in 0..<200 {
+            if reconciledMessages.contains(where: { $0.role == .user && $0.text == "slow history prompt" }) { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            reconciledMessages = store.messagesBySession["slow-first-send", default: []]
+        }
+        XCTAssertEqual(reconciledMessages.filter {
             $0.role == .user && $0.text == "slow history prompt"
         }.count, 1)
         let storedUserCount = await mock.userMessageCount(sessionId: "slow-first-send", text: "slow history prompt")

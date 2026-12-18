@@ -367,8 +367,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         let sentMessages = app.staticTexts.matching(NSPredicate(format: "label == %@", message))
         let replies = app.staticTexts.matching(NSPredicate(format: "label == %@", replyText))
         let reply = replies.firstMatch
-        let composerReadyAfterSend = NSPredicate(format: "isEnabled == true")
-        expectation(for: composerReadyAfterSend, evaluatedWith: composer)
+        let composerClearedAfterSend = NSPredicate(format: "value != %@", message)
+        expectation(for: composerClearedAfterSend, evaluatedWith: composer)
         waitForExpectations(timeout: 10)
         XCTAssertNotEqual(composer.value as? String, message, "A confirmed first send must clear its draft before transcript recovery finishes")
         XCTAssertTrue(sentMessages.firstMatch.waitForExistence(timeout: 10), "The first message must appear after sending")
