@@ -2468,7 +2468,7 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    func loadCLIConversation(_ sessionId: String) async {
+    func loadCLIConversation(_ sessionId: String, preferCache: Bool = true) async {
         let generation = lifecycleGeneration
         // A connection change cancels the view task, but an already dispatched
         // read can still be completing. The new online task must follow that
@@ -2478,7 +2478,7 @@ final class WorkspaceStore: ObservableObject {
             guard generation == lifecycleGeneration, !isSuspended else { return }
         }
         guard !Task.isCancelled, generation == lifecycleGeneration, !isSuspended else { return }
-        await loadSession(sessionId)
+        await loadSession(sessionId, preferCache: preferCache)
     }
 
     func loadSession(_ sessionId: String, remoteRevision: Date? = nil, preferCache: Bool = true) async {
@@ -3432,7 +3432,12 @@ final class WorkspaceStore: ObservableObject {
             // A confirmed browser send is not the end of synchronization. Immediately
             // reconcile the authoritative event delta so a missed websocket user echo,
             // generation/progress event, or fast assistant final cannot leave the phone stale.
-            if !isCLI { await recoverDelta() }
+            if !isCLI {
+                await recoverDelta()
+            } else if !nativeCLI && finalState == .completed {
+                await recoverDelta()
+                await loadCLIConversation(sessionId, preferCache: false)
+            }
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
             if finalState != .queued { try? await cache.remove(key: Self.pendingCommandKey(commandId, machineId: activeMachineId)) }
             try? await cache.saveDraft("", sessionId: sessionId)

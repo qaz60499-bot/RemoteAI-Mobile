@@ -1780,6 +1780,33 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertFalse(pending.contains { $0.commandId == id })
     }
 
+    @MainActor
+    func testManagedCLISendRecoversMissedUserEchoWithoutDuplicateOnHistoryReload() async throws {
+        let mock = MockTransport(scenario: .deltaOnlySend, historyCount: 0, cliMobile: true)
+        let store = WorkspaceStore(transport: mock, cache: try SQLiteStore.inMemory())
+        await store.start()
+        let runtimeId = "runtime.codex"
+        let instanceId = "codex.remoteai"
+        store.runtimes = [RuntimeDescriptor(id: runtimeId, machineId: store.machine.id, kind: .codex, name: "Codex")]
+        store.instances = [InstanceDescriptor(id: instanceId, runtimeId: runtimeId, name: "Codex", subtitle: nil)]
+        store.sessions = [SessionDescriptor(id: "first-send", instanceId: instanceId, title: "First send", state: .idle,
+            updatedAt: Date(), cliMetadata: ["cliMobile": .bool(true), "controlMode": .string("managed")])]
+        let commandId = UUID()
+        let text = "first managed prompt"
+        let accepted = await store.send(text: text, runtimeId: runtimeId, instanceId: instanceId,
+                                        sessionId: "first-send", commandId: commandId)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(store.commandStates[commandId], .completed)
+        XCTAssertEqual(store.messagesBySession["first-send", default: []].filter { $0.role == .user && $0.text == text }.count, 1)
+        await store.loadCLIConversation("first-send", preferCache: false)
+        XCTAssertEqual(store.messagesBySession["first-send", default: []].filter { $0.role == .user && $0.text == text }.count, 1)
+        let storedUserCount = await mock.userMessageCount(sessionId: "first-send", text: text)
+        let sendAttempts = await mock.actionAttemptCount("sendMessage")
+        XCTAssertEqual(storedUserCount, 1)
+        XCTAssertEqual(sendAttempts, 1)
+        await store.suspend()
+    }
+
     func testNativeSendCapabilityRequiresExactLiveNonHistorySession() {
         let metadata: [String: JSONValue] = ["controlMode": .string("native-queue"), "processAlive": .bool(true),
             "pid": .number(77), "processStartedAt": .string("2026-11-27T09:00:00Z"),

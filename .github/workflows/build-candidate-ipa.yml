@@ -233,8 +233,9 @@ jobs:
           xcodebuild test -project RemoteAIMobile.xcodeproj -scheme RemoteAIMobile -configuration Debug -destination 'platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}' \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLITranscriptCacheRetainsOnlyRecentMessagesAndLeavesWebHistoryAlone \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testColdHomeShowsOnlyTheFourSessionsConfirmedByLiveDirectories \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testManagedCLISendRecoversMissedUserEchoWithoutDuplicateOnHistoryReload \
             | tee build/cli-focused-unit.log
-          grep -E 'Executed 2 tests, with 0 failures' build/cli-focused-unit.log
+          grep -E 'Executed 3 tests, with 0 failures' build/cli-focused-unit.log
 
       - name: Managed CLI creation offline-response regression
         if: inputs.gate == 'cli-new-session'
