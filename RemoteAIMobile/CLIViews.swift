@@ -1914,7 +1914,14 @@ struct CLIComposerInput: UIViewRepresentable {
         context.coordinator.input = self
         view.isEditable = context.environment.isEnabled
         context.coordinator.trace("update", view)
-        if view.text != text, view.markedTextRange == nil { view.text = text }
+        if view.text != text {
+            if text.isEmpty {
+                view.unmarkText()
+                view.text = text
+            } else if view.markedTextRange == nil {
+                view.text = text
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(input: self) }
