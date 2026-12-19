@@ -135,6 +135,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     static let connectingStateMaxDuration: TimeInterval = 45
+    private static let cliSendRecordPersistenceFailureMessage = "本机发送记录未能保存；请先核对远端状态，避免重复提交。"
 
     @Published var cliStatus: [String: [String: JSONValue]] = [:]
     @Published var cliReceipts: [String: String] = [:]
@@ -148,8 +149,10 @@ final class WorkspaceStore: ObservableObject {
     var cachedTranscriptReadBarrierForTesting: (() async -> Void)?
     var metadataPersistenceBarrierForTesting: (() async -> Void)?
     var cliSendRecordPersistenceBarrierForTesting: (() async -> Void)?
+    var cacheWriteFailureForTesting: ((String) -> Error?)?
 #endif
-    private var cliSendRecordPersistenceTask: Task<Void, Never>?
+    private var cliSendRecordPersistenceTask: Task<Bool, Never>?
+    private var suspensionPersistenceSucceeded: Bool?
     private var tracker = SequenceTracker()
     private var eventReplayGuard = BoundedReplayGuard(capacity: 8192)
     private var eventTask: Task<Void, Never>?
@@ -613,10 +616,12 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    func suspend() async {
-        guard !isSuspended else { return }
+    @discardableResult
+    func suspend() async -> Bool {
+        guard !isSuspended else { return suspensionPersistenceSucceeded ?? false }
         wasOnlineBeforeBackground = machine.state == .online
         isSuspended = true
+        suspensionPersistenceSucceeded = nil
         lifecycleGeneration &+= 1
         let suspensionGeneration = lifecycleGeneration
         restartAfterStart = false
@@ -629,8 +634,16 @@ final class WorkspaceStore: ObservableObject {
         cancelRuntimeRefreshes()
         await pendingEventTask?.value
         cancelRuntimeRefreshes()
-        await waitForPendingMetadataPersistence()
-        await cliSendRecordPersistenceTask?.value
+        let metadataPersisted = await waitForPendingMetadataPersistence()
+        let cliSendRecordsPersisted = await cliSendRecordPersistenceTask?.value ?? true
+        let persistenceSucceeded = metadataPersisted && cliSendRecordsPersisted
+        suspensionPersistenceSucceeded = persistenceSucceeded
+        if !persistenceSucceeded {
+            DiagnosticsLog.shared.record("connection_suspend_persistence_failed", fields: [
+                "metadata": String(metadataPersisted),
+                "cliSendRecords": String(cliSendRecordsPersisted)
+            ], level: "ERROR")
+        }
         for commandId in dispatchedCLISends.values where commandStates[commandId] == .executing {
             commandStates[commandId] = .unknown
         }
@@ -639,15 +652,17 @@ final class WorkspaceStore: ObservableObject {
         flushAllStreaming()
         await transport.disconnect()
         await monitorTask?.value
-        guard lifecycleGeneration == suspensionGeneration else { return }
+        guard lifecycleGeneration == suspensionGeneration else { return false }
         machine.state = .offline
         connectionPhase = .idle
         DiagnosticsLog.shared.record("connection_suspended")
+        return persistenceSucceeded
     }
 
     func resumeFromForeground() async {
         // No preceding background: do not tear down a healthy cold-launch socket.
         guard isSuspended else { return }
+        suspensionPersistenceSucceeded = nil
         isSuspended = false
         if wasOnlineBeforeBackground {
             deferTransientConnectionPresentation(graceNanoseconds: Self.foregroundPresentationGraceNanoseconds)
@@ -3238,7 +3253,20 @@ final class WorkspaceStore: ObservableObject {
 #if DEBUG
             if let persistenceBarrier { await persistenceBarrier() }
 #endif
-            try? await cache.put(rows, key: key)
+            do {
+                try await self.putCachedValue(rows, key: key)
+                if self.errors[record.sessionId]?.hasPrefix("本机发送记录未能保存") == true {
+                    self.errors[record.sessionId] = nil
+                }
+                return true
+            } catch {
+                self.errors[record.sessionId] = Self.cliSendRecordPersistenceFailureMessage
+                DiagnosticsLog.shared.record("cli_send_record_write_failed", fields: [
+                    "key": key,
+                    "errorType": String(describing: type(of: error))
+                ], level: "WARN")
+                return false
+            }
         }
         cliSendRecordPersistenceTask = persistence
         if waitForPersistence { await persistence.value }
@@ -5719,14 +5747,23 @@ final class WorkspaceStore: ObservableObject {
         return persistenceTask
     }
 
-    private func waitForPendingMetadataPersistence() async {
+    private func waitForPendingMetadataPersistence() async -> Bool {
         var awaitedRevision = metadataPersistenceRevision &- 1
+        var succeeded = true
         while awaitedRevision != metadataPersistenceRevision {
             awaitedRevision = metadataPersistenceRevision
             if let persistenceTask = metadataPersistenceTask {
-                _ = await persistenceTask.value
+                succeeded = await persistenceTask.value
             }
         }
+        return succeeded
+    }
+
+    private func putCachedValue<T: Encodable>(_ value: T, key: String) async throws {
+#if DEBUG
+        if let error = cacheWriteFailureForTesting?(key) { throw error }
+#endif
+        try await cache.put(value, key: key)
     }
 
     private func writeMetadataSnapshot() async -> Bool {
@@ -5741,31 +5778,31 @@ final class WorkspaceStore: ObservableObject {
         let tombstonesKey = "cli.directory.tombstones.\(machine.id)"
         var succeeded = true
         do {
-            try await cache.put(machineSnapshot, key: "machine")
+            try await putCachedValue(machineSnapshot, key: "machine")
         } catch {
             succeeded = false
             recordMetadataPersistenceFailure(key: "machine", error: error)
         }
         do {
-            try await cache.put(runtimesSnapshot, key: "runtimes")
+            try await putCachedValue(runtimesSnapshot, key: "runtimes")
         } catch {
             succeeded = false
             recordMetadataPersistenceFailure(key: "runtimes", error: error)
         }
         do {
-            try await cache.put(instancesSnapshot, key: "instances")
+            try await putCachedValue(instancesSnapshot, key: "instances")
         } catch {
             succeeded = false
             recordMetadataPersistenceFailure(key: "instances", error: error)
         }
         do {
-            try await cache.put(sessionsSnapshot, key: "sessions")
+            try await putCachedValue(sessionsSnapshot, key: "sessions")
         } catch {
             succeeded = false
             recordMetadataPersistenceFailure(key: "sessions", error: error)
         }
         do {
-            try await cache.put(tombstonesSnapshot, key: tombstonesKey)
+            try await putCachedValue(tombstonesSnapshot, key: tombstonesKey)
         } catch {
             succeeded = false
             recordMetadataPersistenceFailure(key: tombstonesKey, error: error)

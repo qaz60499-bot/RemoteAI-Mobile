@@ -313,6 +313,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launchEnvironment["REMOTEAI_UI_CLI_NEW_SESSION_TITLE"] = title
+        app.launchEnvironment["REMOTEAI_UI_CLI_HISTORY_COUNT"] = "0"
         app.launch()
         openCLIWorkbench(app)
 

@@ -1217,9 +1217,47 @@ final class CLIMobileTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(store.machine.state, .online, "Suspension must wait for the in-flight metadata write")
         await metadataGate.release()
-        await suspension.value
+        let persistenceSucceeded = await suspension.value
+        XCTAssertTrue(persistenceSucceeded)
         let cachedSessions: [SessionDescriptor]? = try await cache.get([SessionDescriptor].self, key: "sessions")
         XCTAssertEqual(cachedSessions?.map(\.id), ["retained"])
+    }
+
+    @MainActor
+    func testSuspendReportsMetadataPersistenceFailure() async throws {
+        let transport = WorkbenchProbeTransport()
+        try await transport.connect()
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id,
+            kind: .cloudcode, name: "Cloud Code")
+        let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id,
+            name: "Cloud Code", subtitle: nil, config: ["cliMobile": .bool(true)])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+        let metadataGate = TranscriptCacheReadGate()
+        store.metadataPersistenceBarrierForTesting = { await metadataGate.pause() }
+        store.cacheWriteFailureForTesting = { $0 == "sessions" ? StoreError.valueTooLarge : nil }
+
+        let created = await store.createSessionWithResult(runtime: runtime, instance: instance,
+            title: "metadata-write-failure", upstreamId: "provider-a")
+        let createdSession = try XCTUnwrap(created)
+        for _ in 0..<100 {
+            if await metadataGate.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let metadataWritePaused = await metadataGate.paused
+        XCTAssertTrue(metadataWritePaused)
+
+        let suspension = Task { await store.suspend() }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(store.machine.state, .online, "Suspension must wait for the failed metadata write to finish")
+        await metadataGate.release()
+        let persistenceSucceeded = await suspension.value
+        XCTAssertFalse(persistenceSucceeded)
+        let cachedSessions: [SessionDescriptor]? = try await cache.get([SessionDescriptor].self, key: "sessions")
+        XCTAssertFalse(cachedSessions?.contains { $0.id == createdSession.id } == true)
     }
 
     @MainActor
@@ -1858,7 +1896,8 @@ final class CLIMobileTests: XCTestCase {
     @MainActor
     func testManagedCLISendReturnsBeforeSlowHistoryRecoveryAndStillReconcilesEcho() async throws {
         let mock = MockTransport(scenario: .deltaOnlySend, historyCount: 0, cliMobile: true)
-        let store = WorkspaceStore(transport: mock, cache: try SQLiteStore.inMemory())
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: mock, cache: cache)
         let persistenceGate = TranscriptCacheReadGate()
         store.cliSendRecordPersistenceBarrierForTesting = { await persistenceGate.pause() }
         await store.start()
@@ -1925,7 +1964,39 @@ final class CLIMobileTests: XCTestCase {
         let sendAttempts = await mock.actionAttemptCount("sendMessage")
         XCTAssertEqual(storedUserCount, 1)
         XCTAssertEqual(sendAttempts, 1)
-        await store.suspend()
+        let persistenceSucceeded = await store.suspend()
+        XCTAssertTrue(persistenceSucceeded)
+        let savedRecords: [CLISendRecord]? = try await cache.get(
+            [CLISendRecord].self, key: "cli.sendRecords.\(store.machine.id).slow-first-send")
+        XCTAssertEqual(savedRecords?.first(where: { $0.id == commandId })?.state, .completed)
+    }
+
+    @MainActor
+    func testCLISendRecordPersistenceFailureKeepsConfirmedDeliveryAndSurfacesWarning() async throws {
+        let mock = MockTransport(scenario: .deltaOnlySend, historyCount: 0, cliMobile: true)
+        let cache = try SQLiteStore.inMemory()
+        let store = WorkspaceStore(transport: mock, cache: cache)
+        await store.start()
+        let runtimeId = "runtime.codex"
+        let instanceId = "codex.remoteai"
+        store.runtimes = [RuntimeDescriptor(id: runtimeId, machineId: store.machine.id, kind: .codex, name: "Codex")]
+        store.instances = [InstanceDescriptor(id: instanceId, runtimeId: runtimeId, name: "Codex", subtitle: nil)]
+        store.sessions = [SessionDescriptor(id: "failed-persistence", instanceId: instanceId, title: "Failed persistence",
+            state: .idle, updatedAt: Date(), cliMetadata: ["cliMobile": .bool(true), "controlMode": .string("managed")])]
+        store.cacheWriteFailureForTesting = { $0.hasPrefix("cli.sendRecords.") ? StoreError.valueTooLarge : nil }
+        let commandId = UUID()
+
+        let accepted = await store.send(text: "confirmed despite local record failure", runtimeId: runtimeId,
+            instanceId: instanceId, sessionId: "failed-persistence", commandId: commandId)
+
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(store.commandStates[commandId], .completed)
+        let persistenceSucceeded = await store.suspend()
+        XCTAssertFalse(persistenceSucceeded)
+        XCTAssertTrue(store.errors["failed-persistence"]?.contains("本机发送记录未能保存") == true)
+        let savedRecords: [CLISendRecord]? = try await cache.get(
+            [CLISendRecord].self, key: "cli.sendRecords.\(store.machine.id).failed-persistence")
+        XCTAssertNil(savedRecords)
     }
 
     func testNativeSendCapabilityRequiresExactLiveNonHistorySession() {

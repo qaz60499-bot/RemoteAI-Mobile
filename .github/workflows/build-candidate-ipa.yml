@@ -237,7 +237,7 @@ jobs:
             | tee build/cli-focused-unit.log
           grep -E 'Executed 3 tests, with 0 failures' build/cli-focused-unit.log
 
-      - name: Managed CLI creation offline-response regression
+      - name: Managed CLI creation and persistence regression
         if: inputs.gate == 'cli-new-session'
         run: |
           set -euo pipefail
@@ -249,8 +249,10 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testProjectPathValidationAcceptsWindowsAbsolutePathsAndRejectsRelativePaths \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testDesktopCreationRejectsOtherRuntimeAndMismatchedStation \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendDrainsInFlightSessionDeletionBeforeMetadataSnapshot \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendReportsMetadataPersistenceFailure \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLISendRecordPersistenceFailureKeepsConfirmedDeliveryAndSurfacesWarning \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 7 tests?, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 9 tests?, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'
@@ -452,7 +454,7 @@ jobs:
             echo '- Candidate only; not final release acceptance'
             echo '- External Live iOS Relay pairing smoke: intentionally excluded from this workflow'
             if [[ '${{ inputs.gate }}' == 'cli-new-session' ]]; then
-              echo '- Focused managed CLI create/offline-response regression: PASS'
+              echo '- Focused managed CLI create/offline-response/persistence regression: PASS'
               echo '- Focused managed CLI UI: PASS (unavailable history retains the draft; Codex and Cloud Code new sessions reopen without duplicates)'
               echo '- General unit, streaming cadence, and full-history UI suites: not run in this focused gate'
             elif [[ '${{ inputs.gate }}' == 'cli-package' ]]; then
