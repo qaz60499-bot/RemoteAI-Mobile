@@ -1916,11 +1916,11 @@ struct CLIComposerInput: UIViewRepresentable {
         context.coordinator.trace("update", view)
         if view.text != text {
             if text.isEmpty {
-                view.unmarkText()
-                view.text = text
+                context.coordinator.synchronize(text, in: view)
             } else if view.markedTextRange == nil {
-                view.text = text
+                context.coordinator.synchronize(text, in: view)
             }
+            context.coordinator.trace("update_applied", view)
         }
     }
 
@@ -1929,7 +1929,15 @@ struct CLIComposerInput: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var input: CLIComposerInput
         weak var textView: UITextView?
+        private var isSynchronizingBinding = false
         init(input: CLIComposerInput) { self.input = input }
+
+        func synchronize(_ text: String, in textView: UITextView) {
+            isSynchronizingBinding = true
+            defer { isSynchronizingBinding = false }
+            if text.isEmpty { textView.unmarkText() }
+            textView.text = text
+        }
 
         @objc func dismissKeyboard() {
             guard let textView else { return }
@@ -1941,6 +1949,7 @@ struct CLIComposerInput: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             trace("changed", textView)
+            guard !isSynchronizingBinding else { return }
             input.text = textView.text
         }
 
