@@ -1172,6 +1172,54 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(command.payload["accountSlot"]?.intValue, 1)
         XCTAssertEqual(command.payload["accountFingerprint"]?.stringValue, accountFingerprint)
         await store.suspend()
+        let createdId = try XCTUnwrap(created?.id)
+        let cachedSessions: [SessionDescriptor]? = try await store.cache.get([SessionDescriptor].self, key: "sessions")
+        XCTAssertEqual(cachedSessions?.filter { $0.id == createdId }.count, 1)
+    }
+
+    @MainActor
+    func testSuspendDrainsInFlightSessionDeletionBeforeMetadataSnapshot() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = MockTransport(historyCount: 0)
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        let started = await store.start()
+        XCTAssertTrue(started)
+        let metadataGate = TranscriptCacheReadGate()
+        store.metadataPersistenceBarrierForTesting = { await metadataGate.pause() }
+
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id,
+            kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.suspend-regression", runtimeId: runtime.id,
+            name: "Codex", subtitle: nil, config: ["cliMobile": .bool(true)])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+        store.sessions = ["deleted", "retained"].map {
+            SessionDescriptor(id: $0, instanceId: instance.id, title: $0, state: .idle, updatedAt: Date())
+        }
+        try await cache.put(store.sessions, key: "sessions")
+
+        await transport.injectEvent(RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: 1201,
+            machineId: store.machine.id, runtimeId: runtime.id, instanceId: instance.id,
+            sessionId: "deleted", type: "SESSION_DELETED", payload: [:], createdAt: Date()), deliverLive: true)
+        for _ in 0..<100 {
+            if !store.sessions.contains(where: { $0.id == "deleted" }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(store.sessions.contains { $0.id == "deleted" }, "The deletion event must be in flight before suspension")
+
+        let suspension = Task { await store.suspend() }
+        for _ in 0..<100 {
+            if await metadataGate.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let writePaused = await metadataGate.paused
+        XCTAssertTrue(writePaused, "The session deletion must reach metadata persistence before suspension")
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(store.machine.state, .online, "Suspension must wait for the in-flight metadata write")
+        await metadataGate.release()
+        await suspension.value
+        let cachedSessions: [SessionDescriptor]? = try await cache.get([SessionDescriptor].self, key: "sessions")
+        XCTAssertEqual(cachedSessions?.map(\.id), ["retained"])
     }
 
     @MainActor
@@ -1811,6 +1859,8 @@ final class CLIMobileTests: XCTestCase {
     func testManagedCLISendReturnsBeforeSlowHistoryRecoveryAndStillReconcilesEcho() async throws {
         let mock = MockTransport(scenario: .deltaOnlySend, historyCount: 0, cliMobile: true)
         let store = WorkspaceStore(transport: mock, cache: try SQLiteStore.inMemory())
+        let persistenceGate = TranscriptCacheReadGate()
+        store.cliSendRecordPersistenceBarrierForTesting = { await persistenceGate.pause() }
         await store.start()
         let runtimeId = "runtime.codex"
         let instanceId = "codex.remoteai"
@@ -1845,10 +1895,20 @@ final class CLIMobileTests: XCTestCase {
             }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
+        var recordPersistencePaused = false
+        for _ in 0..<200 {
+            if await persistenceGate.paused {
+                recordPersistencePaused = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
         await mock.releaseRecentHistoryForTesting()
+        await persistenceGate.release()
         let accepted = await send.value
         XCTAssertTrue(historyPaused, "The managed CLI post-send recovery must reach the delayed history read")
         XCTAssertTrue(returnedBeforeRelease, "A confirmed send must return while history recovery is still blocked")
+        XCTAssertTrue(recordPersistencePaused, "Send-record persistence must not block a confirmed send")
         XCTAssertTrue(accepted)
         XCTAssertEqual(store.commandStates[commandId], .completed)
 

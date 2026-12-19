@@ -146,7 +146,10 @@ final class WorkspaceStore: ObservableObject {
     let cache: SQLiteStore
 #if DEBUG
     var cachedTranscriptReadBarrierForTesting: (() async -> Void)?
+    var metadataPersistenceBarrierForTesting: (() async -> Void)?
+    var cliSendRecordPersistenceBarrierForTesting: (() async -> Void)?
 #endif
+    private var cliSendRecordPersistenceTask: Task<Void, Never>?
     private var tracker = SequenceTracker()
     private var eventReplayGuard = BoundedReplayGuard(capacity: 8192)
     private var eventTask: Task<Void, Never>?
@@ -161,6 +164,8 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var syncState = "unknown"
     private let messageAttachmentCache = NSCache<NSString, NSData>()
     private var flushTask: Task<Void, Never>?
+    private var metadataPersistenceTask: Task<Bool, Never>?
+    private var metadataPersistenceRevision: UInt64 = 0
     private var startInProgress = false
     private var restartAfterStart = false
     private var pairingInProgress = false
@@ -612,20 +617,25 @@ final class WorkspaceStore: ObservableObject {
         guard !isSuspended else { return }
         wasOnlineBeforeBackground = machine.state == .online
         isSuspended = true
-        for commandId in dispatchedCLISends.values where commandStates[commandId] == .executing {
-            commandStates[commandId] = .unknown
-        }
-        invalidateCLIWorkbench()
-        cancelRuntimeRefreshes()
-        endTransientConnectionPresentation()
         lifecycleGeneration &+= 1
         let suspensionGeneration = lifecycleGeneration
         restartAfterStart = false
         let monitorTask = stopConnectionMonitor()
-        eventTask?.cancel()
+        let pendingEventTask = eventTask
+        pendingEventTask?.cancel()
         eventTask = nil
         healthTask?.cancel()
         healthTask = nil
+        cancelRuntimeRefreshes()
+        await pendingEventTask?.value
+        cancelRuntimeRefreshes()
+        await waitForPendingMetadataPersistence()
+        await cliSendRecordPersistenceTask?.value
+        for commandId in dispatchedCLISends.values where commandStates[commandId] == .executing {
+            commandStates[commandId] = .unknown
+        }
+        invalidateCLIWorkbench()
+        endTransientConnectionPresentation()
         flushAllStreaming()
         await transport.disconnect()
         await monitorTask?.value
@@ -3211,13 +3221,27 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    private func saveCLISendRecord(_ record: CLISendRecord) async {
+    private func saveCLISendRecord(_ record: CLISendRecord, waitForPersistence: Bool = true) async {
         var rows = cliSendRecords[record.sessionId] ?? []
         if let index = rows.firstIndex(where: { $0.id == record.id }) { rows[index] = record }
         else { rows.append(record) }
         rows = Array(rows.sorted { $0.createdAt < $1.createdAt }.suffix(50))
         cliSendRecords[record.sessionId] = rows
-        try? await cache.put(rows, key: cliSendRecordsKey(record.sessionId))
+        let key = cliSendRecordsKey(record.sessionId)
+        let cache = self.cache
+        let previous = cliSendRecordPersistenceTask
+#if DEBUG
+        let persistenceBarrier = waitForPersistence ? nil : cliSendRecordPersistenceBarrierForTesting
+#endif
+        let persistence = Task { @MainActor in
+            await previous?.value
+#if DEBUG
+            if let persistenceBarrier { await persistenceBarrier() }
+#endif
+            try? await cache.put(rows, key: key)
+        }
+        cliSendRecordPersistenceTask = persistence
+        if waitForPersistence { await persistence.value }
     }
 
     @discardableResult
@@ -3240,7 +3264,7 @@ final class WorkspaceStore: ObservableObject {
         let accepted = await performSend(text: text, runtimeId: runtimeId, instanceId: instanceId, sessionId: sessionId, attachments: attachments, model: model, reasoningEffort: reasoningEffort, commandId: commandId)
         if var record, generation == lifecycleGeneration, machine.id == machineId, !isSuspended {
             record.state = commandStates[commandId] ?? .failed
-            await saveCLISendRecord(record)
+            await saveCLISendRecord(record, waitForPersistence: !accepted)
             // Return the confirmed submission before reading native consumption
             // receipts. The composer's post-send status refresh and history load
             // already reconcile them; a slow read must not keep Send disabled.
@@ -5676,12 +5700,84 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    private func persistMetadata() async {
-        try? await cache.put(machine, key: "machine")
-        try? await cache.put(runtimes, key: "runtimes")
-        try? await cache.put(instances, key: "instances")
-        try? await cache.put(sessions, key: "sessions")
-        try? await cache.put(cliDirectoryTombstones, key: "cli.directory.tombstones.\(machine.id)")
+    @discardableResult
+    private func persistMetadata() async -> Bool {
+        await scheduleMetadataPersistence().value
+    }
+
+    private func scheduleMetadataPersistence() -> Task<Bool, Never> {
+        let previousTask = metadataPersistenceTask
+        metadataPersistenceRevision &+= 1
+        let persistenceTask = Task { @MainActor [weak self] in
+            if let previousTask {
+                _ = await previousTask.value
+            }
+            guard let self else { return false }
+            return await self.writeMetadataSnapshot()
+        }
+        metadataPersistenceTask = persistenceTask
+        return persistenceTask
+    }
+
+    private func waitForPendingMetadataPersistence() async {
+        var awaitedRevision = metadataPersistenceRevision &- 1
+        while awaitedRevision != metadataPersistenceRevision {
+            awaitedRevision = metadataPersistenceRevision
+            if let persistenceTask = metadataPersistenceTask {
+                _ = await persistenceTask.value
+            }
+        }
+    }
+
+    private func writeMetadataSnapshot() async -> Bool {
+#if DEBUG
+        if let metadataPersistenceBarrierForTesting { await metadataPersistenceBarrierForTesting() }
+#endif
+        let machineSnapshot = machine
+        let runtimesSnapshot = runtimes
+        let instancesSnapshot = instances
+        let sessionsSnapshot = sessions
+        let tombstonesSnapshot = cliDirectoryTombstones
+        let tombstonesKey = "cli.directory.tombstones.\(machine.id)"
+        var succeeded = true
+        do {
+            try await cache.put(machineSnapshot, key: "machine")
+        } catch {
+            succeeded = false
+            recordMetadataPersistenceFailure(key: "machine", error: error)
+        }
+        do {
+            try await cache.put(runtimesSnapshot, key: "runtimes")
+        } catch {
+            succeeded = false
+            recordMetadataPersistenceFailure(key: "runtimes", error: error)
+        }
+        do {
+            try await cache.put(instancesSnapshot, key: "instances")
+        } catch {
+            succeeded = false
+            recordMetadataPersistenceFailure(key: "instances", error: error)
+        }
+        do {
+            try await cache.put(sessionsSnapshot, key: "sessions")
+        } catch {
+            succeeded = false
+            recordMetadataPersistenceFailure(key: "sessions", error: error)
+        }
+        do {
+            try await cache.put(tombstonesSnapshot, key: tombstonesKey)
+        } catch {
+            succeeded = false
+            recordMetadataPersistenceFailure(key: tombstonesKey, error: error)
+        }
+        return succeeded
+    }
+
+    private func recordMetadataPersistenceFailure(key: String, error: Error) {
+        DiagnosticsLog.shared.record("metadata_write_failed", fields: [
+            "key": key,
+            "errorType": String(describing: type(of: error))
+        ], level: "WARN")
     }
 
     private func ingest(_ event: RemoteEvent) async {

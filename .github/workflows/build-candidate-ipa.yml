@@ -248,8 +248,9 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testManagedCLISendReturnsBeforeSlowHistoryRecoveryAndStillReconcilesEcho \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testProjectPathValidationAcceptsWindowsAbsolutePathsAndRejectsRelativePaths \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testDesktopCreationRejectsOtherRuntimeAndMismatchedStation \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendDrainsInFlightSessionDeletionBeforeMetadataSnapshot \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 6 tests?, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 7 tests?, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'
