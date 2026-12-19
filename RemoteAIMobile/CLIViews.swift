@@ -1913,14 +1913,19 @@ struct CLIComposerInput: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.input = self
         view.isEditable = context.environment.isEnabled
-        view.accessibilityValue = text
         context.coordinator.trace("update", view)
+        var synchronizedText = false
         if view.text != text {
             if text.isEmpty {
                 context.coordinator.synchronize(text, in: view)
+                synchronizedText = true
             } else if view.markedTextRange == nil {
                 context.coordinator.synchronize(text, in: view)
+                synchronizedText = true
             }
+        }
+        view.accessibilityValue = view.text
+        if synchronizedText {
             context.coordinator.trace("update_applied", view)
         }
     }

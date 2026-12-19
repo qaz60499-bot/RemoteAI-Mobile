@@ -220,7 +220,7 @@ struct CLIConversationComposer: View {
         let attempt = draft.nextAttempt(retryingUpload: interruptedUpload)
         draft.pendingSend = attempt
         sending = true
-        Task {
+        Task { @MainActor in
             let accepted = await sendInstruction(attempt.text, attempt.attachments, attempt.id)
             let state = store.commandStates[attempt.id]
             let pendingAttemptMatches = draft.pendingSend?.id == attempt.id
