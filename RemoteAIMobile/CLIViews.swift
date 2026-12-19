@@ -1913,6 +1913,7 @@ struct CLIComposerInput: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.input = self
         view.isEditable = context.environment.isEnabled
+        view.accessibilityValue = text
         context.coordinator.trace("update", view)
         if view.text != text {
             if text.isEmpty {
@@ -1960,6 +1961,8 @@ struct CLIComposerInput: UIViewRepresentable {
             DiagnosticsLog.shared.record("cli_input_trace", fields: [
                 "boundary": event, "viewLength": String(textView.text.utf16.count),
                 "bindingLength": String(input.text.utf16.count),
+                "accessibilityLength": String((textView.accessibilityValue as? String)?.utf16.count ?? -1),
+                "editable": String(textView.isEditable),
                 "marked": String(textView.markedTextRange != nil), "replacementLength": String(replacementLength)
             ])
             #endif
