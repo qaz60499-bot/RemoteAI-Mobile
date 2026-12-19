@@ -138,17 +138,11 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(loadHistory.waitForExistence(timeout: 5))
         loadHistory.tap()
 
-        let searchButton = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS[c] %@ OR identifier CONTAINS[c] %@ OR label CONTAINS %@",
-                        "Search", "search", "\u{641c}\u{7d22}")
+        let historyDisclosure = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS %@", "\u{5386}\u{53F2}\u{4E0E}\u{5F85}\u{6062}\u{590D}\u{4F1A}\u{8BDD}")
         ).firstMatch
-        XCTAssertTrue(searchButton.waitForExistence(timeout: 10))
-        searchButton.tap()
-
-        let historySearch = app.searchFields.firstMatch
-        XCTAssertTrue(historySearch.waitForExistence(timeout: 10))
-        historySearch.tap()
-        historySearch.typeText("cloud-history-0")
+        XCTAssertTrue(historyDisclosure.waitForExistence(timeout: 10))
+        historyDisclosure.tap()
 
         let historicalSession = app.descendants(matching: .any)["cli-session-row-cloud-history-0"]
         XCTAssertTrue(historicalSession.waitForExistence(timeout: 10))
