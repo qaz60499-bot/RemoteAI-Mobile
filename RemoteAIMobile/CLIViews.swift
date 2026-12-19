@@ -1888,6 +1888,7 @@ enum CLIComposerPolicy {
 
 struct CLIComposerInput: UIViewRepresentable {
     @Binding var text: String
+    let enabled: Bool = true
     let submit: () -> Void
 
     func makeUIView(context: Context) -> UITextView {
@@ -1912,7 +1913,15 @@ struct CLIComposerInput: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.input = self
-        view.isEditable = context.environment.isEnabled
+        let wasEditable = view.isEditable
+        let wasInteractive = view.isUserInteractionEnabled
+        view.isEditable = enabled
+        view.isUserInteractionEnabled = enabled
+        if enabled {
+            view.accessibilityTraits.remove(.notEnabled)
+        } else {
+            view.accessibilityTraits.insert(.notEnabled)
+        }
         context.coordinator.trace("update", view)
         var synchronizedText = false
         if view.text != text {
@@ -1924,7 +1933,14 @@ struct CLIComposerInput: UIViewRepresentable {
                 synchronizedText = true
             }
         }
+        let accessibilityValueChanged = (view.accessibilityValue as? String) != view.text
         view.accessibilityValue = view.text
+        let accessibilityStateChanged = wasEditable != enabled || wasInteractive != enabled
+        if synchronizedText || accessibilityValueChanged || accessibilityStateChanged {
+            context.coordinator.refreshAccessibility(view,
+                                                     valueChanged: synchronizedText || accessibilityValueChanged,
+                                                     stateChanged: accessibilityStateChanged)
+        }
         if synchronizedText {
             context.coordinator.trace("update_applied", view)
         }
@@ -1957,6 +1973,19 @@ struct CLIComposerInput: UIViewRepresentable {
             trace("changed", textView)
             guard !isSynchronizingBinding else { return }
             input.text = textView.text
+        }
+
+        func refreshAccessibility(_ textView: UITextView, valueChanged: Bool, stateChanged: Bool) {
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView else { return }
+                textView.accessibilityValue = textView.text
+                if valueChanged {
+                    UIAccessibility.post(notification: .valueChanged, argument: textView)
+                }
+                if stateChanged {
+                    UIAccessibility.post(notification: .layoutChanged, argument: textView)
+                }
+            }
         }
 
         func trace(_ event: String, _ textView: UITextView, replacementLength: Int = -1) {

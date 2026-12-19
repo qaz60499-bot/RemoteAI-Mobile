@@ -159,8 +159,9 @@ struct CLIConversationComposer: View {
                 .accessibilityLabel(speech.isRecording || speech.isStarting ? "结束语音输入" : "语音输入")
                 .accessibilityIdentifier("CLIVoiceInput")
                 .disabled(sending || stopping)
-                CLIComposerInput(text: $draft.text, submit: submitInstruction).frame(height: 64)
-                    .disabled(sending || stopping || speech.isRecording || speech.isStarting)
+                CLIComposerInput(text: $draft.text,
+                                 enabled: !(sending || stopping || speech.isRecording || speech.isStarting),
+                                 submit: submitInstruction).frame(height: 64)
                     .overlay(alignment: .topLeading) {
                         if draft.text.isEmpty {
                             Text("发送到当前会话").foregroundColor(.secondary)
