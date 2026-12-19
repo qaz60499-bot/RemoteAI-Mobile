@@ -223,12 +223,27 @@ struct CLIConversationComposer: View {
         Task {
             let accepted = await sendInstruction(attempt.text, attempt.attachments, attempt.id)
             let state = store.commandStates[attempt.id]
-            if draft.pendingSend?.id == attempt.id, draft.finish(accepted: accepted, state: state) {
-                if visible, scenePhase == .active {
+            let pendingAttemptMatches = draft.pendingSend?.id == attempt.id
+            let inputMatches = draft.matchesPendingInput
+            let clearedDraft = pendingAttemptMatches && draft.finish(accepted: accepted, state: state)
+#if DEBUG
+            DiagnosticsLog.shared.record("cli_composer_send_settled", fields: [
+                "commandId": attempt.id.uuidString,
+                "accepted": String(accepted),
+                "state": state.map { String(describing: $0) } ?? "none",
+                "pendingAttemptMatches": String(pendingAttemptMatches),
+                "inputMatches": String(inputMatches),
+                "clearedDraft": String(clearedDraft),
+                "draftLength": String(draft.text.utf16.count)
+            ])
+#endif
+            sending = false
+            if clearedDraft, visible, scenePhase == .active {
+                Task { @MainActor in
+                    await Task.yield()
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 }
             }
-            sending = false
             if accepted, !instance.isManagedCLI {
                 // Native desktop sends have no RemoteAI message event until the
                 // original CLI accepts the instruction. One status refresh imports
