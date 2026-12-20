@@ -343,31 +343,29 @@ final class RemoteAIMobileUITests: XCTestCase {
 
         let composer = app.textViews["CLIMessageComposer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 10), "Creating a managed CLI session must open its conversation")
-        let message = "first-send-\(desktopKind)"
+        let message = "firstsend\(desktopKind)"
         let composerReady = NSPredicate(format: "isHittable == true AND isEnabled == true")
         expectation(for: composerReady, evaluatedWith: composer)
         waitForExpectations(timeout: 10)
         composer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        let keyboardFocus = app.descendants(matching: .any)
-            .matching(identifier: "CLIMessageComposer")
-            .matching(NSPredicate(format: "hasKeyboardFocus == true"))
-            .firstMatch
-        let focusedAfterTap = keyboardFocus.exists
         let keyboard = app.keyboards.firstMatch
         let keyboardExists = keyboard.waitForExistence(timeout: 10)
-        let focusedBeforeTyping = keyboardFocus.exists
-        XCTContext.runActivity(named: "Managed CLI composer focus diagnostics") { activity in
-            let attachment = XCTAttachment(string: "after tap hasKeyboardFocus=\(focusedAfterTap); before typeText hasKeyboardFocus=\(focusedBeforeTyping); keyboard exists=\(keyboardExists); composer enabled=\(composer.isEnabled); composer hittable=\(composer.isHittable)")
-            attachment.name = "Managed CLI composer focus boundary"
+        XCTContext.runActivity(named: "Managed CLI composer keyboard diagnostics") { activity in
+            let attachment = XCTAttachment(string: "keyboard exists=\(keyboardExists); composer enabled=\(composer.isEnabled); composer hittable=\(composer.isHittable)")
+            attachment.name = "Managed CLI composer keyboard availability"
             attachment.lifetime = .keepAlways
             activity.add(attachment)
         }
         XCTAssertTrue(keyboardExists, "Tapping the composer must enable first-message input")
-        // On the hosted simulator, UIKit reports the tapped UITextView as first
-        // responder and the keyboard is visible, but XCUIElement.typeText still
-        // rejects this element when hasKeyboardFocus is false. Type through the
-        // focused app and verify the exact composer value below.
-        app.typeText(message)
+        let shift = keyboard.buttons["shift"]
+        XCTAssertTrue(shift.waitForExistence(timeout: 3), "The software keyboard shift key must be available")
+        if shift.isSelected { shift.tap() }
+        for character in message {
+            let key = keyboard.keys[String(character).uppercased()]
+            XCTAssertTrue(key.waitForExistence(timeout: 3), "Keyboard key \(character) must be available")
+            XCTAssertTrue(key.isHittable, "Keyboard key \(character) must be hittable")
+            key.tap()
+        }
         expectation(for: NSPredicate { _, _ in composer.value as? String == message }, evaluatedWith: nil)
         waitForExpectations(timeout: 30)
         XCTAssertEqual(composer.value as? String, message)
