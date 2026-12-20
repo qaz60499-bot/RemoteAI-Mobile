@@ -1937,9 +1937,7 @@ struct CLIComposerInput: UIViewRepresentable {
         view.accessibilityValue = view.text
         let accessibilityStateChanged = wasEditable != enabled || wasInteractive != enabled
         if synchronizedText || accessibilityValueChanged || accessibilityStateChanged {
-            context.coordinator.refreshAccessibility(view,
-                                                     valueChanged: synchronizedText || accessibilityValueChanged,
-                                                     stateChanged: accessibilityStateChanged)
+            context.coordinator.refreshAccessibility(view, stateChanged: accessibilityStateChanged)
         }
         if synchronizedText {
             context.coordinator.trace("update_applied", view)
@@ -1975,11 +1973,11 @@ struct CLIComposerInput: UIViewRepresentable {
             input.text = textView.text
         }
 
-        func refreshAccessibility(_ textView: UITextView, valueChanged: Bool, stateChanged: Bool) {
+        func refreshAccessibility(_ textView: UITextView, stateChanged: Bool) {
             DispatchQueue.main.async { [weak textView] in
                 guard let textView else { return }
                 textView.accessibilityValue = textView.text
-                if valueChanged || stateChanged {
+                if stateChanged {
                     UIAccessibility.post(notification: .layoutChanged, argument: textView)
                 }
             }
