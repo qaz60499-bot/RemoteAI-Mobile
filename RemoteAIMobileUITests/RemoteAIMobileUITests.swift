@@ -360,8 +360,9 @@ final class RemoteAIMobileUITests: XCTestCase {
         let shift = keyboard.buttons["shift"]
         XCTAssertTrue(shift.waitForExistence(timeout: 3), "The software keyboard shift key must be available")
         if shift.isSelected { shift.tap() }
+        XCTAssertFalse(shift.isSelected, "The software keyboard must be lowercase before typing the draft")
         for character in message {
-            let key = keyboard.keys[String(character).uppercased()]
+            let key = keyboard.keys[String(character).lowercased()]
             XCTAssertTrue(key.waitForExistence(timeout: 3), "Keyboard key \(character) must be available")
             XCTAssertTrue(key.isHittable, "Keyboard key \(character) must be hittable")
             key.tap()
