@@ -151,12 +151,35 @@ final class RemoteAIMobileUITests: XCTestCase {
 
         let composer = app.textViews["CLIMessageComposer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
-        composer.tap()
-        composer.typeText("keep this draft in the selected history conversation")
-        expectation(for: NSPredicate { _, _ in
-            composer.value as? String == "keep this draft in the selected history conversation"
-        }, evaluatedWith: nil)
+        let draft = "keep this draft in the selected history conversation"
+        let composerReady = NSPredicate(format: "isHittable == true AND isEnabled == true")
+        expectation(for: composerReady, evaluatedWith: composer)
         waitForExpectations(timeout: 10)
+        composer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
+                      "Tapping the history composer must show the software keyboard")
+        let shift = keyboard.buttons["shift"]
+        XCTAssertTrue(shift.waitForExistence(timeout: 3))
+        if shift.isSelected { shift.tap() }
+        XCTAssertFalse(shift.isSelected, "The software keyboard must be lowercase before typing the draft")
+        for character in draft {
+            if character == " " {
+                let space = keyboard.buttons["space"]
+                XCTAssertTrue(space.waitForExistence(timeout: 3), "The keyboard space key must be available")
+                XCTAssertTrue(space.isHittable, "The keyboard space key must be hittable")
+                space.tap()
+            } else {
+                let key = keyboard.keys[String(character).lowercased()]
+                XCTAssertTrue(key.waitForExistence(timeout: 3), "Keyboard key \(character) must be available")
+                XCTAssertTrue(key.isHittable, "Keyboard key \(character) must be hittable")
+                key.tap()
+            }
+        }
+        expectation(for: NSPredicate { _, _ in
+            composer.value as? String == draft
+        }, evaluatedWith: nil)
+        waitForExpectations(timeout: 30)
 
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.isEnabled)
@@ -166,7 +189,7 @@ final class RemoteAIMobileUITests: XCTestCase {
             format: "label CONTAINS %@", "不会自动新建或切换会话"
         )).firstMatch
         XCTAssertTrue(unavailableMessage.waitForExistence(timeout: 10))
-        XCTAssertEqual(composer.value as? String, "keep this draft in the selected history conversation")
+        XCTAssertEqual(composer.value as? String, draft)
         XCTAssertFalse(app.navigationBars["新建 CLI 会话"].exists)
     }
 
