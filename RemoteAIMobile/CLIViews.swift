@@ -1888,7 +1888,7 @@ enum CLIComposerPolicy {
 
 struct CLIComposerInput: UIViewRepresentable {
     @Binding var text: String
-    let enabled: Bool = true
+    var enabled: Bool = true
     let submit: () -> Void
 
     func makeUIView(context: Context) -> UITextView {
@@ -1979,10 +1979,7 @@ struct CLIComposerInput: UIViewRepresentable {
             DispatchQueue.main.async { [weak textView] in
                 guard let textView else { return }
                 textView.accessibilityValue = textView.text
-                if valueChanged {
-                    UIAccessibility.post(notification: .valueChanged, argument: textView)
-                }
-                if stateChanged {
+                if valueChanged || stateChanged {
                     UIAccessibility.post(notification: .layoutChanged, argument: textView)
                 }
             }
