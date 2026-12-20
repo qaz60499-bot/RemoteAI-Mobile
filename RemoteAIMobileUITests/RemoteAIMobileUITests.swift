@@ -363,7 +363,11 @@ final class RemoteAIMobileUITests: XCTestCase {
             activity.add(attachment)
         }
         XCTAssertTrue(keyboardExists, "Tapping the composer must enable first-message input")
-        composer.typeText(message)
+        // On the hosted simulator, UIKit reports the tapped UITextView as first
+        // responder and the keyboard is visible, but XCUIElement.typeText still
+        // rejects this element when hasKeyboardFocus is false. Type through the
+        // focused app and verify the exact composer value below.
+        app.typeText(message)
         expectation(for: NSPredicate { _, _ in composer.value as? String == message }, evaluatedWith: nil)
         waitForExpectations(timeout: 30)
         XCTAssertEqual(composer.value as? String, message)
