@@ -1908,6 +1908,7 @@ struct CLIComposerInput: UIViewRepresentable {
         toolbar.items = [UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil), dismiss]
         toolbar.sizeToFit()
         view.inputAccessoryView = toolbar
+        context.coordinator.trace("make", view)
         return view
     }
 
@@ -1978,9 +1979,18 @@ struct CLIComposerInput: UIViewRepresentable {
                 guard let textView else { return }
                 textView.accessibilityValue = textView.text
                 if stateChanged {
+                    self.trace("layoutChanged", textView)
                     UIAccessibility.post(notification: .layoutChanged, argument: textView)
                 }
             }
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            trace("didBeginEditing", textView)
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            trace("didEndEditing", textView)
         }
 
         func trace(_ event: String, _ textView: UITextView, replacementLength: Int = -1) {
@@ -1991,7 +2001,9 @@ struct CLIComposerInput: UIViewRepresentable {
                 "boundary": event, "viewLength": String(textView.text.utf16.count),
                 "bindingLength": String(input.text.utf16.count),
                 "accessibilityLength": String((textView.accessibilityValue as? String)?.utf16.count ?? -1),
+                "inputEnabled": String(input.enabled), "interactionEnabled": String(textView.isUserInteractionEnabled),
                 "editable": String(textView.isEditable),
+                "firstResponder": String(textView.isFirstResponder), "windowAttached": String(textView.window != nil),
                 "marked": String(textView.markedTextRange != nil), "replacementLength": String(replacementLength)
             ])
             #endif

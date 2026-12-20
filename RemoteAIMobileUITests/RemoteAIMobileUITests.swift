@@ -348,8 +348,21 @@ final class RemoteAIMobileUITests: XCTestCase {
         expectation(for: composerReady, evaluatedWith: composer)
         waitForExpectations(timeout: 10)
         composer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let keyboardFocus = app.descendants(matching: .any)
+            .matching(identifier: "CLIMessageComposer")
+            .matching(NSPredicate(format: "hasKeyboardFocus == true"))
+            .firstMatch
+        let focusedAfterTap = keyboardFocus.exists
         let keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "Tapping the composer must enable first-message input")
+        let keyboardExists = keyboard.waitForExistence(timeout: 10)
+        let focusedBeforeTyping = keyboardFocus.exists
+        XCTContext.runActivity(named: "Managed CLI composer focus diagnostics") { activity in
+            let attachment = XCTAttachment(string: "after tap hasKeyboardFocus=\(focusedAfterTap); before typeText hasKeyboardFocus=\(focusedBeforeTyping); keyboard exists=\(keyboardExists); composer enabled=\(composer.isEnabled); composer hittable=\(composer.isHittable)")
+            attachment.name = "Managed CLI composer focus boundary"
+            attachment.lifetime = .keepAlways
+            activity.add(attachment)
+        }
+        XCTAssertTrue(keyboardExists, "Tapping the composer must enable first-message input")
         composer.typeText(message)
         expectation(for: NSPredicate { _, _ in composer.value as? String == message }, evaluatedWith: nil)
         waitForExpectations(timeout: 30)
