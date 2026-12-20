@@ -308,6 +308,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launchEnvironment["REMOTEAI_UI_CLI_NEW_SESSION_TITLE"] = title
         app.launchEnvironment["REMOTEAI_UI_CLI_HISTORY_COUNT"] = "0"
+        app.launchEnvironment["REMOTEAI_UI_COMPOSER_TRACE"] = "1"
         app.launch()
         openCLIWorkbench(app)
 
