@@ -165,7 +165,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertFalse(shift.isSelected, "The software keyboard must be lowercase before typing the draft")
         for character in draft {
             if character == " " {
-                let space = keyboard.buttons["space"]
+                let space = keyboard.keys["space"]
                 XCTAssertTrue(space.waitForExistence(timeout: 3), "The keyboard space key must be available")
                 XCTAssertTrue(space.isHittable, "The keyboard space key must be hittable")
                 space.tap()
