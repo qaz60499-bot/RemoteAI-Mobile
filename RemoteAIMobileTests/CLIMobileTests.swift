@@ -2614,17 +2614,7 @@ final class CLIMobileTests: XCTestCase {
         let (mock, store, rows) = try await makeCLIHistoryPagingFixture(messageCount: 135)
         await mock.pauseNextRecentHistoryForTesting()
         let recentLoad = Task { await store.loadSession("codex6-a") }
-        for _ in 0..<100 {
-            if await mock.recentHistoryIsPausedForTesting { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        guard await mock.recentHistoryIsPausedForTesting else {
-            await mock.releaseRecentHistoryForTesting()
-            await recentLoad.value
-            await store.suspend()
-            XCTFail("The recent history read must pause before the older page completes")
-            return
-        }
+        await mock.waitForRecentHistoryPauseForTesting()
 
         await store.loadOlder("codex6-a")
         await mock.releaseRecentHistoryForTesting()
@@ -2643,17 +2633,7 @@ final class CLIMobileTests: XCTestCase {
         let (mock, store, rows) = try await makeCLIHistoryPagingFixture(messageCount: 135)
         await mock.pauseNextOlderHistoryForTesting()
         let olderLoad = Task { await store.loadOlder("codex6-a") }
-        for _ in 0..<100 {
-            if await mock.olderHistoryIsPausedForTesting { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        guard await mock.olderHistoryIsPausedForTesting else {
-            await mock.releaseOlderHistoryForTesting()
-            await olderLoad.value
-            await store.suspend()
-            XCTFail("The older history read must pause before the recent page completes")
-            return
-        }
+        await mock.waitForOlderHistoryPauseForTesting()
 
         await store.loadSession("codex6-a")
         await mock.releaseOlderHistoryForTesting()
@@ -2672,17 +2652,7 @@ final class CLIMobileTests: XCTestCase {
         let (mock, store, _) = try await makeCLIHistoryPagingFixture(messageCount: 80)
         await mock.pauseNextRecentHistoryForTesting()
         let recentLoad = Task { await store.loadSession("codex6-a") }
-        for _ in 0..<100 {
-            if await mock.recentHistoryIsPausedForTesting { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        guard await mock.recentHistoryIsPausedForTesting else {
-            await mock.releaseRecentHistoryForTesting()
-            await recentLoad.value
-            await store.suspend()
-            XCTFail("The recent history read must pause before the terminal older page")
-            return
-        }
+        await mock.waitForRecentHistoryPauseForTesting()
 
         await store.loadOlder("codex6-a")
         XCTAssertEqual(store.hasMoreBySession["codex6-a"], false)

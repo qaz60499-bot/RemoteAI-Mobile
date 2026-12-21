@@ -38,9 +38,11 @@ actor MockTransport: Transport {
     private var responseDelayNanoseconds: [String: UInt64] = [:]
 #if DEBUG
     private var shouldPauseNextRecentHistoryForTesting = false
+    private var recentHistoryEntryContinuationForTesting: CheckedContinuation<Void, Never>?
     private var recentHistoryPauseContinuationForTesting: CheckedContinuation<Void, Never>?
     private(set) var recentHistoryIsPausedForTesting = false
     private var shouldPauseNextOlderHistoryForTesting = false
+    private var olderHistoryEntryContinuationForTesting: CheckedContinuation<Void, Never>?
     private var olderHistoryPauseContinuationForTesting: CheckedContinuation<Void, Never>?
     private(set) var olderHistoryIsPausedForTesting = false
 #endif
@@ -246,14 +248,30 @@ actor MockTransport: Transport {
     func setResponseDelay(action: String, nanoseconds: UInt64) { responseDelayNanoseconds[action] = nanoseconds }
 #if DEBUG
     func pauseNextRecentHistoryForTesting() { shouldPauseNextRecentHistoryForTesting = true }
+    func waitForRecentHistoryPauseForTesting() async {
+        guard !recentHistoryIsPausedForTesting else { return }
+        await withCheckedContinuation { continuation in
+            recentHistoryEntryContinuationForTesting = continuation
+        }
+    }
     func releaseRecentHistoryForTesting() {
         shouldPauseNextRecentHistoryForTesting = false
+        recentHistoryEntryContinuationForTesting?.resume()
+        recentHistoryEntryContinuationForTesting = nil
         recentHistoryPauseContinuationForTesting?.resume()
         recentHistoryPauseContinuationForTesting = nil
     }
     func pauseNextOlderHistoryForTesting() { shouldPauseNextOlderHistoryForTesting = true }
+    func waitForOlderHistoryPauseForTesting() async {
+        guard !olderHistoryIsPausedForTesting else { return }
+        await withCheckedContinuation { continuation in
+            olderHistoryEntryContinuationForTesting = continuation
+        }
+    }
     func releaseOlderHistoryForTesting() {
         shouldPauseNextOlderHistoryForTesting = false
+        olderHistoryEntryContinuationForTesting?.resume()
+        olderHistoryEntryContinuationForTesting = nil
         olderHistoryPauseContinuationForTesting?.resume()
         olderHistoryPauseContinuationForTesting = nil
     }
@@ -532,6 +550,8 @@ actor MockTransport: Transport {
             if shouldPauseNextRecentHistoryForTesting {
                 shouldPauseNextRecentHistoryForTesting = false
                 recentHistoryIsPausedForTesting = true
+                recentHistoryEntryContinuationForTesting?.resume()
+                recentHistoryEntryContinuationForTesting = nil
                 await withCheckedContinuation { continuation in
                     recentHistoryPauseContinuationForTesting = continuation
                 }
@@ -545,6 +565,8 @@ actor MockTransport: Transport {
             if shouldPauseNextOlderHistoryForTesting {
                 shouldPauseNextOlderHistoryForTesting = false
                 olderHistoryIsPausedForTesting = true
+                olderHistoryEntryContinuationForTesting?.resume()
+                olderHistoryEntryContinuationForTesting = nil
                 await withCheckedContinuation { continuation in
                     olderHistoryPauseContinuationForTesting = continuation
                 }
