@@ -106,6 +106,7 @@ final class WorkspaceStore: ObservableObject {
     @Published var hasMoreBySession: [String: Bool] = [:]
     // Live/cached CLI rows can be sparse. Only a server page advances pagination.
     private var cliHistoryBefore: [String: MessageCursor] = [:]
+    private var cliHistoryPagingRevisionBySession: [String: UInt64] = [:]
     // A short Windows cache page cannot certify the Provider archive beginning.
     // After one empty/failed older-page attempt, require explicit user recheck
     // instead of repeatedly querying the same unverified source on scroll.
@@ -2510,6 +2511,7 @@ final class WorkspaceStore: ObservableObject {
         guard sessionLoads.insert(sessionId).inserted else { return }
         defer { sessionLoads.remove(sessionId) }
         let generation = lifecycleGeneration
+        let cliHistoryPagingRevision = cliHistoryPagingRevisionBySession[sessionId, default: 0]
         await loadCLISendRecords(sessionId)
         guard generation == lifecycleGeneration, !isSuspended else { return }
 
@@ -2612,7 +2614,9 @@ final class WorkspaceStore: ObservableObject {
             let authoritativeItems = route.runtimeId == "runtime.web"
                 ? page.items.map(Self.normalizedWebAssistantMessage)
                 : page.items
-            if route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode" {
+            let isCLIHistory = route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode"
+            if isCLIHistory,
+               cliHistoryPagingRevisionBySession[sessionId, default: 0] == cliHistoryPagingRevision {
                 cliHistoryBefore[sessionId] = page.beforeCursor
             }
             await reconcilePendingUnknownCommands(with: authoritativeItems, sessionId: sessionId)
@@ -2702,8 +2706,11 @@ final class WorkspaceStore: ObservableObject {
             let historyHasMore = (route.runtimeId == "runtime.web"
                 && webOlderPageNeedsExplicitRetry.contains(sessionId))
                 ? false : (page.hasMore || mayHaveUnverifiedWebOlder)
-            if hasMoreBySession[sessionId] != historyHasMore {
-                hasMoreBySession[sessionId] = historyHasMore
+            if !isCLIHistory
+                || cliHistoryPagingRevisionBySession[sessionId, default: 0] == cliHistoryPagingRevision {
+                if hasMoreBySession[sessionId] != historyHasMore {
+                    hasMoreBySession[sessionId] = historyHasMore
+                }
             }
             // A successful history read must not erase a provider terminal failure that
             // was delivered as GENERATION_STOPPED. Keeping the error while the session
@@ -3114,6 +3121,10 @@ final class WorkspaceStore: ObservableObject {
         let generation = lifecycleGeneration
         guard let firstVisible = messagesBySession[sessionId]?.first,
               hasMoreBySession[sessionId] != false else { return }
+        let cliRuntimeId = routeForSession(sessionId)?.runtimeId
+        let isCLIHistory = cliRuntimeId == "runtime.codex" || cliRuntimeId == "runtime.cloudcode"
+        var cliPageBeforeCursor: MessageCursor?
+        var shouldCommitCLIPageBeforeCursor = false
         let isWebRemoteRead = machine.state == .online
             && routeForSession(sessionId)?.runtimeId == "runtime.web"
         if isWebRemoteRead && (webOlderPageNeedsExplicitRetry.contains(sessionId)
@@ -3160,8 +3171,9 @@ final class WorkspaceStore: ObservableObject {
             if machine.state == .online, let route = routeForSession(sessionId) {
                 page = try await transport.loadBefore(machineId: machine.id, runtimeId: route.runtimeId, instanceId: route.instanceId, sessionId: sessionId, before: before, limit: 40)
                 guard generation == lifecycleGeneration, machine.state == .online, !isSuspended else { return }
-                if route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode" {
-                    cliHistoryBefore[sessionId] = page.beforeCursor
+                if isCLIHistory {
+                    cliPageBeforeCursor = page.beforeCursor
+                    shouldCommitCLIPageBeforeCursor = true
                 }
             } else {
                 let local = try await cache.messagesBefore(sessionId: sessionId, before: firstVisible.cursor, limit: 40)
@@ -3201,8 +3213,17 @@ final class WorkspaceStore: ObservableObject {
             }
             // Short cache pages remain nonterminal in the verified codec.
             // Only a true Provider start proof may terminate Web pagination.
-            hasMoreBySession[sessionId] = !webOlderPageNeedsExplicitRetry.contains(sessionId)
+            let historyHasMore = !webOlderPageNeedsExplicitRetry.contains(sessionId)
                 && (page.hasMore || (isWebRemoteRead && page.serverStartProven != true && !page.items.isEmpty))
+            if isCLIHistory {
+                if shouldCommitCLIPageBeforeCursor {
+                    cliHistoryBefore[sessionId] = cliPageBeforeCursor
+                }
+                hasMoreBySession[sessionId] = historyHasMore
+                cliHistoryPagingRevisionBySession[sessionId, default: 0] &+= 1
+            } else {
+                hasMoreBySession[sessionId] = historyHasMore
+            }
             if sessions.first(where: { $0.id == sessionId })?.state != .error {
                 errors[sessionId] = nil
             }
@@ -5151,6 +5172,7 @@ final class WorkspaceStore: ObservableObject {
             messagesBySession.removeValue(forKey: sessionId)
             hasMoreBySession.removeValue(forKey: sessionId)
             cliHistoryBefore.removeValue(forKey: sessionId)
+            cliHistoryPagingRevisionBySession[sessionId, default: 0] &+= 1
         }
         await persistMetadata()
         try? await cache.put(webProjects, key: "web.projects")
@@ -6331,6 +6353,7 @@ final class WorkspaceStore: ObservableObject {
         switch event.type {
         case "SESSION_DELETED":
             cliHistoryBefore.removeValue(forKey: sessionId)
+            cliHistoryPagingRevisionBySession[sessionId, default: 0] &+= 1
             sessions.removeAll { $0.id == sessionId }
             webBindingDetachedSessions.remove(sessionId)
             webChatBindingFaultAtBySession.removeValue(forKey: sessionId)

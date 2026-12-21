@@ -40,6 +40,9 @@ actor MockTransport: Transport {
     private var shouldPauseNextRecentHistoryForTesting = false
     private var recentHistoryPauseContinuationForTesting: CheckedContinuation<Void, Never>?
     private(set) var recentHistoryIsPausedForTesting = false
+    private var shouldPauseNextOlderHistoryForTesting = false
+    private var olderHistoryPauseContinuationForTesting: CheckedContinuation<Void, Never>?
+    private(set) var olderHistoryIsPausedForTesting = false
 #endif
     private var deltaPageLimitForTests: Int? = nil
     private var finishedAttachmentData: [String: Data] = [:]
@@ -247,6 +250,12 @@ actor MockTransport: Transport {
         shouldPauseNextRecentHistoryForTesting = false
         recentHistoryPauseContinuationForTesting?.resume()
         recentHistoryPauseContinuationForTesting = nil
+    }
+    func pauseNextOlderHistoryForTesting() { shouldPauseNextOlderHistoryForTesting = true }
+    func releaseOlderHistoryForTesting() {
+        shouldPauseNextOlderHistoryForTesting = false
+        olderHistoryPauseContinuationForTesting?.resume()
+        olderHistoryPauseContinuationForTesting = nil
     }
 #endif
     func setDeltaPageLimitForTests(_ value: Int) { deltaPageLimitForTests = max(1, value) }
@@ -532,6 +541,16 @@ actor MockTransport: Transport {
             let limit = Int(command.payload["limit"]?.intValue ?? 40)
             response = try success(Array(history[command.sessionId ?? "", default: []].suffix(max(1, min(limit, 100)))))
         case "loadMessagesBefore":
+#if DEBUG
+            if shouldPauseNextOlderHistoryForTesting {
+                shouldPauseNextOlderHistoryForTesting = false
+                olderHistoryIsPausedForTesting = true
+                await withCheckedContinuation { continuation in
+                    olderHistoryPauseContinuationForTesting = continuation
+                }
+                olderHistoryIsPausedForTesting = false
+            }
+#endif
             let limit = Int(command.payload["limit"]?.intValue ?? 40)
             let before = command.payload["before"]?.objectValue
             let beforeDate = before?["createdAt"]?.stringValue.flatMap(RemoteAIDate.parse)

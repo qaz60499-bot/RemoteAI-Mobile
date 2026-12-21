@@ -2609,6 +2609,115 @@ final class CLIMobileTests: XCTestCase {
         await store.suspend()
     }
 
+    @MainActor
+    func testLateCLIRecentHistoryDoesNotRewindOlderPageCursor() async throws {
+        let (mock, store, rows) = try await makeCLIHistoryPagingFixture(messageCount: 135)
+        await mock.pauseNextRecentHistoryForTesting()
+        let recentLoad = Task { await store.loadSession("codex6-a") }
+        for _ in 0..<100 {
+            if await mock.recentHistoryIsPausedForTesting { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard await mock.recentHistoryIsPausedForTesting else {
+            await mock.releaseRecentHistoryForTesting()
+            await recentLoad.value
+            await store.suspend()
+            XCTFail("The recent history read must pause before the older page completes")
+            return
+        }
+
+        await store.loadOlder("codex6-a")
+        await mock.releaseRecentHistoryForTesting()
+        await recentLoad.value
+        await store.loadOlder("codex6-a")
+
+        let messageIDs = Set(store.messagesBySession["codex6-a", default: []].map(\.id))
+        XCTAssertEqual(messageIDs.count, 130)
+        XCTAssertTrue(messageIDs.contains(rows[5].messageId))
+        XCTAssertFalse(messageIDs.contains(rows[4].messageId))
+        await store.suspend()
+    }
+
+    @MainActor
+    func testRecentCLIHistoryCompletingBeforeOlderPageKeepsOlderCursor() async throws {
+        let (mock, store, rows) = try await makeCLIHistoryPagingFixture(messageCount: 135)
+        await mock.pauseNextOlderHistoryForTesting()
+        let olderLoad = Task { await store.loadOlder("codex6-a") }
+        for _ in 0..<100 {
+            if await mock.olderHistoryIsPausedForTesting { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard await mock.olderHistoryIsPausedForTesting else {
+            await mock.releaseOlderHistoryForTesting()
+            await olderLoad.value
+            await store.suspend()
+            XCTFail("The older history read must pause before the recent page completes")
+            return
+        }
+
+        await store.loadSession("codex6-a")
+        await mock.releaseOlderHistoryForTesting()
+        await olderLoad.value
+        await store.loadOlder("codex6-a")
+
+        let messageIDs = Set(store.messagesBySession["codex6-a", default: []].map(\.id))
+        XCTAssertEqual(messageIDs.count, 130)
+        XCTAssertTrue(messageIDs.contains(rows[5].messageId))
+        XCTAssertFalse(messageIDs.contains(rows[4].messageId))
+        await store.suspend()
+    }
+
+    @MainActor
+    func testLateCLIRecentHistoryDoesNotReopenExhaustedOlderPages() async throws {
+        let (mock, store, _) = try await makeCLIHistoryPagingFixture(messageCount: 80)
+        await mock.pauseNextRecentHistoryForTesting()
+        let recentLoad = Task { await store.loadSession("codex6-a") }
+        for _ in 0..<100 {
+            if await mock.recentHistoryIsPausedForTesting { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard await mock.recentHistoryIsPausedForTesting else {
+            await mock.releaseRecentHistoryForTesting()
+            await recentLoad.value
+            await store.suspend()
+            XCTFail("The recent history read must pause before the terminal older page")
+            return
+        }
+
+        await store.loadOlder("codex6-a")
+        XCTAssertEqual(store.hasMoreBySession["codex6-a"], false)
+        await mock.releaseRecentHistoryForTesting()
+        await recentLoad.value
+
+        let olderReadCount = await mock.actionAttemptCount("loadMessagesBefore")
+        XCTAssertEqual(store.hasMoreBySession["codex6-a"], false)
+        await store.loadOlder("codex6-a")
+        let finalOlderReadCount = await mock.actionAttemptCount("loadMessagesBefore")
+        XCTAssertEqual(finalOlderReadCount, olderReadCount)
+        await store.suspend()
+    }
+
+    @MainActor
+    private func makeCLIHistoryPagingFixture(messageCount: Int) async throws -> (MockTransport, WorkspaceStore, [ServerMessage]) {
+        let mock = MockTransport(historyCount: 0)
+        let cache = try SQLiteStore.inMemory()
+        let at = Date(timeIntervalSince1970: 1_790_000_000)
+        let rows = (0..<messageCount).map { index in
+            ServerMessage(messageId: String(format: "cli-msg-%04d", index), sessionId: "codex6-a",
+                          role: index.isMultiple(of: 2) ? "user" : "assistant", content: "row \(index)",
+                          externalId: nil, createdAt: at)
+        }
+        for row in rows { await mock.appendHistoryMessage(row) }
+        let store = WorkspaceStore(transport: mock, cache: cache)
+        await store.start()
+        let runtime = try XCTUnwrap(store.runtimes.first { $0.id == "runtime.codex" })
+        await store.refreshRuntime(runtime)
+        let instance = try XCTUnwrap(store.instances.first { $0.id == "codex.6" })
+        await store.refreshSessions(runtime: runtime, instance: instance)
+        await store.loadSession("codex6-a")
+        return (mock, store, rows)
+    }
+
     func testHistoricalCLIToolKeepsCanonicalIdentityTimeAndDetails() {
         let at = Date(timeIntervalSince1970: 1_790_000_000)
         let content = #"{"type":"function_call_output","call_id":"call-1","output":"done"}"#
