@@ -19,6 +19,8 @@ final class AssistantStream: ObservableObject {
     var visibleBytes: Int { presentation.bytes }
     private(set) var utf8Count: Int
     private(set) var materializedBytes = 0
+    private var presentationDeferredUntil: TimeInterval = 0
+    private var deferredPresentationTask: DispatchWorkItem?
 
     init(id: String, revision: Int64, text: String) {
         self.id = id
@@ -39,7 +41,32 @@ final class AssistantStream: ObservableObject {
 
     // Called by the Store's existing 90 ms flush, not once per network event.
     // Only the active row observes this object; history arrays stay untouched.
+    func prioritizeComposerInput(for seconds: TimeInterval = 1.8) {
+        let proposedDeadline = ProcessInfo.processInfo.systemUptime + max(0, seconds)
+        guard proposedDeadline > presentationDeferredUntil else { return }
+        presentationDeferredUntil = proposedDeadline
+        deferredPresentationTask?.cancel()
+        let task = DispatchWorkItem { [weak self] in
+            guard let self,
+                  ProcessInfo.processInfo.systemUptime >= self.presentationDeferredUntil else { return }
+            self.presentationDeferredUntil = 0
+            self.deferredPresentationTask = nil
+            self.flushPresentation()
+        }
+        deferredPresentationTask = task
+        let remaining = max(0, proposedDeadline - ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: task)
+    }
+
+    func finishComposerInput() {
+        deferredPresentationTask?.cancel()
+        deferredPresentationTask = nil
+        presentationDeferredUntil = 0
+        flushPresentation()
+    }
+
     func flushPresentation() {
+        guard ProcessInfo.processInfo.systemUptime >= presentationDeferredUntil else { return }
         performance.published()
         let next = AssistantStreamPresentation(text: preview, bytes: utf8Count)
         if presentation != next { presentation = next }

@@ -1392,6 +1392,7 @@ struct ChatView: View {
     @State private var isAtBottom = true
     @State private var didInitialScrollToBottom = false
     @State private var userBrowsingHistory = false
+    @State private var composerEditing = false
     // Presentation-only sliding window; all canonical/history/cache rows stay intact.
     // Large transcripts may contain thousands of oversized Markdown previews.
     @State private var presentedMessageLimit = 32
@@ -1664,7 +1665,7 @@ struct ChatView: View {
                                 // Only unknown delivery is replayed with the original command ID.
                                 let retryable = commandState == .unknown && UUID(uuidString: message.id) != nil
                                 if message.toolStatus == "Streaming", let stream = store.assistantStreams[message.sessionId] {
-                                    AssistantStreamRow(stream: stream, message: message, isComposerFocused: focused, followTail: {
+                                    AssistantStreamRow(stream: stream, message: message, isComposerFocused: focused || composerEditing, followTail: {
                                         // Continuous live-stream scrollTo while the composer owns keyboard
                                         // focus fights UIKit text entry and can monopolize the main run loop.
                                         // A composing user already controls the viewport; resume normal
@@ -1704,7 +1705,11 @@ struct ChatView: View {
                     }
                     .background(Color(.systemGroupedBackground))
                     .simultaneousGesture(
-                        TapGesture().onEnded { focused = false }
+                        TapGesture().onEnded {
+                            focused = false
+                            composerEditing = false
+                            store.assistantStreams[session.id]?.finishComposerInput()
+                        }
                     )
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 8)
@@ -1988,6 +1993,11 @@ struct ChatView: View {
                     addPhoto: { showPhotoPicker = true },
                     addFile: { showFilePicker = true },
                     toggleVoice: { toggleVoiceInput() },
+                    onDraftEdited: {
+                        if focused || composerEditing {
+                            store.assistantStreams[session.id]?.prioritizeComposerInput()
+                        }
+                    },
                     stop: { Task { await store.stop(runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id) } },
                     send: {
                         // Reject a second tap synchronously, before SwiftUI re-renders disabled controls.
@@ -2002,6 +2012,8 @@ struct ChatView: View {
                         let commandId = composerCommandId ?? UUID()
                         let correctingActiveRun = isGenerating
                         focused = false
+                        composerEditing = false
+                        store.assistantStreams[session.id]?.finishComposerInput()
                         input = ""
                         pendingAttachments.removeAll()
                         sending = true
@@ -2060,7 +2072,17 @@ struct ChatView: View {
         .sheet(item: $textSelectionRequest) { request in
             TextSelectionSheet(text: request.text, monospaced: request.monospaced)
         }
-        .onDisappear { speechInput.stop() }
+        .onDisappear {
+            speechInput.stop()
+            composerEditing = false
+            store.assistantStreams[session.id]?.finishComposerInput()
+        }
+        .onChange(of: focused) { active in
+            if active {
+                composerEditing = true
+                store.assistantStreams[session.id]?.prioritizeComposerInput(for: 5)
+            }
+        }
         .onChange(of: scenePhase) { phase in
             if phase != .active {
                 speechInput.stop()
@@ -2168,6 +2190,7 @@ struct Composer: View {
     let addPhoto: () -> Void
     let addFile: () -> Void
     let toggleVoice: () -> Void
+    let onDraftEdited: () -> Void
     let stop: () -> Void
     let send: () -> Void
 
@@ -2230,6 +2253,7 @@ struct Composer: View {
 
                 TextEditor(text: $draft.text)
                     .focused(focused)
+                    .onChange(of: draft.text) { _ in onDraftEdited() }
                     .frame(minHeight: 36, maxHeight: 92)
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(RoundedRectangle(cornerRadius: 18).fill(Color(.secondarySystemBackground)))

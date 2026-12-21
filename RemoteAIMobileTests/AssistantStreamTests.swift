@@ -62,6 +62,49 @@ final class AssistantStreamTests: XCTestCase {
         subscription.cancel()
     }
 
+    func testComposerPriorityPreservesAllDeltasAndPublishesLatestOnResume() {
+        let stream = AssistantStream(id: "editing", revision: 0, text: "begin")
+        var publications = 0
+        let subscription = stream.objectWillChange.sink { publications += 1 }
+
+        stream.prioritizeComposerInput(for: 30)
+        XCTAssertTrue(stream.append(id: "editing", baseRevision: 0, revision: 1, delta: " during"))
+        stream.flushPresentation()
+        XCTAssertTrue(stream.append(id: "editing", baseRevision: 1, revision: 2, delta: " input"))
+        stream.flushPresentation()
+
+        XCTAssertEqual(stream.visibleText, "begin")
+        XCTAssertEqual(publications, 0)
+        XCTAssertEqual(stream.text, "begin during input")
+
+        stream.finishComposerInput()
+        XCTAssertEqual(stream.visibleText, "begin during input")
+        XCTAssertEqual(stream.visibleBytes, "begin during input".utf8.count)
+        XCTAssertEqual(publications, 1)
+        subscription.cancel()
+    }
+
+    @MainActor
+    func testComposerPriorityAutomaticallyPublishesAfterInputPause() async throws {
+        let stream = AssistantStream(id: "editing-pause", revision: 0, text: "begin")
+        let published = expectation(description: "Deferred stream presentation publishes after the input pause")
+        var publications = 0
+        let subscription = stream.objectWillChange.sink {
+            publications += 1
+            if publications == 1 { published.fulfill() }
+        }
+
+        stream.prioritizeComposerInput(for: 0.05)
+        XCTAssertTrue(stream.append(id: "editing-pause", baseRevision: 0, revision: 1, delta: " after pause"))
+        stream.flushPresentation()
+        XCTAssertEqual(stream.visibleText, "begin")
+
+        await fulfillment(of: [published], timeout: 2)
+        XCTAssertEqual(stream.visibleText, "begin after pause")
+        XCTAssertEqual(publications, 1)
+        subscription.cancel()
+    }
+
     func testUnicodeDuplicateGapAndRewrite() {
         let stream = AssistantStream(id: "one", revision: 1, text: "中文🙂")
         XCTAssertTrue(stream.append(id: "one", baseRevision: 1, revision: 2, delta: " e\u{301}"))
