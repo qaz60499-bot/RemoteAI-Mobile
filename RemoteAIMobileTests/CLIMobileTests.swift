@@ -211,6 +211,14 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(Set(rows.map(\.id)), ["native-thread", "history"])
     }
 
+    func testConversationDetailsHidesProgressStageWhenItRepeatsTaskState() {
+        let runningLabel = CLIStateLabel.taskText("running")
+
+        XCTAssertNil(CLISessionPresentation.visibleProgressStage(runningLabel, cliState: "running"))
+        XCTAssertEqual(CLISessionPresentation.visibleProgressStage("Preparing output", cliState: "running"), "Preparing output")
+        XCTAssertNil(CLISessionPresentation.visibleProgressStage("  ", cliState: "running"))
+    }
+
     func testCurrentCLIWindowGroupsUseProcessIdentityAndKeepRelatedSessions() throws {
         let startedAt = "2026-11-27T09:00:00Z"
         let restartedAt = "2026-11-27T10:00:00Z"

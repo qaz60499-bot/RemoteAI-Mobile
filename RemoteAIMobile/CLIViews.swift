@@ -827,6 +827,14 @@ enum CLISessionPresentation {
         if metadata["cliState"]?.stringValue == "process_exited" { return CLIStateLabel.taskText("process_exited") }
         return stale ? "等待同步" : CLIStateLabel.taskText(metadata["cliState"]?.stringValue)
     }
+
+    static func visibleProgressStage(_ stage: String?, cliState: String?) -> String? {
+        guard let stage = stage?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !stage.isEmpty,
+              stage != CLIStateLabel.taskText(cliState) else { return nil }
+        return stage
+    }
+
     static func projectName(_ path: String?) -> String? {
         path?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
     }
@@ -2472,7 +2480,7 @@ struct CLIConversationView: View {
                 HStack(spacing: 6) {
                     Text("任务：\(CLIStateLabel.taskText(cliState))")
                         .font(.subheadline).fontWeight(.semibold)
-                    if let stage = snapshot["progressStage"]?.stringValue, !stage.isEmpty {
+                    if let stage = CLISessionPresentation.visibleProgressStage(snapshot["progressStage"]?.stringValue, cliState: cliState) {
                         Text("· \(stage)").font(.caption).foregroundColor(.secondary)
                     }
                 }
