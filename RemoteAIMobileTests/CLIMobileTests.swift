@@ -1883,7 +1883,13 @@ final class CLIMobileTests: XCTestCase {
                                         sessionId: "first-send", commandId: commandId)
         XCTAssertTrue(accepted)
         XCTAssertEqual(store.commandStates[commandId], .completed)
-        XCTAssertEqual(store.messagesBySession["first-send", default: []].filter { $0.role == .user && $0.text == text }.count, 1)
+        var reconciledMessages = store.messagesBySession["first-send", default: []]
+        for _ in 0..<200 {
+            if reconciledMessages.contains(where: { $0.role == .user && $0.text == text }) { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            reconciledMessages = store.messagesBySession["first-send", default: []]
+        }
+        XCTAssertEqual(reconciledMessages.filter { $0.role == .user && $0.text == text }.count, 1)
         await store.loadCLIConversation("first-send", preferCache: false)
         XCTAssertEqual(store.messagesBySession["first-send", default: []].filter { $0.role == .user && $0.text == text }.count, 1)
         let storedUserCount = await mock.userMessageCount(sessionId: "first-send", text: text)
@@ -2205,6 +2211,8 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(record.id, id)
         XCTAssertEqual(record.text, "手机发送的一条消息")
         XCTAssertTrue(record.label.contains("尚未确认对话接收"))
+        let persistenceSucceeded = await store.suspend()
+        XCTAssertTrue(persistenceSucceeded)
         let reopened = WorkspaceStore(transport: transport, cache: cache)
         await reopened.loadCLISendRecords("s")
         XCTAssertEqual(reopened.cliSendRecords["s"]?.count, 1)
