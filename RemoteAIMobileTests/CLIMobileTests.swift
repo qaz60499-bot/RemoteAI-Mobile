@@ -511,6 +511,13 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(window.rows.count, 80)
         XCTAssertEqual(window.rows.map(\.id), (1120..<1200).map { "message-\($0)" })
         XCTAssertTrue(window.hasMore)
+        XCTAssertEqual(window.olderPage(remoteHasMore: true), .cached)
+        XCTAssertEqual(window.olderPage(remoteHasMore: false), .cached)
+
+        let expanded = CLIConversationFormatter.transcriptWindow(rows, includeTools: false, limit: rows.count)
+        XCTAssertEqual(expanded.olderPage(remoteHasMore: true), .remote)
+        XCTAssertEqual(expanded.olderPage(remoteHasMore: nil), .remote)
+        XCTAssertNil(expanded.olderPage(remoteHasMore: false))
     }
 
     func testCLIMessagePreviewBoundsLargeTranscriptWorkAndKeepsRecentTail() {
@@ -1326,7 +1333,7 @@ final class CLIMobileTests: XCTestCase {
 
     @MainActor
     func testCLICreateLostReplyReusesCommittedWindowOnExplicitRetry() async throws {
-        for failure in [TransportError.offline, .malformedData] {
+        for failure in [TransportError.offline, .malformedData, .remote("ALREADY_EXECUTED", "Command is still executing")] {
             let transport = WorkbenchProbeTransport()
             try await transport.connect()
             let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
@@ -1338,6 +1345,9 @@ final class CLIMobileTests: XCTestCase {
             await transport.loseNextCreateReply(failure)
             let first = await store.createSessionWithResult(runtime: runtime, instance: instance, title: title, upstreamId: "provider-a")
             XCTAssertNil(first)
+            let initialRequests = await transport.commands.filter { $0.action == "createSession" }
+            XCTAssertEqual(initialRequests.count, 1)
+            XCTAssertTrue(store.errors[instance.id]?.contains("沿用原编号") == true)
             let retry = await store.createSessionWithResult(runtime: runtime, instance: instance, title: title, upstreamId: "provider-a")
             let created = try XCTUnwrap(retry)
             let requests = await transport.commands.filter { $0.action == "createSession" }

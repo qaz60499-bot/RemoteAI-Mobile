@@ -4118,8 +4118,9 @@ final class WorkspaceStore: ObservableObject {
                 "elapsedMs": String(Int(Date().timeIntervalSince(createStartedAt) * 1000))
             ])
             if generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended {
+                let transportError = error as? TransportError
                 if instance.isManagedCLI, isUnknownDelivery(error) || error is CancellationError
-                    || (error as? TransportError) == .offline || (error as? TransportError) == .malformedData {
+                    || transportError == .malformedData || transportError.map(Self.isRecoverableCommandTransportError) == true {
                     errors[instance.id] = "尚未确认 Windows 是否已创建会话。保持当前配置重试会沿用原编号。\n\(error.localizedDescription)"
                     return nil
                 }

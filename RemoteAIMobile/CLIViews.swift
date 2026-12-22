@@ -361,6 +361,13 @@ enum CLIConversationFormatter {
     struct TranscriptWindow {
         let rows: [ChatMessage]
         let hasMore: Bool
+
+        enum OlderPage { case cached, remote }
+
+        func olderPage(remoteHasMore: Bool?) -> OlderPage? {
+            if hasMore { return .cached }
+            return remoteHasMore == false ? nil : .remote
+        }
     }
 
     enum DisplayEntry: Identifiable, Equatable {
@@ -2171,11 +2178,11 @@ struct CLIConversationView: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 8)
             ScrollViewReader { proxy in
             List {
-                if displayWindow.hasMore || store.hasMoreBySession[session.id] != false {
+                if let nextPage = displayWindow.olderPage(remoteHasMore: store.hasMoreBySession[session.id]) {
                     Button("加载更早记录") {
                         followsLatest = false
-                        visibleMessageLimit += 80
-                        if visibleMessageLimit > displayWindow.rows.count { Task { await store.loadOlder(session.id) } }
+                        if appliedSearch.isEmpty { visibleMessageLimit += 80 }
+                        if nextPage == .remote { Task { await store.loadOlder(session.id) } }
                     }
                 }
                 ForEach(entries) { entry in

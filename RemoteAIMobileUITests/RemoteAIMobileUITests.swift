@@ -125,6 +125,23 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.buttons["cli-workbench-runtime.cloudcode"].exists)
     }
 
+    private func tapDraftKeys(_ text: String, on keyboard: XCUIElement) {
+        let shift = keyboard.buttons["shift"]
+        XCTAssertTrue(shift.waitForExistence(timeout: 3))
+        if shift.isSelected { shift.tap() }
+        expectation(for: NSPredicate(format: "isSelected == false"), evaluatedWith: shift)
+        waitForExpectations(timeout: 3)
+        XCTAssertFalse(shift.isSelected, "The software keyboard must be lowercase before typing the draft")
+        for character in text {
+            let name = character == " " ? "space" : String(character)
+            let key = keyboard.keys[name]
+            XCTAssertTrue(key.waitForExistence(timeout: 3), "Keyboard key \(name) must be available")
+            expectation(for: NSPredicate(format: "isHittable == true"), evaluatedWith: key)
+            waitForExpectations(timeout: 3)
+            key.tap()
+        }
+    }
+
     func testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
@@ -159,23 +176,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Tapping the history composer must show the software keyboard")
-        let shift = keyboard.buttons["shift"]
-        XCTAssertTrue(shift.waitForExistence(timeout: 3))
-        if shift.isSelected { shift.tap() }
-        XCTAssertFalse(shift.isSelected, "The software keyboard must be lowercase before typing the draft")
-        for character in draft {
-            if character == " " {
-                let space = keyboard.keys["space"]
-                XCTAssertTrue(space.waitForExistence(timeout: 3), "The keyboard space key must be available")
-                XCTAssertTrue(space.isHittable, "The keyboard space key must be hittable")
-                space.tap()
-            } else {
-                let key = keyboard.keys[String(character).lowercased()]
-                XCTAssertTrue(key.waitForExistence(timeout: 3), "Keyboard key \(character) must be available")
-                XCTAssertTrue(key.isHittable, "Keyboard key \(character) must be hittable")
-                key.tap()
-            }
-        }
+        tapDraftKeys(draft, on: keyboard)
         expectation(for: NSPredicate { _, _ in
             composer.value as? String == draft
         }, evaluatedWith: nil)
@@ -212,13 +213,20 @@ final class RemoteAIMobileUITests: XCTestCase {
         let fullText = app.buttons["查看全文"].firstMatch
         XCTAssertTrue(fullText.waitForExistence(timeout: 5))
         XCTAssertTrue(fullText.isHittable)
-        composer.tap()
-        composer.typeText("draft-correction")
+        let composerReady = NSPredicate(format: "isHittable == true AND isEnabled == true")
+        expectation(for: composerReady, evaluatedWith: composer)
+        waitForExpectations(timeout: 10)
+        composer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
+                      "Tapping the composer must show the software keyboard")
+        let draft = "draft correction"
+        tapDraftKeys(draft, on: keyboard)
         // XCTest snapshots may race queued UIKit keyboard events on a loaded
         // simulator. Require the entire draft; never accept a truncated prefix.
-        expectation(for: NSPredicate { _, _ in composer.value as? String == "draft-correction" }, evaluatedWith: nil)
+        expectation(for: NSPredicate { _, _ in composer.value as? String == draft }, evaluatedWith: nil)
         waitForExpectations(timeout: 10)
-        XCTAssertEqual(composer.value as? String, "draft-correction")
+        XCTAssertEqual(composer.value as? String, draft)
         XCTAssertEqual(app.buttons["CLISendInstruction"].label, "加入队列")
         XCTAssertTrue(app.buttons["CLISendInstruction"].isEnabled)
         let dismissKeyboard = app.buttons["CLIDismissKeyboard"]
@@ -226,12 +234,15 @@ final class RemoteAIMobileUITests: XCTestCase {
         dismissKeyboard.tap()
         expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: app.keyboards.firstMatch)
         waitForExpectations(timeout: 5)
-        XCTAssertEqual(composer.value as? String, "draft-correction")
-        composer.tap()
-        composer.typeText("-continued")
-        expectation(for: NSPredicate { _, _ in composer.value as? String == "draft-correction-continued" }, evaluatedWith: nil)
+        XCTAssertEqual(composer.value as? String, draft)
+        composer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
+                      "Reopening the composer must show the software keyboard")
+        let suffix = " continued"
+        tapDraftKeys(suffix, on: keyboard)
+        expectation(for: NSPredicate { _, _ in composer.value as? String == draft + suffix }, evaluatedWith: nil)
         waitForExpectations(timeout: 10)
-        XCTAssertEqual(composer.value as? String, "draft-correction-continued")
+        XCTAssertEqual(composer.value as? String, draft + suffix)
         dismissKeyboard.tap()
         let conversationMenu = app.navigationBars.buttons["会话"]
         XCTAssertTrue(conversationMenu.waitForExistence(timeout: 5))
@@ -248,7 +259,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         conversationDetails.tap()
         XCTAssertTrue(app.navigationBars["会话详情"].waitForExistence(timeout: 5))
         app.buttons["完成"].tap()
-        XCTAssertEqual(composer.value as? String, "draft-correction-continued")
+        XCTAssertEqual(composer.value as? String, draft + suffix)
         XCTAssertTrue(fullText.isHittable)
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "CLI long history after dismissing keyboard with draft preserved"
