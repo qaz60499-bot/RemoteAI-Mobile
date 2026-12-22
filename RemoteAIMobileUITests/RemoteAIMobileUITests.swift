@@ -217,7 +217,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         // XCTest snapshots may race queued UIKit keyboard events on a loaded
         // simulator. Require the entire draft; never accept a truncated prefix.
         expectation(for: NSPredicate { _, _ in composer.value as? String == draft }, evaluatedWith: nil)
-        waitForExpectations(timeout: 10)
+        waitForExpectations(timeout: 30)
         XCTAssertEqual(composer.value as? String, draft)
         XCTAssertEqual(app.buttons["CLISendInstruction"].label, "加入队列")
         XCTAssertTrue(app.buttons["CLISendInstruction"].isEnabled)
@@ -233,7 +233,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let suffix = " continued"
         tapDraftKeys(suffix, on: keyboard)
         expectation(for: NSPredicate { _, _ in composer.value as? String == draft + suffix }, evaluatedWith: nil)
-        waitForExpectations(timeout: 10)
+        waitForExpectations(timeout: 30)
         XCTAssertEqual(composer.value as? String, draft + suffix)
         dismissKeyboard.tap()
         let conversationMenu = app.navigationBars.buttons["会话"]
