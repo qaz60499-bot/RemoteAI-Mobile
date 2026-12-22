@@ -478,11 +478,14 @@ final class RemoteAIMobileUITests: XCTestCase {
                       "The original process conversation must stay inside its window")
         XCTAssertTrue(app.staticTexts["原 CLI 历史已同步"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["可发送 · 原进程"].exists)
+        let composerReady = NSPredicate(format: "isHittable == true AND isEnabled == true")
+        expectation(for: composerReady, evaluatedWith: composer)
+        waitForExpectations(timeout: 10)
         composer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Tapping the composer must show the software keyboard")
-        composer.typeText("native sync once")
+        tapDraftKeys("native sync once", on: keyboard)
         expectation(for: NSPredicate { _, _ in composer.value as? String == "native sync once" }, evaluatedWith: nil)
         waitForExpectations(timeout: 10)
         XCTAssertEqual(composer.value as? String, "native sync once")
