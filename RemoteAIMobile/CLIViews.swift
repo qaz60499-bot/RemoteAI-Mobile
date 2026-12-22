@@ -1912,6 +1912,7 @@ struct CLIComposerInput: UIViewRepresentable {
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
+        view.autocapitalizationType = .none
         view.autocorrectionType = .no
         view.spellCheckingType = .no
         view.returnKeyType = .send

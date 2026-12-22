@@ -25,6 +25,13 @@ final class RemoteAIMobileUITests: XCTestCase {
     }
 
     private func tapDraftKeys(_ text: String, on keyboard: XCUIElement) {
+        let shift = keyboard.buttons["shift"]
+        XCTAssertTrue(shift.waitForExistence(timeout: 3), "The software keyboard shift key must be available")
+        if shift.isSelected {
+            shift.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        expectation(for: NSPredicate(format: "isSelected == false"), evaluatedWith: shift)
+        waitForExpectations(timeout: 5)
         for character in text {
             let name = character == " " ? "space" : String(character)
             let key = keyboard.keys.matching(NSPredicate(format: "label ==[c] %@", name)).firstMatch
