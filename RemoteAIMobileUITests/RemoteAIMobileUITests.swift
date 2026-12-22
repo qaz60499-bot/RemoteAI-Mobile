@@ -27,7 +27,7 @@ final class RemoteAIMobileUITests: XCTestCase {
     private func tapDraftKeys(_ text: String, on keyboard: XCUIElement) {
         for character in text {
             let name = character == " " ? "space" : String(character)
-            let key = keyboard.keys[name]
+            let key = keyboard.keys.matching(NSPredicate(format: "label ==[c] %@", name)).firstMatch
             XCTAssertTrue(key.waitForExistence(timeout: 3), "Keyboard key \(name) must be available")
             key.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         }
