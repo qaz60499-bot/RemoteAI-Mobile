@@ -482,7 +482,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Tapping the composer must show the software keyboard")
-        tapDraftKeys("native sync once", on: keyboard)
+        composer.typeText("native sync once")
         expectation(for: NSPredicate { _, _ in composer.value as? String == "native sync once" }, evaluatedWith: nil)
         waitForExpectations(timeout: 10)
         XCTAssertEqual(composer.value as? String, "native sync once")
