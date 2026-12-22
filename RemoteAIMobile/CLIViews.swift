@@ -1912,6 +1912,8 @@ struct CLIComposerInput: UIViewRepresentable {
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
+        view.autocorrectionType = .no
+        view.spellCheckingType = .no
         view.returnKeyType = .send
         view.accessibilityLabel = "发送到当前会话"
         view.accessibilityIdentifier = "CLIMessageComposer"
