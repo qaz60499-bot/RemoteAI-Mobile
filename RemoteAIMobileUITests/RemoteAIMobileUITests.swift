@@ -227,7 +227,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: app.keyboards.firstMatch)
         waitForExpectations(timeout: 5)
         XCTAssertEqual(composer.value as? String, draft)
-        composer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        composer.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Reopening the composer must show the software keyboard")
         let suffix = " continued"
