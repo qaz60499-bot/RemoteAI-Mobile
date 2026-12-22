@@ -1943,12 +1943,11 @@ struct CLIComposerInput: UIViewRepresentable {
         context.coordinator.trace("update", view)
         var synchronizedText = false
         if view.text != text {
-            if text.isEmpty {
-                context.coordinator.synchronize(text, in: view)
-                synchronizedText = true
-            } else if view.markedTextRange == nil {
-                context.coordinator.synchronize(text, in: view)
-                synchronizedText = true
+            if text.isEmpty || !view.isFirstResponder {
+                if text.isEmpty || view.markedTextRange == nil {
+                    context.coordinator.synchronize(text, in: view)
+                    synchronizedText = true
+                }
             }
         }
         let accessibilityValueChanged = (view.accessibilityValue as? String) != view.text
