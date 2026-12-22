@@ -24,6 +24,15 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["电脑 CLI"].waitForExistence(timeout: 5))
     }
 
+    private func tapDraftKeys(_ text: String, on keyboard: XCUIElement) {
+        for character in text {
+            let name = character == " " ? "space" : String(character)
+            let key = keyboard.keys[name]
+            XCTAssertTrue(key.waitForExistence(timeout: 3), "Keyboard key \(name) must be available")
+            key.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+    }
+
     func testMachineRuntimeHierarchyOnIPhone() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
@@ -159,7 +168,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Tapping the history composer must show the software keyboard")
-        app.typeText(draft)
+        tapDraftKeys(draft, on: keyboard)
         expectation(for: NSPredicate { _, _ in
             composer.value as? String == draft
         }, evaluatedWith: nil)
@@ -204,7 +213,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Tapping the composer must show the software keyboard")
         let draft = "draft correction"
-        app.typeText(draft)
+        tapDraftKeys(draft, on: keyboard)
         // XCTest snapshots may race queued UIKit keyboard events on a loaded
         // simulator. Require the entire draft; never accept a truncated prefix.
         expectation(for: NSPredicate { _, _ in composer.value as? String == draft }, evaluatedWith: nil)
@@ -222,7 +231,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Reopening the composer must show the software keyboard")
         let suffix = " continued"
-        app.typeText(suffix)
+        tapDraftKeys(suffix, on: keyboard)
         expectation(for: NSPredicate { _, _ in composer.value as? String == draft + suffix }, evaluatedWith: nil)
         waitForExpectations(timeout: 10)
         XCTAssertEqual(composer.value as? String, draft + suffix)
