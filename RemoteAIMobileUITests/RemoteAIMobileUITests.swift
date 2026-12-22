@@ -197,6 +197,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launchEnvironment["REMOTEAI_UI_CLI_LONG"] = "1"
+        app.launchEnvironment["REMOTEAI_UI_CLI_HISTORY_COUNT"] = "0"
         app.launchEnvironment["REMOTEAI_UI_COMPOSER_TRACE"] = "1"
         app.launch()
         let row = app.buttons["cli-home-cloud-workbench"]
