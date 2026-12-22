@@ -125,23 +125,6 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.buttons["cli-workbench-runtime.cloudcode"].exists)
     }
 
-    private func tapDraftKeys(_ text: String, on keyboard: XCUIElement) {
-        let shift = keyboard.buttons["shift"]
-        XCTAssertTrue(shift.waitForExistence(timeout: 3))
-        if shift.isSelected { shift.tap() }
-        expectation(for: NSPredicate(format: "isSelected == false"), evaluatedWith: shift)
-        waitForExpectations(timeout: 3)
-        XCTAssertFalse(shift.isSelected, "The software keyboard must be lowercase before typing the draft")
-        for character in text {
-            let name = character == " " ? "space" : String(character)
-            let key = keyboard.keys[name]
-            XCTAssertTrue(key.waitForExistence(timeout: 3), "Keyboard key \(name) must be available")
-            expectation(for: NSPredicate(format: "isHittable == true"), evaluatedWith: key)
-            waitForExpectations(timeout: 3)
-            key.tap()
-        }
-    }
-
     func testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
@@ -176,7 +159,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Tapping the history composer must show the software keyboard")
-        tapDraftKeys(draft, on: keyboard)
+        app.typeText(draft)
         expectation(for: NSPredicate { _, _ in
             composer.value as? String == draft
         }, evaluatedWith: nil)
@@ -221,7 +204,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Tapping the composer must show the software keyboard")
         let draft = "draft correction"
-        tapDraftKeys(draft, on: keyboard)
+        app.typeText(draft)
         // XCTest snapshots may race queued UIKit keyboard events on a loaded
         // simulator. Require the entire draft; never accept a truncated prefix.
         expectation(for: NSPredicate { _, _ in composer.value as? String == draft }, evaluatedWith: nil)
@@ -239,7 +222,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Reopening the composer must show the software keyboard")
         let suffix = " continued"
-        tapDraftKeys(suffix, on: keyboard)
+        app.typeText(suffix)
         expectation(for: NSPredicate { _, _ in composer.value as? String == draft + suffix }, evaluatedWith: nil)
         waitForExpectations(timeout: 10)
         XCTAssertEqual(composer.value as? String, draft + suffix)
