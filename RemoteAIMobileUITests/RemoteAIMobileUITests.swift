@@ -482,15 +482,15 @@ final class RemoteAIMobileUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10),
                       "Tapping the composer must show the software keyboard")
-        tapDraftKeys("native-sync-once", on: keyboard)
-        expectation(for: NSPredicate { _, _ in composer.value as? String == "native-sync-once" }, evaluatedWith: nil)
+        tapDraftKeys("native sync once", on: keyboard)
+        expectation(for: NSPredicate { _, _ in composer.value as? String == "native sync once" }, evaluatedWith: nil)
         waitForExpectations(timeout: 10)
-        XCTAssertEqual(composer.value as? String, "native-sync-once")
+        XCTAssertEqual(composer.value as? String, "native sync once")
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.isEnabled)
         send.tap()
         // Wait for the submitted draft to clear before checking keyboard dismissal.
-        let reply = app.staticTexts["原 CLI 回复：native-sync-once"]
+        let reply = app.staticTexts["原 CLI 回复：native sync once"]
         XCTAssertTrue(reply.waitForExistence(timeout: 10))
         let currentComposer = app.textViews["CLIMessageComposer"]
         let composerCleared = NSPredicate(format: "value == %@", "")
@@ -502,8 +502,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(currentComposer.exists)
         XCTAssertEqual(currentComposer.value as? String ?? "", "")
         XCTAssertTrue(reply.isHittable)
-        XCTAssertEqual(app.staticTexts.matching(identifier: "native-sync-once").count, 1)
-        XCTAssertEqual(app.staticTexts.matching(identifier: "原 CLI 回复：native-sync-once").count, 1)
+        XCTAssertEqual(app.staticTexts.matching(identifier: "native sync once").count, 1)
+        XCTAssertEqual(app.staticTexts.matching(identifier: "原 CLI 回复：native sync once").count, 1)
         XCTAssertEqual(composer.value as? String ?? "", "")
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "Native CLI send and synchronized reply"
@@ -516,8 +516,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.tap()
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.staticTexts.matching(identifier: "native-sync-once").count, 1)
-        XCTAssertEqual(app.staticTexts.matching(identifier: "原 CLI 回复：native-sync-once").count, 1)
+        XCTAssertEqual(app.staticTexts.matching(identifier: "native sync once").count, 1)
+        XCTAssertEqual(app.staticTexts.matching(identifier: "原 CLI 回复：native sync once").count, 1)
     }
 
     func testOpenWebChatByTappingStatusAreaOfExistingChromeTab() throws {
