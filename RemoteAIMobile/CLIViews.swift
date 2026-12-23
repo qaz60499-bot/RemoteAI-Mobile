@@ -226,15 +226,24 @@ struct CLICreateCatalogRoute {
 
     let runtime: RuntimeDescriptor
     let instance: InstanceDescriptor
+    let desktopKind: String
     var key: Key { Key(runtimeId: runtime.id, instanceId: instance.id) }
 
+    static func desktopKind(for kind: RuntimeKind) -> String? {
+        switch kind {
+        case .codex: return "codex"
+        case .cloudcode: return "cloudcode"
+        default: return nil
+        }
+    }
+
     init?(runtime: RuntimeDescriptor, instance: InstanceDescriptor) {
-        let kind = runtime.kind.rawValue
-        guard runtime.kind == .codex || runtime.kind == .cloudcode,
+        guard let kind = Self.desktopKind(for: runtime.kind),
               runtime.id == "runtime.\(kind)", instance.id == "\(kind).remoteai",
               instance.runtimeId == runtime.id else { return nil }
         self.runtime = runtime
         self.instance = instance
+        self.desktopKind = kind
     }
 
     func options(from catalog: [CLIUpstream]) -> [CLICreateCatalogOption] {
@@ -1134,7 +1143,8 @@ struct CLICreateView: View {
 
     private var routes: [CLICreateCatalogRoute] {
         store.cliWorkbenchRuntimes.compactMap { runtime in
-            guard let instance = store.instances.first(where: { $0.id == "\(runtime.kind.rawValue).remoteai" }) else {
+            guard let kind = CLICreateCatalogRoute.desktopKind(for: runtime.kind),
+                  let instance = store.instances.first(where: { $0.id == "\(kind).remoteai" }) else {
                 return nil
             }
             return CLICreateCatalogRoute(runtime: runtime, instance: instance)
@@ -1235,9 +1245,17 @@ struct CLICreateView: View {
             Text("电脑尚未报告可新建会话的 CLI。").font(.caption).foregroundColor(.secondary)
         } else if results.count < load.revisions.count {
             ProgressView("正在读取电脑模型配置")
+                .accessibilityIdentifier("cli-create-catalog-loading")
         }
-        ForEach(routes.filter { results[$0.key]?.failed == true }, id: \.key) { route in
-            Text("\(route.runtime.kind.displayName) 的中转站读取失败。").font(.caption).foregroundColor(.red)
+        ForEach(routes, id: \.key) { route in
+            if let result = results[route.key] {
+                if result.failed {
+                    Text("\(route.runtime.kind.displayName) 的中转站读取失败。").font(.caption).foregroundColor(.red)
+                } else if result.options.isEmpty {
+                    Text("\(route.runtime.kind.displayName) 暂无可用于新建的中转站。请检查 Windows 上的模型和 Key。")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
         }
         if results.values.contains(where: \.failed) || (load.online && routes.isEmpty) {
             Button("重新读取配置") {
@@ -1253,7 +1271,7 @@ struct CLICreateView: View {
             ForEach(catalogOptions) { option in
                 Text("\(option.upstream.label) · \(option.route.runtime.kind.displayName) · \(option.upstream.host)")
                     .tag(Optional(option.id))
-                    .accessibilityIdentifier("cli-upstream-option-\(option.route.runtime.kind.rawValue)-\(option.upstream.id)")
+                    .accessibilityIdentifier("cli-upstream-option-\(option.route.desktopKind)-\(option.upstream.id)")
             }
         }
         .disabled(catalogOptions.isEmpty)
@@ -1282,9 +1300,6 @@ struct CLICreateView: View {
                 Text("Max / 最大").tag("max")
                 if selected.route.runtime.kind == .codex { Text("Ultra / 极高").tag("ultra") }
             }
-        } else if load.online && !routes.isEmpty && results.count == routes.count && catalogOptions.isEmpty
-                    && !results.values.contains(where: \.failed) {
-            Text("暂无可用中转站。请检查电脑端的中转站、模型和 Key。").font(.caption).foregroundColor(.secondary)
         }
     }
 
@@ -2690,7 +2705,11 @@ struct CLIConversationView: View {
             return await store.send(text: text, runtimeId: runtime.id, instanceId: instance.id,
                 sessionId: session.id, attachments: attachments, commandId: commandId)
         }
-        if !sendable { await refresh() }
+        if !sendable {
+            guard await store.refreshCLIInputStatus(runtime: runtime, instance: instance, sessionId: session.id) else {
+                return false
+            }
+        }
         switch CLIComposerPolicy.sendRoute(sessionId: session.id, isSendable: sendable) {
         case .currentSession(let targetSessionId):
             return await store.send(text: text, runtimeId: runtime.id, instanceId: instance.id,

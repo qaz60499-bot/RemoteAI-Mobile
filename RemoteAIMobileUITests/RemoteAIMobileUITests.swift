@@ -366,6 +366,9 @@ final class RemoteAIMobileUITests: XCTestCase {
         let enabled = NSPredicate(format: "isEnabled == true")
         expectation(for: enabled, evaluatedWith: upstreamPicker)
         waitForExpectations(timeout: 10)
+        let loadingCatalog = app.descendants(matching: .any)["cli-create-catalog-loading"]
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: loadingCatalog)
+        waitForExpectations(timeout: 10)
         upstreamPicker.tap()
         let otherKind = desktopKind == "codex" ? "cloudcode" : "codex"
         let upstream = app.descendants(matching: .any)["cli-upstream-option-\(desktopKind)-mock-\(desktopKind)"]

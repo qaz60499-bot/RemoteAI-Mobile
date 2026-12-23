@@ -162,6 +162,13 @@ actor CloudflareTransport: Transport {
     }
 
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
+        let timeout = (command.action == "listProjects" || command.action == "listProjectConversations")
+            ? projectDiscoveryTimeoutNanoseconds
+            : commandTimeoutNanoseconds
+        return try await execute(command, timeoutNanoseconds: timeout)
+    }
+
+    func execute(_ command: RemoteCommand, timeoutNanoseconds: UInt64) async throws -> CommandResponseEnvelope {
         try ProtocolSecurity.validate(command, expectedMachineId: config.machineId)
         if let replayed = takeOrphanedResponse(command.commandId) {
             return replayed
@@ -183,9 +190,6 @@ actor CloudflareTransport: Transport {
         guard let encryptedObject = try JSONValue.encode(encrypted).objectValue else { throw TransportError.malformedData }
         let frame = RelayFrame(v: 1, kind: "ENCRYPTED", machineId: config.machineId, deviceId: deviceId, messageId: messageId, body: encryptedObject)
 
-        let timeoutNanoseconds = (command.action == "listProjects" || command.action == "listProjectConversations")
-            ? projectDiscoveryTimeoutNanoseconds
-            : commandTimeoutNanoseconds
         return try await withCheckedThrowingContinuation { continuation in
             pending[command.commandId] = continuation
             timeoutTasks[command.commandId]?.cancel()

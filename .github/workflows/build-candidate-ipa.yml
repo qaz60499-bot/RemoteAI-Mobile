@@ -256,6 +256,9 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCreateSelectionPreferenceRestoresKnownRouteWithoutGuessing \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testManagedCLICreateForwardsResolvedSelectionAndRemembersOnlyAfterSuccess \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testManagedCLISendReturnsBeforeSlowHistoryRecoveryAndStillReconcilesEcho \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLIInputStatusDoesNotWaitForEarlierSendReceipts \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testNativeCLIStartupWaitsForInputChannelBeforeSendingFirstMessage \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCachedTranscriptReadPreservesLiveMessagesAndRefreshesSharedIDs \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testButtonSendCommitsEditingBeforeCapturingAttempt \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testKeyboardSendReadsLastCharacterBeforeSubmitting \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLIComposerChecksOriginalAttemptAndProtectsNewInput \
@@ -266,7 +269,7 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendReportsMetadataPersistenceFailure \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLISendRecordPersistenceFailureKeepsConfirmedDeliveryAndSurfacesWarning \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 13 tests, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 16 tests, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'

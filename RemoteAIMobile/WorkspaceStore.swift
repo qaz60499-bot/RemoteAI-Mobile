@@ -4528,7 +4528,7 @@ final class WorkspaceStore: ObservableObject {
 
     @discardableResult
     func cliAction(runtime: RuntimeDescriptor, instance: InstanceDescriptor, sessionId: String, action: String,
-                   payload: [String: JSONValue] = [:], readinessOnly: Bool = false) async -> Bool {
+                   payload: [String: JSONValue] = [:], statusProbeTimeoutNanoseconds: UInt64? = nil) async -> Bool {
         guard machine.state == .online else { return false }
         let generation = lifecycleGeneration
         let activeTransport = transport
@@ -4539,11 +4539,19 @@ final class WorkspaceStore: ObservableObject {
         if isRead { commandId = UUID() }
         else { commandId = await pendingOperationCommandId(key: key, machineId: machineId) }
         do {
-            let response = try await activeTransport.execute(.make(machineId: machineId, runtimeId: runtime.id, instanceId: instance.id, sessionId: sessionId, action: action, payload: payload, commandId: commandId))
+            let command = RemoteCommand.make(machineId: machineId, runtimeId: runtime.id, instanceId: instance.id,
+                sessionId: sessionId, action: action, payload: payload, commandId: commandId)
+            let statusTimeout = isRead ? statusProbeTimeoutNanoseconds : nil
+            let response: CommandResponseEnvelope
+            if let statusTimeout {
+                response = try await activeTransport.execute(command, timeoutNanoseconds: statusTimeout)
+            } else {
+                response = try await activeTransport.execute(command)
+            }
             guard generation == lifecycleGeneration, activeTransport === transport else { return false }
             guard response.ok else { throw TransportError.remote(response.error?.code ?? "CLI_ERROR", response.error?.message ?? "Command failed") }
-            if isRead && readinessOnly {
-                guard let object = response.result?.objectValue else { return false }
+            if statusTimeout != nil {
+                guard let object = response.result?.objectValue else { throw TransportError.malformedData }
                 await syncCLIStatusMetadata(object, for: sessionId)
                 return true
             }
@@ -4624,6 +4632,18 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    func refreshCLIInputStatus(runtime: RuntimeDescriptor, instance: InstanceDescriptor, sessionId: String,
+                               timeoutNanoseconds: UInt64 = 8_000_000_000) async -> Bool {
+        guard !isSuspended, !Task.isCancelled else { return false }
+        let generation = lifecycleGeneration
+        let machineId = machine.id
+        // Read the current route without waiting for earlier sends to be reconciled.
+        guard await cliAction(runtime: runtime, instance: instance, sessionId: sessionId,
+            action: "getSessionStatus", statusProbeTimeoutNanoseconds: timeoutNanoseconds) else { return false }
+        return generation == lifecycleGeneration && machine.id == machineId
+            && machine.state == .online && !isSuspended && !Task.isCancelled
+    }
+
     func waitForNativeCLIInputReady(
         runtime: RuntimeDescriptor,
         instance: InstanceDescriptor,
@@ -4633,12 +4653,14 @@ final class WorkspaceStore: ObservableObject {
         let generation = lifecycleGeneration
         let machineId = machine.id
         let polls = max(1, min(maxPolls, 20))
-        let started = ProcessInfo.processInfo.systemUptime
+        let deadline = ProcessInfo.processInfo.systemUptime + 12
         for attempt in 0..<polls {
             guard generation == lifecycleGeneration, machine.id == machineId,
                   machine.state == .online, !isSuspended, !Task.isCancelled else { return false }
-            guard ProcessInfo.processInfo.systemUptime - started < 12,
-                  await cliAction(runtime: runtime, instance: instance, sessionId: sessionId, action: "getSessionStatus", readinessOnly: true) else { return false }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0,
+                  await refreshCLIInputStatus(runtime: runtime, instance: instance, sessionId: sessionId,
+                    timeoutNanoseconds: UInt64(remaining * 1_000_000_000)) else { return false }
             guard generation == lifecycleGeneration, machine.id == machineId,
                   machine.state == .online, !isSuspended, !Task.isCancelled else { return false }
             let directory = sessions.first(where: { $0.id == sessionId })?.cliMetadata ?? [:]
@@ -4649,7 +4671,9 @@ final class WorkspaceStore: ObservableObject {
                   metadata["controlMode"]?.stringValue == "native-starting",
                   metadata["providerError"]?.objectValue?["code"]?.stringValue != "NATIVE_LAUNCH_UNCONFIRMED" else { return false }
             if attempt + 1 < polls {
-                do { try await Task.sleep(nanoseconds: 750_000_000) } catch { return false }
+                let delay = min(0.75, deadline - ProcessInfo.processInfo.systemUptime)
+                guard delay > 0 else { return false }
+                do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return false }
             }
         }
         return false
@@ -6473,7 +6497,11 @@ final class WorkspaceStore: ObservableObject {
                 }
                 if base.role == .user { await reconcileOptimisticUserEcho(base, sessionId: sessionId) }
                 let message = ChatMessage(id: base.id, sessionId: base.sessionId, sequence: event.sequence, role: base.role, kind: base.kind, text: base.text, toolName: nil, toolStatus: nil, detail: nil, attachments: base.attachments, createdAt: base.createdAt)
-                merge([message], into: sessionId)
+                if event.runtimeId == "runtime.codex" || event.runtimeId == "runtime.cloudcode" {
+                    await mergeCLIHistory([message], sessionId: sessionId)
+                } else {
+                    merge([message], into: sessionId)
+                }
                 if !suppressTransientPresentation {
                     // An authenticated live final may arrive while delta page two
                     // is still in flight. Unfreeze after the canonical row is

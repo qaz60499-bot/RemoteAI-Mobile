@@ -719,6 +719,8 @@ final class CLIMobileTests: XCTestCase {
         let claudeInstance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: claude.id, name: "Claude Code", subtitle: nil, config: [:])
         let codexRoute = try XCTUnwrap(CLICreateCatalogRoute(runtime: codex, instance: codexInstance))
         let claudeRoute = try XCTUnwrap(CLICreateCatalogRoute(runtime: claude, instance: claudeInstance))
+        XCTAssertEqual(codexRoute.desktopKind, "codex")
+        XCTAssertEqual(claudeRoute.desktopKind, "cloudcode")
         XCTAssertNil(CLICreateCatalogRoute(runtime: codex, instance: claudeInstance))
         XCTAssertNil(CLICreateCatalogRoute(runtime: claude, instance: codexInstance))
 
@@ -1227,6 +1229,42 @@ final class CLIMobileTests: XCTestCase {
         let commands = await transport.commands
         XCTAssertEqual(commands.filter { $0.action == "getSessionStatus" }.count, 2)
         XCTAssertEqual(commands.filter { $0.action == "sendMessage" }.count, 1)
+        let budgets = await transport.statusProbeBudgets
+        XCTAssertEqual(budgets.count, 2)
+        if budgets.count == 2 {
+            XCTAssertLessThanOrEqual(budgets[0], 12_000_000_000)
+            XCTAssertLessThan(budgets[1], budgets[0], "The second poll must use the remaining budget")
+        }
+        await store.suspend()
+    }
+
+    @MainActor
+    func testCLIInputStatusDoesNotWaitForEarlierSendReceipts() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = WorkbenchProbeTransport(nativeStatusSnapshots: [[
+            "sessionId": .string("s"), "controlMode": .string("native-inbox"),
+        ]])
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        try await transport.connect()
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id,
+            kind: .cloudcode, name: "Claude Code")
+        let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+        let waiting = RemoteCommand.make(machineId: store.machine.id, runtimeId: runtime.id,
+            instanceId: instance.id, sessionId: "s", action: "sendMessage", payload: ["text": .string("earlier")])
+        let key = "pending.command.\(store.machine.id).\(waiting.commandId.uuidString.lowercased())"
+        try await cache.put(waiting, key: key)
+
+        let refreshed = await store.refreshCLIInputStatus(runtime: runtime, instance: instance, sessionId: "s")
+        let commands = await transport.commands
+        let budgets = await transport.statusProbeBudgets
+        let pending = try await cache.get(RemoteCommand.self, key: key)
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(store.cliStatus["s"]?["controlMode"], .string("native-inbox"))
+        XCTAssertEqual(commands.map(\.action), ["getSessionStatus"])
+        XCTAssertEqual(commands.first?.sessionId, "s")
+        XCTAssertEqual(budgets, [8_000_000_000])
+        XCTAssertEqual(pending?.commandId, waiting.commandId, "Status-only reads must leave earlier receipts intact")
         await store.suspend()
     }
 
@@ -3410,6 +3448,7 @@ private actor WorkbenchProbeTransport: Transport {
     let legacyDirectory: Bool
     let nativeStatusSnapshots: [[String: JSONValue]]
     private(set) var commands: [RemoteCommand] = []
+    private(set) var statusProbeBudgets: [UInt64] = []
     private var nextNativeStatusSnapshot = 0
     private var lostCreateReply: TransportError?
     func loseNextCreateReply(_ error: TransportError) { lostCreateReply = error }
@@ -3425,6 +3464,10 @@ private actor WorkbenchProbeTransport: Transport {
     func disconnect() async { await base.disconnect() }
     func eventStream() async -> AsyncStream<RemoteEvent> { await base.eventStream() }
     func healthStream() async -> AsyncStream<TransportHealthEvent> { await base.healthStream() }
+    func execute(_ command: RemoteCommand, timeoutNanoseconds: UInt64) async throws -> CommandResponseEnvelope {
+        if command.action == "getSessionStatus" { statusProbeBudgets.append(timeoutNanoseconds) }
+        return try await execute(command)
+    }
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
         commands.append(command)
         if command.action == "listSessions", command.payload["liveOnly"]?.boolValue == true,

@@ -58,8 +58,15 @@ protocol Transport: AnyObject {
     func connect() async throws
     func disconnect() async
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope
+    func execute(_ command: RemoteCommand, timeoutNanoseconds: UInt64) async throws -> CommandResponseEnvelope
     func eventStream() async -> AsyncStream<RemoteEvent>
     func healthStream() async -> AsyncStream<TransportHealthEvent>
+}
+
+extension Transport {
+    func execute(_ command: RemoteCommand, timeoutNanoseconds: UInt64) async throws -> CommandResponseEnvelope {
+        try await execute(command)
+    }
 }
 
 enum TransportHealthChannel: String, Equatable {
