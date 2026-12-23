@@ -414,20 +414,9 @@ final class RemoteAIMobileUITests: XCTestCase {
         let replies = app.staticTexts.matching(NSPredicate(format: "label == %@", replyText))
         let reply = replies.firstMatch
         let composerAfterSend = app.textViews.matching(identifier: "CLIMessageComposer").firstMatch
-        XCTContext.runActivity(named: "Fresh composer state after first send") { activity in
-            let state = [
-                "retained value=\(composer.value ?? "nil")",
-                "retained enabled=\(composer.isEnabled)",
-                "fresh value=\(composerAfterSend.value ?? "nil")",
-                "fresh enabled=\(composerAfterSend.isEnabled)",
-                "sent message count=\(sentMessages.count)",
-                "reply count=\(replies.count)"
-            ].joined(separator: "\n")
-            let attachment = XCTAttachment(string: state)
-            attachment.name = "Managed CLI composer state after send"
-            attachment.lifetime = .keepAlways
-            activity.add(attachment)
-        }
+        // Avoid enumerating accessibility matches while the first reply is
+        // still streaming. The synchronous count() snapshot can pin the app's
+        // main run loop and starve the mock response this test is waiting for.
         let composerClearedAfterSend = NSPredicate { _, _ in
             app.textViews.matching(identifier: "CLIMessageComposer").firstMatch.value as? String != message
         }
