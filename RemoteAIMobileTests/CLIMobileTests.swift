@@ -704,6 +704,38 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertFalse(item.supportsDesktopCreation(runtimeId: "runtime.cloudcode"))
     }
 
+    func testUnifiedCatalogKeepsIdenticalUpstreamIDsOnTheirOwnRoutes() throws {
+        func station(kind: String, slot: Int) -> CLIUpstream {
+            var item = CLIUpstream(id: "shared-id", label: "Same station", host: "mock.local",
+                models: ["model"], defaultModel: "model", credentialAvailable: true, health: "healthy",
+                source: "nativecloud", editable: false, removable: false, availabilityReason: nil,
+                cliKind: kind, desktopKind: kind)
+            item.accounts = [CLIAccount(slot: slot, fingerprint: "key-\(kind)", label: "Key \(slot)", models: ["model"])]
+            return item
+        }
+        let codex = RuntimeDescriptor(id: "runtime.codex", machineId: "mock", kind: .codex, name: "Codex")
+        let claude = RuntimeDescriptor(id: "runtime.cloudcode", machineId: "mock", kind: .cloudcode, name: "Claude Code")
+        let codexInstance = InstanceDescriptor(id: "codex.remoteai", runtimeId: codex.id, name: "Codex", subtitle: nil, config: [:])
+        let claudeInstance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: claude.id, name: "Claude Code", subtitle: nil, config: [:])
+        let codexRoute = try XCTUnwrap(CLICreateCatalogRoute(runtime: codex, instance: codexInstance))
+        let claudeRoute = try XCTUnwrap(CLICreateCatalogRoute(runtime: claude, instance: claudeInstance))
+        XCTAssertNil(CLICreateCatalogRoute(runtime: codex, instance: claudeInstance))
+        XCTAssertNil(CLICreateCatalogRoute(runtime: claude, instance: codexInstance))
+
+        let codexStation = station(kind: "codex", slot: 2)
+        let claudeStation = station(kind: "cloudcode", slot: 5)
+        let codexOption = try XCTUnwrap(codexRoute.options(from: [codexStation]).first)
+        let claudeOption = try XCTUnwrap(claudeRoute.options(from: [claudeStation]).first)
+        XCTAssertEqual(codexOption.id.upstreamId, claudeOption.id.upstreamId)
+        XCTAssertNotEqual(codexOption.id, claudeOption.id)
+        XCTAssertEqual(codexOption.selection(model: "model", accountFingerprint: "key-codex")?.accountSlot, 2)
+        XCTAssertEqual(claudeOption.selection(model: "model", accountFingerprint: "key-cloudcode")?.accountSlot, 5)
+        XCTAssertNil(codexOption.selection(model: "model", accountFingerprint: "key-cloudcode"))
+        XCTAssertNil(claudeOption.selection(model: "missing-model", accountFingerprint: "key-cloudcode"))
+        XCTAssertTrue(codexRoute.options(from: [claudeStation]).isEmpty)
+        XCTAssertTrue(codexRoute.options(from: [codexStation, codexStation]).isEmpty)
+    }
+
     func testCreateSelectionPreferenceRestoresKnownRouteWithoutGuessing() throws {
         func makeUpstream(_ id: String, active: Bool, accounts: [CLIAccount]? = nil) -> CLIUpstream {
             var item = CLIUpstream(id: id, label: id, host: "mock.local", models: ["model"],
@@ -840,6 +872,13 @@ final class CLIMobileTests: XCTestCase {
             })
 
         XCTAssertNil(failed)
+        let wrongRoute = await CLICreateSessionFlow.createAndRemember(
+            selection: failedSelection, runtimeId: runtimeId, instanceId: instanceId, defaults: defaults,
+            createSession: { _ in
+                SessionDescriptor(id: "other-session", instanceId: "cloudcode.remoteai", title: "Other",
+                                  state: .idle, updatedAt: Date())
+            })
+        XCTAssertNil(wrongRoute)
         XCTAssertEqual(CLICreateSelectionPreferences.load(
             runtimeId: runtimeId, instanceId: instanceId, defaults: defaults), .saved(selection.preference))
         let failedCommands = await failedTransport.commands

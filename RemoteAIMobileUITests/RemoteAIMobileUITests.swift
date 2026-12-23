@@ -24,6 +24,16 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["电脑 CLI"].waitForExistence(timeout: 5))
     }
 
+    private func openCLIWorkbenchFromHome(_ app: XCUIApplication) {
+        // Exercise the user-facing workbench directly; the More sheet has a
+        // separate navigation test and can still be animating during this tap.
+        let entry = app.buttons["home-cli-workbench"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        XCTAssertTrue(entry.isHittable)
+        entry.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.navigationBars["电脑 CLI"].waitForExistence(timeout: 10))
+    }
+
     private func tapDraftKeys(_ text: String, on keyboard: XCUIElement) {
         let shift = keyboard.buttons["shift"]
         XCTAssertTrue(shift.waitForExistence(timeout: 3), "The software keyboard shift key must be available")
@@ -268,18 +278,19 @@ final class RemoteAIMobileUITests: XCTestCase {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
         app.launch()
-        openCLIWorkbench(app)
-        let runtime = app.staticTexts["Codex CLI"]
-        XCTAssertTrue(runtime.waitForExistence(timeout: 5))
-        runtime.tap()
+        openCLIWorkbenchFromHome(app)
         let create = app.buttons["cli-create-session"]
         XCTAssertTrue(create.waitForExistence(timeout: 5))
-        // Tap the physical label area to catch List row button co-activation.
+        XCTAssertEqual(app.buttons.matching(identifier: "cli-create-session").count, 1)
         create.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.navigationBars["新建 CLI 会话"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.textFields["会话名称"].exists)
         XCTAssertTrue(app.textFields["项目完整路径"].exists)
         app.buttons["取消"].tap()
+        let runtime = app.buttons["cli-workbench-runtime.codex"]
+        XCTAssertTrue(runtime.waitForExistence(timeout: 5))
+        runtime.tap()
+        XCTAssertFalse(create.exists, "The runtime history page must not offer a second create action")
         let manage = app.buttons["cli-manage-upstreams"]
         XCTAssertTrue(manage.waitForExistence(timeout: 3))
         manage.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
@@ -338,17 +349,11 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launchEnvironment["REMOTEAI_UI_CLI_HISTORY_COUNT"] = "0"
         app.launchEnvironment["REMOTEAI_UI_COMPOSER_TRACE"] = "1"
         app.launch()
-        openCLIWorkbench(app)
+        openCLIWorkbenchFromHome(app)
 
-        let runtime = app.buttons["cli-workbench-runtime.\(desktopKind)"]
-        XCTAssertTrue(runtime.waitForExistence(timeout: 5))
-        XCTAssertTrue(runtime.isHittable)
-        runtime.tap()
-        XCTAssertTrue(app.navigationBars[runtimeName].waitForExistence(timeout: 5),
-                      "The workbench row must open the selected CLI runtime")
         let create = app.buttons["cli-create-session"]
         XCTAssertTrue(create.waitForExistence(timeout: 5))
-        create.tap()
+        create.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.navigationBars["新建 CLI 会话"].waitForExistence(timeout: 5))
 
         let titleField = app.textFields["会话名称"]
@@ -358,16 +363,19 @@ final class RemoteAIMobileUITests: XCTestCase {
 
         let upstreamPicker = app.descendants(matching: .any)["cli-upstream-picker"]
         XCTAssertTrue(upstreamPicker.waitForExistence(timeout: 10))
+        let enabled = NSPredicate(format: "isEnabled == true")
+        expectation(for: enabled, evaluatedWith: upstreamPicker)
+        waitForExpectations(timeout: 10)
         upstreamPicker.tap()
-        let upstream = app.descendants(matching: .any)["cli-upstream-option-mock-\(desktopKind)"]
-        XCTAssertTrue(upstream.waitForExistence(timeout: 5))
         let otherKind = desktopKind == "codex" ? "cloudcode" : "codex"
-        XCTAssertFalse(app.descendants(matching: .any)["cli-upstream-option-mock-\(otherKind)"].exists)
+        let upstream = app.descendants(matching: .any)["cli-upstream-option-\(desktopKind)-mock-\(desktopKind)"]
+        let otherUpstream = app.descendants(matching: .any)["cli-upstream-option-\(otherKind)-mock-\(otherKind)"]
+        XCTAssertTrue(upstream.waitForExistence(timeout: 5))
+        XCTAssertTrue(otherUpstream.waitForExistence(timeout: 5), "Both Windows CLI catalogs must be selectable from one form")
         upstream.tap()
 
         let createSession = app.buttons["创建"]
         XCTAssertTrue(createSession.waitForExistence(timeout: 5))
-        let enabled = NSPredicate(format: "isEnabled == true")
         expectation(for: enabled, evaluatedWith: createSession)
         waitForExpectations(timeout: 10)
         createSession.tap()
@@ -422,6 +430,10 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertEqual(replies.count, 1)
         app.navigationBars.buttons["完成"].tap()
 
+        let runtime = app.buttons["cli-workbench-runtime.\(desktopKind)"]
+        XCTAssertTrue(runtime.waitForExistence(timeout: 5))
+        runtime.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.navigationBars[runtimeName].waitForExistence(timeout: 5))
         let createdRow = app.buttons.containing(.staticText, identifier: title).firstMatch
         XCTAssertTrue(createdRow.waitForExistence(timeout: 10), "The newly created session must appear in its own CLI runtime")
         XCTAssertEqual(app.buttons.containing(.staticText, identifier: title).count, 1)

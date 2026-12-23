@@ -70,6 +70,7 @@ struct CLIConversationComposer: View {
     let runtime: RuntimeDescriptor
     let instance: InstanceDescriptor
     let session: SessionDescriptor
+    let preparingNativeInput: Bool
     let active: Bool
     let online: Bool
     let stopping: Bool
@@ -102,12 +103,16 @@ struct CLIConversationComposer: View {
     }
     private var canSubmit: Bool {
         CLIComposerPolicy.canSubmit(draft.text, online: online,
-            busy: checkingReceipt || waitingForSend || stopping || speech.isRecording || speech.isStarting || (draft.pendingSend != nil && pendingState != .unknown),
+            busy: preparingNativeInput || checkingReceipt || waitingForSend || stopping || speech.isRecording || speech.isStarting || (draft.pendingSend != nil && pendingState != .unknown),
             deliveryUnknown: deliveryUnknown, hasPendingReceipt: unknownReceipt,
             hasAttachments: !draft.attachments.isEmpty)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if preparingNativeInput {
+                Label("等待 Windows CLI 就绪…", systemImage: "clock")
+                    .font(.caption).foregroundColor(.secondary)
+            }
             if runtime.kind == .cloudcode && !instance.isManagedCLI {
                 Text("发送到原会话；若原终端要求确认，请在原终端批准。")
                     .font(.caption).foregroundColor(.secondary)
