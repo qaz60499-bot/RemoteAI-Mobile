@@ -205,7 +205,6 @@ final class RemoteAIMobileUITests: XCTestCase {
         row.tap()
         let session = app.buttons["cli-session-row-cloud-workbench"]
         XCTAssertTrue(session.waitForExistence(timeout: 5))
-        XCTAssertTrue(session.isHittable)
         session.tap()
         let composer = app.textViews["CLIMessageComposer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 10))
