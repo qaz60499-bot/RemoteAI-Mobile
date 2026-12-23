@@ -296,11 +296,11 @@ final class RemoteAIMobileUITests: XCTestCase {
     }
 
     func testNewManagedCodexSessionFirstSendReopensWithoutDuplicates() throws {
-        try verifyManagedCLINewConversation(runtimeName: "Codex CLI", desktopKind: "codex")
+        try verifyManagedCLINewConversation(runtimeName: "Codex", desktopKind: "codex")
     }
 
     func testNewManagedCloudCodeSessionFirstSendReopensWithoutDuplicates() throws {
-        try verifyManagedCLINewConversation(runtimeName: "Claude Code CLI", desktopKind: "cloudcode")
+        try verifyManagedCLINewConversation(runtimeName: "Claude Code", desktopKind: "cloudcode")
     }
 
     func testCLIComposerOffersPhotoAndFileAttachments() throws {
@@ -340,9 +340,12 @@ final class RemoteAIMobileUITests: XCTestCase {
         app.launch()
         openCLIWorkbench(app)
 
-        let runtime = app.staticTexts[runtimeName]
+        let runtime = app.buttons["cli-workbench-runtime.\(desktopKind)"]
         XCTAssertTrue(runtime.waitForExistence(timeout: 5))
+        XCTAssertTrue(runtime.isHittable)
         runtime.tap()
+        XCTAssertTrue(app.navigationBars[runtimeName].waitForExistence(timeout: 5),
+                      "The workbench row must open the selected CLI runtime")
         let create = app.buttons["cli-create-session"]
         XCTAssertTrue(create.waitForExistence(timeout: 5))
         create.tap()
