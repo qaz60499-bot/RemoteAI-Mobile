@@ -85,7 +85,6 @@ struct CLIConversationComposer: View {
     @State private var showFilePicker = false
     @State private var attachmentError: String?
     @StateObject private var speech = SpeechInputController()
-    @State private var speechPrefix = ""
     @State private var visible = false
     @State private var inputEditor = CLIComposerInput.Editor()
 
@@ -103,7 +102,7 @@ struct CLIConversationComposer: View {
     }
     private var canSubmit: Bool {
         CLIComposerPolicy.canSubmit(draft.text, online: online,
-            busy: preparingNativeInput || checkingReceipt || waitingForSend || stopping || speech.isRecording || speech.isStarting || (draft.pendingSend != nil && pendingState != .unknown),
+            busy: preparingNativeInput || checkingReceipt || waitingForSend || stopping || speech.isBusy || (draft.pendingSend != nil && pendingState != .unknown),
             deliveryUnknown: deliveryUnknown, hasPendingReceipt: unknownReceipt,
             hasAttachments: !draft.attachments.isEmpty)
     }
@@ -121,12 +120,14 @@ struct CLIConversationComposer: View {
                 Label("排队中：\(queuedCount) 条", systemImage: "clock")
                     .font(.caption).accessibilityIdentifier("CLIQueuedInstructions")
             }
-            if speech.isRecording || speech.isStarting {
-                Text(speech.isStarting ? "正在准备语音输入…" : "正在听写，结束后可编辑并发送")
-                    .font(.caption).foregroundColor(.secondary)
+            if let speechStatus {
+                Text(speechStatus).font(.caption).foregroundColor(.secondary)
             }
             if let attachmentError {
                 Text(attachmentError).font(.caption).foregroundColor(.red)
+            }
+            if let speechError = speech.errorMessage {
+                ErrorBanner(text: speechError) { speech.dismissError() }
             }
             if !draft.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -165,20 +166,15 @@ struct CLIConversationComposer: View {
                 .disabled(sending || stopping || draft.attachments.count >= 8)
                 .accessibilityLabel("附件")
                 .accessibilityIdentifier("CLIAttachments")
-                Button {
-                    if !speech.isRecording && !speech.isStarting { speechPrefix = draft.text }
-                    speech.toggle { transcript in
-                        draft.text = speechPrefix + (speechPrefix.isEmpty ? "" : "\n") + transcript
-                    }
-                } label: {
-                    Image(systemName: speech.isRecording || speech.isStarting ? "stop.circle.fill" : "mic")
+                Button(action: toggleVoiceInput) {
+                    Image(systemName: speech.lifecycleState == .finishing ? "hourglass" : (speech.isBusy ? "stop.circle.fill" : "mic"))
                         .frame(width: 44, height: 44)
                 }
-                .accessibilityLabel(speech.isRecording || speech.isStarting ? "结束语音输入" : "语音输入")
+                .accessibilityLabel(speech.lifecycleState == .finishing ? "正在完成听写" : (speech.isBusy ? "结束语音输入" : "语音输入"))
                 .accessibilityIdentifier("CLIVoiceInput")
-                .disabled(sending || stopping)
+                .disabled(speech.lifecycleState == .finishing || (!speech.isBusy && (sending || stopping)))
                 CLIComposerInput(text: $draft.text,
-                                 enabled: !(sending || stopping || speech.isRecording || speech.isStarting),
+                                 enabled: !(sending || stopping || speech.isBusy),
                                  editor: inputEditor, submit: { submitInstruction() }).frame(height: 64)
                     .overlay(alignment: .topLeading) {
                         if draft.text.isEmpty {
@@ -194,9 +190,6 @@ struct CLIConversationComposer: View {
                     .overlay { if waitingForSend { ProgressView().accessibilityLabel("正在提交") } }
             }
         }.padding(.horizontal).padding(.vertical, 8)
-        .alert("语音输入", isPresented: Binding(get: { speech.errorMessage != nil }, set: { if !$0 { speech.dismissError() } })) {
-            Button("好") { speech.dismissError() }
-        } message: { Text(speech.errorMessage ?? "") }
         .sheet(isPresented: $showPhotoPicker) {
             PhotoLibraryAttachmentPicker(maxSelection: max(1, 8 - draft.attachments.count)) { picked in
                 appendAttachments(picked)
@@ -210,8 +203,8 @@ struct CLIConversationComposer: View {
             }
         }
         .onAppear { visible = true }
-        .onDisappear { visible = false; speech.stop() }
-        .onChange(of: scenePhase) { if $0 != .active { speech.stop() } }
+        .onDisappear { visible = false; speech.cancel() }
+        .onChange(of: scenePhase) { if $0 != .active { speech.cancel() } }
         .onChange(of: pendingState) { state in
             if !sending { draft.settle(state) }
         }
@@ -234,6 +227,28 @@ struct CLIConversationComposer: View {
             }
         }
     }
+    private var speechStatus: String? {
+        switch speech.lifecycleState {
+        case .idle: return nil
+        case .requestingPermissions: return "正在准备语音输入…"
+        case .recording: return "正在听写，结束后可编辑并发送"
+        case .finishing: return "正在完成听写…"
+        }
+    }
+
+    private func toggleVoiceInput() {
+        if speech.isBusy {
+            speech.finishInput()
+            return
+        }
+        guard !sending, !stopping,
+              let prefix = inputEditor.committedText(fallingBackTo: draft.text) else { return }
+        if draft.text != prefix { draft.text = prefix }
+        speech.start { [draft] transcript in
+            draft.text = prefix + (prefix.isEmpty ? "" : "\n") + transcript
+        }
+    }
+
     private func submitInstruction(committing editor: CLIComposerInput.Editor? = nil) {
         guard let attempt = draft.prepareAttempt(committing: unknownReceipt ? nil : editor,
                                                  retryingUpload: interruptedUpload,

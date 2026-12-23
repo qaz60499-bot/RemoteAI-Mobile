@@ -343,7 +343,7 @@ final class RemoteAIMobileTests: XCTestCase {
 
         state = SpeechInputLifecycleReducer.reduce(state, event: .startRequested)
         state = SpeechInputLifecycleReducer.reduce(state, event: .stopRequested)
-        XCTAssertEqual(state, .idle, "Repeated user stop must remain idempotent")
+        XCTAssertEqual(state, .idle, "Repeated cancellation must remain idempotent")
         state = SpeechInputLifecycleReducer.reduce(state, event: .stopRequested)
         XCTAssertEqual(state, .idle)
     }
@@ -360,6 +360,84 @@ final class RemoteAIMobileTests: XCTestCase {
         let partialSuccess = SpeechRecognitionCallbackDecision.evaluate(isFinal: false, hasError: false)
         XCTAssertFalse(partialSuccess.shouldStop)
         XCTAssertFalse(partialSuccess.shouldReportError)
+    }
+
+    @MainActor
+    func testSpeechInputManualEndAcceptsFinalTranscriptBeforeUnlockingDraft() async throws {
+        let opened = expectation(description: "Capture opened")
+        var receive: SpeechInputController.RecognitionHandler?
+        var audioEnded = false
+        var cancellations: [Bool] = []
+        let controller = SpeechInputController(makeCapture: { callback in
+            receive = callback
+            opened.fulfill()
+            return .init(finish: { audioEnded = true }, close: { cancellations.append($0) })
+        })
+        var draft = ""
+        var stateWhenTranscriptApplied: SpeechInputLifecycleState?
+        controller.start { [weak controller] transcript in
+            draft = transcript
+            stateWhenTranscriptApplied = controller?.lifecycleState
+        }
+        await fulfillment(of: [opened], timeout: 5)
+        let result = try XCTUnwrap(receive)
+        result("明天出发", false, false)
+
+        controller.finishInput()
+        XCTAssertTrue(audioEnded, "Stopping input should end audio immediately")
+        XCTAssertTrue(cancellations.isEmpty, "The recognizer still needs to finish buffered audio")
+        XCTAssertEqual(controller.lifecycleState, .finishing)
+        XCTAssertTrue(controller.isBusy, "The draft stays locked while the final words can arrive")
+
+        result("明天出发前再确认", true, false)
+        XCTAssertEqual(draft, "明天出发前再确认")
+        XCTAssertEqual(stateWhenTranscriptApplied, .finishing)
+        XCTAssertFalse(controller.isBusy)
+        XCTAssertEqual(cancellations, [false], "A received final result should release, not cancel, the task")
+    }
+
+    @MainActor
+    func testSpeechInputTimeoutAndCancelPreserveDraftAndIgnoreOldCallbacks() async throws {
+        let opened = [expectation(description: "First capture opened"), expectation(description: "Second capture opened")]
+        let timedOut = expectation(description: "Timed-out recognition released")
+        var results: [SpeechInputController.RecognitionHandler] = []
+        var cancellations: [Bool] = []
+        let controller = SpeechInputController(makeCapture: { callback in
+            let index = results.count
+            results.append(callback)
+            opened[index].fulfill()
+            return .init(finish: {}, close: { cancelled in
+                cancellations.append(cancelled)
+                if index == 0 { timedOut.fulfill() }
+            })
+        }, finishTimeoutNanoseconds: 0)
+
+        var draft = ""
+        controller.start { draft = $0 }
+        await fulfillment(of: [opened[0]], timeout: 5)
+        let first = try XCTUnwrap(results.first)
+        first("已识别", false, false)
+        controller.finishInput()
+        await fulfillment(of: [timedOut], timeout: 5)
+        XCTAssertEqual(controller.lifecycleState, .idle)
+        XCTAssertEqual(draft, "已识别", "Waiting for a final result must not discard recognized text")
+        XCTAssertNotNil(controller.errorMessage, "The user should know that the final wording was not received")
+
+        var nextDraft = ""
+        controller.start { nextDraft = $0 }
+        await fulfillment(of: [opened[1]], timeout: 5)
+        let second = try XCTUnwrap(results.last)
+        second("新一段", false, false)
+        first("迟到的旧结果", true, false)
+        XCTAssertEqual(draft, "已识别")
+        XCTAssertEqual(controller.lifecycleState, .recording, "An old final result must not close a new capture")
+
+        controller.finishInput()
+        controller.cancel()
+        second("取消之后的结果", true, false)
+        XCTAssertEqual(controller.lifecycleState, .idle)
+        XCTAssertEqual(nextDraft, "新一段")
+        XCTAssertEqual(cancellations, [true, true])
     }
 
     @MainActor

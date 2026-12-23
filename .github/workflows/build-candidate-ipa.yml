@@ -265,11 +265,14 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testProjectPathValidationAcceptsWindowsAbsolutePathsAndRejectsRelativePaths \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testDesktopCreationRejectsOtherRuntimeAndMismatchedStation \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testUnifiedCatalogKeepsIdenticalUpstreamIDsOnTheirOwnRoutes \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCurrentCLIWindowGroupsUseProcessIdentityAndKeepRelatedSessions \
+            -only-testing:RemoteAIMobileTests/RemoteAIMobileTests/testSpeechInputManualEndAcceptsFinalTranscriptBeforeUnlockingDraft \
+            -only-testing:RemoteAIMobileTests/RemoteAIMobileTests/testSpeechInputTimeoutAndCancelPreserveDraftAndIgnoreOldCallbacks \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendDrainsInFlightSessionDeletionBeforeMetadataSnapshot \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendReportsMetadataPersistenceFailure \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLISendRecordPersistenceFailureKeepsConfirmedDeliveryAndSurfacesWarning \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 16 tests, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 19 tests, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'
@@ -306,6 +309,7 @@ jobs:
             python3 scripts/run_candidate_ui_tests.py \
               --udid '${{ steps.simulator.outputs.udid }}' \
               --only testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation \
+              --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable \
               --only testNewManagedCodexSessionFirstSendReopensWithoutDuplicates \
               --only testNewManagedCloudCodeSessionFirstSendReopensWithoutDuplicates \
               | tee build/ui-tests.log

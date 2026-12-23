@@ -1388,7 +1388,6 @@ struct ChatView: View {
     @State private var composerCommandId: UUID?
     @State private var selectedModel = ""
     @State private var selectedReasoningEffort = ""
-    @State private var voiceBaseText = ""
     @State private var isAtBottom = true
     @State private var didInitialScrollToBottom = false
     @State private var userBrowsingHistory = false
@@ -1989,7 +1988,7 @@ struct ChatView: View {
                     attachments: $pendingAttachments,
                     enabled: store.machine.state == .online && !sending,
                     isGenerating: isGenerating,
-                    isRecording: speechInput.isRecording,
+                    speechState: speechInput.lifecycleState,
                     addPhoto: { showPhotoPicker = true },
                     addFile: { showFilePicker = true },
                     toggleVoice: { toggleVoiceInput() },
@@ -2000,13 +1999,12 @@ struct ChatView: View {
                     },
                     stop: { Task { await store.stop(runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id) } },
                     send: {
-                        // Reject a second tap synchronously, before SwiftUI re-renders disabled controls.
-                        guard !sending else { return }
+                        // Check the current state before SwiftUI re-renders disabled controls.
+                        guard !sending, !speechInput.isBusy else { return }
                         if runtime.kind == .antigravity && isGenerating {
                             attachmentError = "Antigravity 电脑侧边栏仍在执行。为避免打乱任务顺序，本次未发送、草稿已保留。请等待完成，或先手动点击 Stop。"
                             return
                         }
-                        if speechInput.isRecording { speechInput.stop() }
                         let text = input
                         let attachments = pendingAttachments
                         let commandId = composerCommandId ?? UUID()
@@ -2073,10 +2071,11 @@ struct ChatView: View {
             TextSelectionSheet(text: request.text, monospaced: request.monospaced)
         }
         .onDisappear {
-            speechInput.stop()
+            speechInput.cancel()
             composerEditing = false
             store.assistantStreams[session.id]?.finishComposerInput()
         }
+        .onChange(of: session.id) { _ in speechInput.cancel() }
         .onChange(of: focused) { active in
             if active {
                 composerEditing = true
@@ -2085,7 +2084,7 @@ struct ChatView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active {
-                speechInput.stop()
+                speechInput.cancel()
             } else {
                 Task { await store.synchronizeVisibleSession(session.id, force: true) }
             }
@@ -2125,16 +2124,16 @@ struct ChatView: View {
     }
 
     private func toggleVoiceInput() {
-        if speechInput.isRecording {
-            speechInput.stop()
+        if speechInput.isBusy {
+            speechInput.finishInput()
             return
         }
-        let existing = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        voiceBaseText = existing
-        speechInput.toggle { transcript in
+        guard !sending else { return }
+        let prefix = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        focused = false
+        speechInput.start { [draft] transcript in
             let spoken = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !spoken.isEmpty else { return }
-            input = voiceBaseText.isEmpty ? spoken : "\(voiceBaseText) \(spoken)"
+            draft.text = prefix.isEmpty ? spoken : "\(prefix) \(spoken)"
         }
     }
 
@@ -2186,7 +2185,7 @@ struct Composer: View {
     @Binding var attachments: [PendingAttachment]
     let enabled: Bool
     let isGenerating: Bool
-    let isRecording: Bool
+    let speechState: SpeechInputLifecycleState
     let addPhoto: () -> Void
     let addFile: () -> Void
     let toggleVoice: () -> Void
@@ -2200,8 +2199,11 @@ struct Composer: View {
 
     private var shouldShowStop: Bool { isGenerating && !hasDraft }
 
+    private var voiceIsActive: Bool { speechState != .idle }
+    private var voiceIsFinishing: Bool { speechState == .finishing }
+
     private var canSend: Bool {
-        enabled && hasDraft
+        enabled && hasDraft && !voiceIsActive
     }
 
     var body: some View {
@@ -2243,16 +2245,17 @@ struct Composer: View {
                 .accessibilityLabel("Attachments")
 
                 Button(action: toggleVoice) {
-                    Image(systemName: isRecording ? "waveform.circle.fill" : "mic.circle")
+                    Image(systemName: voiceIsFinishing ? "hourglass" : (voiceIsActive ? "waveform.circle.fill" : "mic.circle"))
                         .font(.title2)
                         .frame(width: 38, height: 44)
-                        .foregroundColor(isRecording ? .accentColor : .secondary)
+                        .foregroundColor(voiceIsActive ? .accentColor : .secondary)
                 }
-                .disabled(!enabled)
-                .accessibilityLabel(isRecording ? "Stop voice input" : "Voice input")
+                .disabled(voiceIsFinishing || (!enabled && !voiceIsActive))
+                .accessibilityLabel(voiceIsFinishing ? "Finishing voice input" : (voiceIsActive ? "Stop voice input" : "Voice input"))
 
                 TextEditor(text: $draft.text)
                     .focused(focused)
+                    .disabled(voiceIsActive)
                     .onChange(of: draft.text) { _ in onDraftEdited() }
                     .frame(minHeight: 36, maxHeight: 92)
                     .padding(.horizontal, 7).padding(.vertical, 2)
