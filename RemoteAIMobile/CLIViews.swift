@@ -639,7 +639,7 @@ struct CLIWorkbenchView: View {
                 .accessibilityIdentifier("cli-create-session")
                 .disabled(store.machine.state != .online)
             }
-            Section("窗口与历史") {
+            Section("按类型查看历史和设置") {
                 ForEach(store.cliWorkbenchRuntimes) { runtime in
                     NavigationLink(destination: CLIRuntimeView(runtime: runtime)) {
                         Label("\(runtime.kind.displayName) CLI", systemImage: "terminal")
@@ -649,7 +649,7 @@ struct CLIWorkbenchView: View {
             }
             let windows = currentWindows
             if !windows.isEmpty {
-                Section("当前电脑 CLI · \(windows.count) 个窗口") {
+                Section("当前电脑 CLI · \(windows.count) 个运行进程") {
                     ForEach(windows) { group in
                         let session = group.primarySession
                         if let instance = store.instances.first(where: { $0.id == session.instanceId }),
@@ -755,18 +755,18 @@ struct CLIRuntimeView: View {
             }
             let windowGroups = currentWindowGroups
             if !windowGroups.isEmpty {
-                Section("当前电脑 CLI · \(windowGroups.count) 个窗口") {
+                Section("当前电脑 CLI · \(windowGroups.count) 个运行进程") {
                     ForEach(windowGroups) { group in
                         NavigationLink(destination: CLIWindowSessionsView(group: group, runtimeID: runtime.id)) {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
-                                    Text("\(runtime.kind.displayName) 窗口").font(.caption).foregroundColor(.secondary)
+                                    Text("\(runtime.kind.displayName) 进程").font(.caption).foregroundColor(.secondary)
                                     Spacer()
                                     Text("\(group.sessions.count) 个会话").font(.caption).foregroundColor(.secondary)
                                 }
                                 CLISessionRowView(session: group.primarySession, store: store)
                                 if group.sessions.count > 1 {
-                                    Text("同一窗口的会话 · 点开查看")
+                                    Text("同一进程的会话 · 点开查看")
                                         .font(.caption).foregroundColor(.secondary)
                                 }
                             }

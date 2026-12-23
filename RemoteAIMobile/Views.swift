@@ -47,7 +47,7 @@ struct RootView: View {
         case .unverified: return "当前电脑 CLI · 等待确认"
         case .checking: return "当前电脑 CLI · 正在确认"
         case .unavailable: return "当前电脑 CLI · 暂时无法确认"
-        case .verified: return "当前电脑 CLI · \(liveWindowCount) 个窗口"
+        case .verified: return "当前电脑 CLI · \(liveWindowCount) 个运行进程"
         }
     }
     var body: some View {
@@ -85,13 +85,13 @@ struct RootView: View {
                             NavigationLink(destination: CLIWindowSessionsView(group: group)) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
-                                        Text("\(runtime.kind.displayName) 窗口").font(.caption).foregroundColor(.secondary)
+                                        Text("\(runtime.kind.displayName) 进程").font(.caption).foregroundColor(.secondary)
                                         Spacer()
                                         Text("\(group.sessions.count) 个会话").font(.caption).foregroundColor(.secondary)
                                     }
                                     CLISessionRowView(session: session, store: store)
                                     if group.sessions.count > 1 {
-                                        Text("同一窗口的会话 · 点开查看")
+                                        Text("同一进程的会话 · 点开查看")
                                             .font(.caption).foregroundColor(.secondary)
                                     }
                                 }
