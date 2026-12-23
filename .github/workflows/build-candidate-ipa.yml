@@ -265,6 +265,8 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testProjectPathValidationAcceptsWindowsAbsolutePathsAndRejectsRelativePaths \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testDesktopCreationRejectsOtherRuntimeAndMismatchedStation \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testUnifiedCatalogKeepsIdenticalUpstreamIDsOnTheirOwnRoutes \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCatalogReadReturnsBeforeMetadataWriteAndSuspensionDrainsIt \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCatalogReadDiscardsLateResponseAfterInstanceRevisionChanges \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCurrentCLIWindowGroupsUseProcessIdentityAndKeepRelatedSessions \
             -only-testing:RemoteAIMobileTests/RemoteAIMobileTests/testSpeechInputManualEndAcceptsFinalTranscriptBeforeUnlockingDraft \
             -only-testing:RemoteAIMobileTests/RemoteAIMobileTests/testSpeechInputTimeoutAndCancelPreserveDraftAndIgnoreOldCallbacks \
@@ -272,7 +274,7 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendReportsMetadataPersistenceFailure \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLISendRecordPersistenceFailureKeepsConfirmedDeliveryAndSurfacesWarning \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 19 tests, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 21 tests, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'

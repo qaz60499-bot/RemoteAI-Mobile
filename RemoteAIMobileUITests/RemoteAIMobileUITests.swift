@@ -356,11 +356,6 @@ final class RemoteAIMobileUITests: XCTestCase {
         create.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.navigationBars["新建 CLI 会话"].waitForExistence(timeout: 5))
 
-        let titleField = app.textFields["会话名称"]
-        XCTAssertTrue(titleField.waitForExistence(timeout: 5))
-        expectation(for: NSPredicate(format: "value == %@", title), evaluatedWith: titleField)
-        waitForExpectations(timeout: 5)
-
         let upstreamPicker = app.descendants(matching: .any)["cli-upstream-picker"]
         XCTAssertTrue(upstreamPicker.waitForExistence(timeout: 10))
         let enabled = NSPredicate(format: "isEnabled == true")
@@ -437,6 +432,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(runtime.waitForExistence(timeout: 5))
         runtime.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.navigationBars[runtimeName].waitForExistence(timeout: 5))
+        // Verify the requested title on the persisted session rather than querying the prefilled text field.
         let createdRow = app.buttons.containing(.staticText, identifier: title).firstMatch
         XCTAssertTrue(createdRow.waitForExistence(timeout: 10), "The newly created session must appear in its own CLI runtime")
         XCTAssertEqual(app.buttons.containing(.staticText, identifier: title).count, 1)

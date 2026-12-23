@@ -1653,6 +1653,71 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testCatalogReadReturnsBeforeMetadataWriteAndSuspensionDrainsIt() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let transport = CLISparseCatalogTransport()
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        await store.refreshRuntime(runtime)
+        let instance = try XCTUnwrap(store.instances.first)
+        let metadataGate = TranscriptCacheReadGate()
+        let writeReached = expectation(description: "Catalog cache write reached the barrier")
+        store.metadataPersistenceBarrierForTesting = {
+            writeReached.fulfill()
+            await metadataGate.pause()
+        }
+        let returned = expectation(description: "Windows catalog is available without waiting for cache")
+        let read = Task {
+            let result = await store.cliUpstreamAction(runtime: runtime, instance: instance, action: "listCLIUpstreams")
+            returned.fulfill()
+            return result
+        }
+        await fulfillment(of: [writeReached, returned], timeout: 5)
+        XCTAssertEqual(store.instances.first?.cliUpstreams.first?.models, ["existing-model"])
+        await metadataGate.release()
+        let result = await read.value
+        XCTAssertTrue(result.succeeded)
+        store.metadataPersistenceBarrierForTesting = nil
+        let persisted = await store.suspend()
+        XCTAssertTrue(persisted)
+        let cachedInstances = try await cache.get([InstanceDescriptor].self, key: "instances")
+        XCTAssertEqual(cachedInstances?.first?.cliUpstreams.first?.models, ["existing-model"])
+    }
+
+    @MainActor
+    func testCatalogReadDiscardsLateResponseAfterInstanceRevisionChanges() async throws {
+        let cache = try SQLiteStore.inMemory()
+        let catalogGate = TranscriptCacheReadGate()
+        let transport = CLISparseCatalogTransport(catalogReadGate: catalogGate)
+        let store = WorkspaceStore(transport: transport, cache: cache)
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: store.machine.id, kind: .codex, name: "Codex")
+        await store.refreshRuntime(runtime)
+        let instance = try XCTUnwrap(store.instances.first)
+        let oldRead = Task {
+            await store.cliUpstreamAction(runtime: runtime, instance: instance, action: "listCLIUpstreams")
+        }
+        for _ in 0..<100 {
+            if await catalogGate.paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let oldReadPaused = await catalogGate.paused
+        XCTAssertTrue(oldReadPaused, "The old catalog response must remain in flight during the refresh")
+        await transport.setRevision(2)
+        await store.refreshRuntime(runtime)
+        await catalogGate.release()
+        let oldResult = await oldRead.value
+        XCTAssertFalse(oldResult.succeeded)
+        XCTAssertNil(store.instances.first?.config["upstreamCatalog"])
+
+        let newResult = await store.cliUpstreamAction(runtime: runtime, instance: instance, action: "listCLIUpstreams")
+        XCTAssertTrue(newResult.succeeded)
+        XCTAssertEqual(store.instances.first?.cliUpstreams.first?.models, ["updated-model"])
+        await store.suspend()
+    }
+
+    @MainActor
     func testSparseRefreshTreatsEmptyCatalogAsAuthoritative() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = CLISparseCatalogTransport()
@@ -3041,7 +3106,9 @@ private actor CLIReconnectRejectionTransport: Transport {
 private actor CLISparseCatalogTransport: Transport {
     private var revision = 1
     private var emptyCatalog = false
+    private let catalogReadGate: TranscriptCacheReadGate?
     private(set) var actions: [String] = []
+    init(catalogReadGate: TranscriptCacheReadGate? = nil) { self.catalogReadGate = catalogReadGate }
     func setRevision(_ value: Int) { revision = value }
     func useEmptyCatalog() { emptyCatalog = true }
     var isConnected: Bool { true }
@@ -3061,6 +3128,7 @@ private actor CLISparseCatalogTransport: Transport {
             result = .array([.object(["id": .string("existing-station"), "label": .string("Existing"),
                 "host": .string("example.invalid"), "models": .array([.string(revision == 1 ? "existing-model" : "updated-model")]),
                 "credentialAvailable": .bool(true), "health": .string("unknown")])])
+            await catalogReadGate?.pause()
         } else { throw TransportError.remote("UNEXPECTED_ACTION", command.action) }
         return CommandResponseEnvelope(ok: true, result: result, error: nil, idempotentReplay: nil)
     }

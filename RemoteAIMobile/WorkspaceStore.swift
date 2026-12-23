@@ -4162,6 +4162,7 @@ final class WorkspaceStore: ObservableObject {
         // Always clear connection-derived cache before reconnecting so an older cached
         // MachineMetadata cannot overwrite the just-paired machine during start().
         resetDesktopNetworkState()
+        _ = await waitForPendingMetadataPersistence()
         try await cache.clearAll()
         visibleSessionLastRemoteHistoryRoles.removeAll()
         runtimes.removeAll()
@@ -4852,6 +4853,9 @@ final class WorkspaceStore: ObservableObject {
             return CLIUpstreamActionOutcome(result: nil, errorMessage: message, deliveryUnknown: false)
         }
         let isRead = action == "listCLIUpstreams"
+        let outdatedCatalog = CLIUpstreamActionOutcome(result: nil,
+            errorMessage: "电脑的模型配置状态已变化，请重新读取。", deliveryUnknown: false)
+        if isRead, Task.isCancelled || pairingInProgress || isSuspended { return outdatedCatalog }
         let requiresOperationId = ["saveCLIUpstream", "deleteCLIUpstream"].contains(action)
         guard !requiresOperationId || operationId != nil else {
             let message = "操作标识缺失，未发送请求。"
@@ -4867,6 +4871,7 @@ final class WorkspaceStore: ObservableObject {
         let generation = lifecycleGeneration
         let activeTransport = transport
         let machineId = machine.id
+        let catalogRevision = instances.first(where: { $0.id == instance.id })?.config["upstreamCatalogRevision"]
         // Only the stable, random operation identifier is stored as a pending
         // key. The station URL and credential remain in the encrypted request.
         let operationKey = operationId.map {
@@ -4890,9 +4895,15 @@ final class WorkspaceStore: ObservableObject {
                 commandId: commandId
             ))
             guard generation == lifecycleGeneration, activeTransport === transport else {
+                if isRead { return outdatedCatalog }
                 let message = "连接状态已变化，操作结果未知。请使用相同内容重试。"
                 errors[errorKey] = message
                 return CLIUpstreamActionOutcome(result: nil, errorMessage: message, deliveryUnknown: true)
+            }
+            if isRead {
+                guard !Task.isCancelled, !pairingInProgress, !isSuspended, machine.state == .online,
+                      let current = instances.first(where: { $0.id == instance.id && $0.runtimeId == runtime.id }),
+                      current.config["upstreamCatalogRevision"] == catalogRevision else { return outdatedCatalog }
             }
             guard response.ok else {
                 throw TransportError.remote(response.error?.code ?? "CLI_ERROR", response.error?.message ?? "Command failed")
@@ -4901,28 +4912,29 @@ final class WorkspaceStore: ObservableObject {
                 await finishPendingOperation(key: operationKey, machineId: machineId, expectedCommandId: commandId)
             }
             errors[errorKey] = nil
-            if let upstreamsValue = response.result?.objectValue?["upstreams"],
-               let idx = instances.firstIndex(where: { $0.id == instance.id }) {
+            let upstreamsValue = response.result?.objectValue?["upstreams"]
+                ?? (isRead && (try? response.result?.decode([CLIUpstream].self)) != nil ? response.result : nil)
+            if let upstreamsValue, let idx = instances.firstIndex(where: { $0.id == instance.id }) {
                 var updated = instances[idx]
                 updated.config["upstreamCatalog"] = upstreamsValue
                 instances[idx] = updated
-                await persistMetadata()
-            } else if isRead, let upstreamsValue = response.result,
-                      (try? upstreamsValue.decode([CLIUpstream].self)) != nil,
-                      let idx = instances.firstIndex(where: { $0.id == instance.id }) {
-                var updated = instances[idx]
-                updated.config["upstreamCatalog"] = upstreamsValue
-                instances[idx] = updated
-                await persistMetadata()
+                if isRead {
+                    // The Windows response is ready to use. Drain this local
+                    // cache write through the existing queue on suspension.
+                    _ = scheduleMetadataPersistence()
+                } else {
+                    await persistMetadata()
+                }
             }
             upstreamCatalogRevision &+= 1
-            // listCLIUpstreams already returns and persists its authoritative
-            // catalog above. Re-listing every instance adds another relay round
-            // trip to each picker read; reserve runtime refreshes for mutations,
-            // where related instance metadata may have changed.
+            // A read already receives the authoritative catalog. Refresh the
+            // runtime only after mutations that may change related metadata.
             if !isRead { await refreshRuntime(runtime) }
             return CLIUpstreamActionOutcome(result: response.result, errorMessage: nil, deliveryUnknown: false)
         } catch {
+            if isRead, Task.isCancelled || generation != lifecycleGeneration || pairingInProgress || isSuspended {
+                return outdatedCatalog
+            }
             guard generation == lifecycleGeneration else {
                 let message = "连接状态已变化，操作结果未知。请使用相同内容重试。"
                 errors[errorKey] = message
