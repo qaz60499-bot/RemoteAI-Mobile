@@ -404,17 +404,18 @@ final class RemoteAIMobileUITests: XCTestCase {
         send.tap()
 
         let replyText = "Remote AI mock streaming response."
-        let sentMessages = app.staticTexts.matching(NSPredicate(format: "label == %@", message))
-        let replies = app.staticTexts.matching(NSPredicate(format: "label == %@", replyText))
+        let sentMessages = app.staticTexts.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "CLIMessageRow.user", message
+        ))
+        let replies = app.staticTexts.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "CLIMessageRow.assistant", replyText
+        ))
         let reply = replies.firstMatch
-        // Do not poll the composer value or enumerate transcript counts while
-        // SwiftUI is publishing the first reply. Those synchronous AX
-        // snapshots can pin the app's main run loop for 30 seconds. The
-        // submitted row and completed reply below prove that the send was
-        // accepted; uniqueness is checked after the stream has settled.
-        XCTAssertTrue(sentMessages.firstMatch.waitForExistence(timeout: 10), "The first message must appear after sending")
-        XCTAssertTrue(reply.waitForExistence(timeout: 30), "The first message must receive the mock conversation response")
-        XCTAssertEqual(sentMessages.count, 1)
+        // Wait for the completed reply within the original combined deadline.
+        // The user echo can reach the store before the transcript is laid out;
+        // polling it separately adds snapshots while the stream is starting.
+        XCTAssertTrue(reply.waitForExistence(timeout: 40), "The first message must receive the mock conversation response")
+        XCTAssertEqual(sentMessages.count, 1, "The first message must appear exactly once after sending")
         XCTAssertEqual(replies.count, 1)
         app.navigationBars.buttons["完成"].tap()
 

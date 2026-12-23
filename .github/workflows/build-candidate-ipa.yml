@@ -14,6 +14,10 @@ on:
         description: Reuse verified unchanged-source successes from run 46887523663; rerun its single failing test
         type: string
         default: ""
+      compile_only:
+        description: Run the selected gate and compile the device app without signing or exporting an IPA
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -97,7 +101,12 @@ jobs:
           set -euo pipefail
           mkdir -p build
           {
-            echo "candidate_build=true"
+            if [[ '${{ inputs.compile_only }}' == 'true' ]]; then
+              echo 'candidate_build=false'
+              echo 'device_build_output=unsigned_compile_check'
+            else
+              echo 'candidate_build=true'
+            fi
             echo "repository=$GITHUB_REPOSITORY"
             echo "commit=$GITHUB_SHA"
             echo "ref=$GITHUB_REF"
@@ -336,7 +345,7 @@ jobs:
           python3 scripts/sample_streaming_performance.py --udid '${{ steps.simulator.outputs.udid }}' | tee build/stream-performance.log
 
       - name: Build unsigned iphoneos arm64 app
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
+        if: inputs.compile_only == true || (inputs.gate != 'streaming' && inputs.gate != 'cli-focused')
         shell: bash
         run: |
           set -euo pipefail
@@ -354,7 +363,7 @@ jobs:
             CODE_SIGN_IDENTITY=""
 
       - name: Verify device app and ad-hoc sign
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
+        if: inputs.compile_only != true && inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
         id: package
         shell: bash
         run: |
@@ -379,7 +388,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Package and audit Candidate IPA
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
+        if: inputs.compile_only != true && inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
         id: ipa
         shell: bash
         run: |
@@ -398,7 +407,7 @@ jobs:
           echo "name=$IPA_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Reproducible packaging check
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
+        if: inputs.compile_only != true && inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
         shell: bash
         run: |
           set -euo pipefail
@@ -409,7 +418,7 @@ jobs:
           rm -f "$REPRO"
 
       - name: Candidate IPA verifier negative tests
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
+        if: inputs.compile_only != true && inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
         shell: bash
         run: |
           set -euo pipefail
@@ -428,7 +437,7 @@ jobs:
           rm -f "$CORRUPT" "$RENAMED_ENC"
 
       - name: Upload Candidate IPA artifact
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
+        if: inputs.compile_only != true && inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
         id: upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -446,7 +455,7 @@ jobs:
           retention-days: 7
 
       - name: Summary
-        if: inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
+        if: inputs.compile_only != true && inputs.gate != 'streaming' && inputs.gate != 'cli-focused'
         shell: bash
         run: |
           {
@@ -474,6 +483,17 @@ jobs:
             echo '- Bundle ID: `com.remoteai.mobile`'
             echo '- IPA: `${{ steps.ipa.outputs.name }}`'
             echo '- Artifact ID: `${{ steps.upload.outputs.artifact-id }}`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarize validation and device compilation
+        if: inputs.compile_only == true
+        shell: bash
+        run: |
+          {
+            echo '## RemoteAI validation and device compilation'
+            echo '- Validation gate: `${{ inputs.gate }}`'
+            echo '- Release device build: arm64, unsigned'
+            echo '- No IPA exported'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Preserve UI evidence
