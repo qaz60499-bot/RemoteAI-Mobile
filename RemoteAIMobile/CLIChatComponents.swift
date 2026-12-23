@@ -30,6 +30,18 @@ final class CLIComposerDraft: ObservableObject {
         return CLIComposerAttempt(id: UUID(), text: text, attachments: attachments)
     }
 
+    @MainActor
+    func prepareAttempt(committing editor: CLIComposerInput.Editor?, retryingUpload: Bool,
+                        canSubmit: () -> Bool) -> CLIComposerAttempt? {
+        guard canSubmit() else { return nil }
+        if let editor {
+            guard let committed = editor.committedText(fallingBackTo: text) else { return nil }
+            if text != committed { text = committed }
+            guard canSubmit() else { return nil }
+        }
+        return nextAttempt(retryingUpload: retryingUpload)
+    }
+
     @discardableResult
     func finish(accepted: Bool, state: CommandState?) -> Bool {
         if accepted { return settle(.completed) }
@@ -74,6 +86,7 @@ struct CLIConversationComposer: View {
     @StateObject private var speech = SpeechInputController()
     @State private var speechPrefix = ""
     @State private var visible = false
+    @State private var inputEditor = CLIComposerInput.Editor()
 
     private var pendingState: CommandState? { draft.pendingSend.flatMap { store.commandStates[$0.id] } }
     private var waitingForSend: Bool { sending || store.dispatchedCLISends[session.id] != nil }
@@ -161,7 +174,7 @@ struct CLIConversationComposer: View {
                 .disabled(sending || stopping)
                 CLIComposerInput(text: $draft.text,
                                  enabled: !(sending || stopping || speech.isRecording || speech.isStarting),
-                                 submit: submitInstruction).frame(height: 64)
+                                 editor: inputEditor, submit: { submitInstruction() }).frame(height: 64)
                     .overlay(alignment: .topLeading) {
                         if draft.text.isEmpty {
                             Text("发送到当前会话").foregroundColor(.secondary)
@@ -169,7 +182,7 @@ struct CLIConversationComposer: View {
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }
                     }
-                Button(submitLabel, action: submitInstruction)
+                Button(submitLabel) { submitInstruction(committing: inputEditor) }
                     .frame(minWidth: 48, minHeight: 44).disabled(!canSubmit)
                     .accessibilityIdentifier("CLISendInstruction")
                     .opacity(waitingForSend ? 0 : 1)
@@ -216,9 +229,10 @@ struct CLIConversationComposer: View {
             }
         }
     }
-    private func submitInstruction() {
-        guard canSubmit else { return }
-        let attempt = draft.nextAttempt(retryingUpload: interruptedUpload)
+    private func submitInstruction(committing editor: CLIComposerInput.Editor? = nil) {
+        guard let attempt = draft.prepareAttempt(committing: unknownReceipt ? nil : editor,
+                                                 retryingUpload: interruptedUpload,
+                                                 canSubmit: { canSubmit }) else { return }
         draft.pendingSend = attempt
         sending = true
         Task { @MainActor in

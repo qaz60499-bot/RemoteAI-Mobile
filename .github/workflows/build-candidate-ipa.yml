@@ -89,6 +89,7 @@ jobs:
           echo "$ROOT/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Generate Xcode project
+        id: xcode_project
         shell: bash
         run: |
           set -euo pipefail
@@ -255,13 +256,16 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCreateSelectionPreferenceRestoresKnownRouteWithoutGuessing \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testManagedCLICreateForwardsResolvedSelectionAndRemembersOnlyAfterSuccess \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testManagedCLISendReturnsBeforeSlowHistoryRecoveryAndStillReconcilesEcho \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testButtonSendCommitsEditingBeforeCapturingAttempt \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testKeyboardSendReadsLastCharacterBeforeSubmitting \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLIComposerChecksOriginalAttemptAndProtectsNewInput \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testProjectPathValidationAcceptsWindowsAbsolutePathsAndRejectsRelativePaths \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testDesktopCreationRejectsOtherRuntimeAndMismatchedStation \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendDrainsInFlightSessionDeletionBeforeMetadataSnapshot \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendReportsMetadataPersistenceFailure \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLISendRecordPersistenceFailureKeepsConfirmedDeliveryAndSurfacesWarning \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 9 tests?, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 12 tests, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'
@@ -345,7 +349,10 @@ jobs:
           python3 scripts/sample_streaming_performance.py --udid '${{ steps.simulator.outputs.udid }}' | tee build/stream-performance.log
 
       - name: Build unsigned iphoneos arm64 app
-        if: inputs.compile_only == true || (inputs.gate != 'streaming' && inputs.gate != 'cli-focused')
+        id: device_compile
+        if: >-
+          (!cancelled() && inputs.compile_only == true && steps.xcode_project.outcome == 'success') ||
+          (success() && inputs.compile_only != true && inputs.gate != 'streaming' && inputs.gate != 'cli-focused')
         shell: bash
         run: |
           set -euo pipefail
@@ -486,13 +493,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Summarize validation and device compilation
-        if: inputs.compile_only == true
+        if: >-
+          !cancelled() && inputs.compile_only == true &&
+          (steps.device_compile.outcome == 'success' || steps.device_compile.outcome == 'failure')
         shell: bash
         run: |
           {
             echo '## RemoteAI validation and device compilation'
             echo '- Validation gate: `${{ inputs.gate }}`'
-            echo '- Release device build: arm64, unsigned'
+            echo '- Release device build (arm64, unsigned): `${{ steps.device_compile.outcome }}`'
             echo '- No IPA exported'
           } >> "$GITHUB_STEP_SUMMARY"
 

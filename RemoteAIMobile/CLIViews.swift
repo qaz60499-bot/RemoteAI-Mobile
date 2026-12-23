@@ -1905,7 +1905,22 @@ enum CLIComposerPolicy {
 struct CLIComposerInput: UIViewRepresentable {
     @Binding var text: String
     var enabled: Bool = true
+    var editor: Editor? = nil
     let submit: () -> Void
+
+    final class Editor {
+        weak var textView: UITextView?
+
+        @MainActor
+        func committedText(fallingBackTo draft: String) -> String? {
+            guard let textView, textView.window != nil, textView.isFirstResponder else { return draft }
+            // UIKit can deliver pending edits while ending the editing session.
+            textView.unmarkText()
+            if textView.isFirstResponder { textView.resignFirstResponder() }
+            guard !textView.isFirstResponder else { return nil }
+            return textView.text
+        }
+    }
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -1920,6 +1935,7 @@ struct CLIComposerInput: UIViewRepresentable {
         view.accessibilityLabel = "发送到当前会话"
         view.accessibilityIdentifier = "CLIMessageComposer"
         context.coordinator.textView = view
+        editor?.textView = view
         let toolbar = UIToolbar()
         let dismiss = UIBarButtonItem(title: "收起键盘", style: .done,
                                       target: context.coordinator, action: #selector(Coordinator.dismissKeyboard))
@@ -1964,6 +1980,12 @@ struct CLIComposerInput: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(input: self) }
+
+    static func dismantleUIView(_ view: UITextView, coordinator: Coordinator) {
+        if coordinator.input.editor?.textView === view {
+            coordinator.input.editor?.textView = nil
+        }
+    }
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var input: CLIComposerInput

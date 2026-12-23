@@ -569,6 +569,57 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertEqual(submissions, ["首条消息"])
     }
 
+    @MainActor
+    func testButtonSendCommitsEditingBeforeCapturingAttempt() throws {
+        final class FinishingEditor: UITextView {
+            var finalText = ""
+
+            override func resignFirstResponder() -> Bool {
+                let wasEditing = isFirstResponder
+                guard super.resignFirstResponder() else { return false }
+                if wasEditing { text = finalText }
+                return true
+            }
+        }
+
+        let controller = UIViewController()
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let view = FinishingEditor()
+        controller.view.addSubview(view)
+        let editor = CLIComposerInput.Editor()
+        editor.textView = view
+        let draft = CLIComposerDraft()
+        @MainActor
+        func prepareAttempt() -> CLIComposerAttempt? {
+            draft.prepareAttempt(committing: editor, retryingUpload: false) {
+                CLIComposerPolicy.canSubmit(draft.text, online: true, busy: false)
+            }
+        }
+
+        draft.text = "firstse"
+        view.text = draft.text
+        view.finalText = "firstsendcloudcode"
+        XCTAssertTrue(view.becomeFirstResponder())
+
+        let attempt = try XCTUnwrap(prepareAttempt())
+        XCTAssertEqual(attempt.text, "firstsendcloudcode")
+        XCTAssertFalse(view.isFirstResponder)
+        draft.pendingSend = attempt
+        XCTAssertTrue(draft.finish(accepted: true, state: .completed))
+        XCTAssertEqual(draft.text, "")
+
+        draft.text = "new draft after editing"
+        XCTAssertEqual(prepareAttempt()?.text, "new draft after editing")
+
+        XCTAssertTrue(view.becomeFirstResponder())
+        view.finalText = " "
+        XCTAssertNil(prepareAttempt(), "An edit that finishes with only whitespace must not send")
+        XCTAssertEqual(draft.text, " ")
+    }
+
     func testCLIComposerChecksOriginalAttemptAndProtectsNewInput() {
         let first = PendingAttachment(name: "first.txt", contentType: "text/plain", data: Data([1]))
         let second = PendingAttachment(name: "second.txt", contentType: "text/plain", data: Data([2]))
