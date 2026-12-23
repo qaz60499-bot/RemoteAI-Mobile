@@ -401,9 +401,9 @@ final class RemoteAIMobileUITests: XCTestCase {
             XCTAssertTrue(key.isHittable, "Keyboard key \(character) must be hittable")
             key.tap()
         }
-        expectation(for: NSPredicate { _, _ in composer.value as? String == message }, evaluatedWith: nil)
-        waitForExpectations(timeout: 30)
-        XCTAssertEqual(composer.value as? String, message)
+        // Each keyboard tap waits for the app to become idle. Verify the exact
+        // draft through its submitted transcript row instead of repeatedly
+        // snapshotting the composer while SwiftUI is publishing the last key.
         let send = app.buttons["CLISendInstruction"]
         XCTAssertTrue(send.waitForExistence(timeout: 5))
         XCTAssertTrue(send.isEnabled)
