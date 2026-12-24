@@ -2817,14 +2817,73 @@ final class CLIMobileTests: XCTestCase {
         await store.refreshRuntime(runtime)
         let instance = try XCTUnwrap(store.instances.first { $0.id == "codex.6" })
         await store.refreshSessions(runtime: runtime, instance: instance)
-        await store.loadSession("codex6-a")
+        await mock.pauseNextRecentHistoryForTesting()
+        let initialLoad = Task { await store.loadCLIConversation("codex6-a") }
+        await mock.waitForRecentHistoryPauseForTesting()
+        XCTAssertEqual(store.messagesBySession["codex6-a"]?.map(\.id), [rows[0].messageId, rows[17].messageId])
+
+        let beforeInitialRead = await mock.actionAttemptCount("loadMessagesBefore")
+        await store.loadOlder("codex6-a")
+        let duringInitialRead = await mock.actionAttemptCount("loadMessagesBefore")
+        XCTAssertEqual(duringInitialRead, beforeInitialRead, "A sparse local row must not anchor a remote page")
+        await mock.releaseRecentHistoryForTesting()
+        await initialLoad.value
+
         for _ in 0..<3 { await store.loadOlder("codex6-a") }
         let actual = store.messagesBySession["codex6-a", default: []]
         XCTAssertEqual(actual.map(\.id), rows.map(\.messageId))
         XCTAssertEqual(Set(actual.map(\.id)).count, 135)
         XCTAssertEqual(store.hasMoreBySession["codex6-a"], false)
-        await store.loadSession("codex6-a")
+        await store.loadCLIConversation("codex6-a")
         XCTAssertEqual(store.messagesBySession["codex6-a"]?.count, 135)
+        XCTAssertEqual(store.hasMoreBySession["codex6-a"], false, "Reopening the same tail must preserve the end of older history")
+        let readsBeforeExhaustedLoad = await mock.actionAttemptCount("loadMessagesBefore")
+        await store.loadOlder("codex6-a")
+        let readsAfterExhaustedLoad = await mock.actionAttemptCount("loadMessagesBefore")
+        XCTAssertEqual(readsAfterExhaustedLoad, readsBeforeExhaustedLoad)
+        await store.suspend()
+    }
+
+    @MainActor
+    func testCLIRecentRereadKeepsAdvancedOlderHistoryCursor() async throws {
+        let (_, store, rows) = try await makeCLIHistoryPagingFixture(messageCount: 135)
+        let sessionId = "codex6-a"
+        await store.loadOlder(sessionId)
+        XCTAssertEqual(store.messagesBySession[sessionId]?.map(\.id), rows.dropFirst(45).map(\.messageId))
+
+        await store.loadCLIConversation(sessionId)
+        await store.loadOlder(sessionId)
+
+        XCTAssertEqual(store.messagesBySession[sessionId]?.map(\.id), rows.dropFirst(5).map(\.messageId),
+                       "The next page must reach beyond the older page already loaded before reopening")
+        await store.suspend()
+    }
+
+    @MainActor
+    func testDisjointCLIRecentHistoryDoesNotLoseGapToInFlightOlderPage() async throws {
+        let (mock, store, rows) = try await makeCLIHistoryPagingFixture(messageCount: 135)
+        let sessionId = "codex6-a"
+        await store.loadOlder(sessionId)
+        await mock.pauseNextOlderHistoryForTesting()
+        let oldPage = Task { await store.loadOlder(sessionId) }
+        await mock.waitForOlderHistoryPauseForTesting()
+
+        // These messages accumulate on Windows without any live event or delta filling the gap.
+        let appended = (rows.count..<(rows.count + 80)).map { cliHistoryPagingRow($0, at: rows[0].createdAt) }
+        for row in appended { await mock.appendHistoryMessage(row) }
+        await store.loadCLIConversation(sessionId)
+        let reopenedIDs = Set(store.messagesBySession[sessionId, default: []].map(\.id))
+        XCTAssertEqual(store.messagesBySession[sessionId]?.last?.id, appended.last?.messageId)
+        XCTAssertFalse(reopenedIDs.contains(appended[0].messageId), "The new recent page must be disjoint for this fixture")
+
+        await mock.releaseOlderHistoryForTesting()
+        await oldPage.value
+        await store.loadOlder(sessionId)
+
+        let actualIDs = Set(store.messagesBySession[sessionId, default: []].map(\.id))
+        XCTAssertTrue(appended.allSatisfy { actualIDs.contains($0.messageId) },
+                      "The next page must fill the gap beneath the new tail, even after the old page returns")
+        XCTAssertTrue(rows.dropFirst(45).allSatisfy { actualIDs.contains($0.messageId) })
         await store.suspend()
     }
 
@@ -2891,11 +2950,7 @@ final class CLIMobileTests: XCTestCase {
         let mock = MockTransport(historyCount: 0)
         let cache = try SQLiteStore.inMemory()
         let at = Date(timeIntervalSince1970: 1_790_000_000)
-        let rows = (0..<messageCount).map { index in
-            ServerMessage(messageId: String(format: "cli-msg-%04d", index), sessionId: "codex6-a",
-                          role: index.isMultiple(of: 2) ? "user" : "assistant", content: "row \(index)",
-                          externalId: nil, createdAt: at)
-        }
+        let rows = (0..<messageCount).map { cliHistoryPagingRow($0, at: at) }
         for row in rows { await mock.appendHistoryMessage(row) }
         let store = WorkspaceStore(transport: mock, cache: cache)
         await store.start()
@@ -2905,6 +2960,12 @@ final class CLIMobileTests: XCTestCase {
         await store.refreshSessions(runtime: runtime, instance: instance)
         await store.loadSession("codex6-a")
         return (mock, store, rows)
+    }
+
+    private func cliHistoryPagingRow(_ index: Int, at: Date) -> ServerMessage {
+        ServerMessage(messageId: String(format: "cli-msg-%04d", index), sessionId: "codex6-a",
+                      role: index.isMultiple(of: 2) ? "user" : "assistant", content: "row \(index)",
+                      externalId: nil, createdAt: at)
     }
 
     func testHistoricalCLIToolKeepsCanonicalIdentityTimeAndDetails() {

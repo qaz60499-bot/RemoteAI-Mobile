@@ -249,6 +249,8 @@ final class RemoteAIMobileUITests: XCTestCase {
         tapDraftKeys(suffix, on: keyboard)
         XCTAssertTrue(app.buttons["CLISendInstruction"].isEnabled)
         dismissKeyboard.tap()
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: keyboard)
+        waitForExpectations(timeout: 5)
         let conversationMenu = app.navigationBars.buttons["会话"]
         XCTAssertTrue(conversationMenu.waitForExistence(timeout: 5))
         XCTAssertTrue(app.navigationBars.firstMatch.frame.contains(conversationMenu.frame))
@@ -260,16 +262,32 @@ final class RemoteAIMobileUITests: XCTestCase {
         conversationMenu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let conversationDetails = app.buttons["CLIConversationDetails"]
         XCTAssertTrue(conversationDetails.waitForExistence(timeout: 5))
-        XCTAssertTrue(conversationDetails.isHittable)
-        conversationDetails.tap()
-        XCTAssertTrue(app.navigationBars["会话详情"].waitForExistence(timeout: 5))
+        // SwiftUI's menu items can also lack a hit point. Use the exposed item's
+        // visible bounds, then require the sheet for this session to appear.
+        let detailsFrame = conversationDetails.frame
+        let appFrame = app.frame
+        let detailsCenter = CGPoint(x: detailsFrame.midX, y: detailsFrame.midY)
+        XCTAssertFalse(detailsFrame.isEmpty || detailsFrame.isInfinite)
+        XCTAssertTrue(detailsCenter.x.isFinite && detailsCenter.y.isFinite)
+        XCTAssertTrue(appFrame.contains(detailsFrame), "Conversation Details must be on screen: \(detailsFrame)")
+        app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: detailsCenter.x - appFrame.minX, dy: detailsCenter.y - appFrame.minY))
+            .tap()
+        let detailsBar = app.navigationBars["会话详情"]
+        XCTAssertTrue(detailsBar.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["D:\\CLI-Test"].waitForExistence(timeout: 5))
         app.buttons["完成"].tap()
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: detailsBar)
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(app.navigationBars["CloudCode 当前任务"].waitForExistence(timeout: 5))
+        XCTAssertEqual(composer.value as? String, draft + suffix)
         XCTAssertTrue(fullText.isHittable)
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "CLI long history after dismissing keyboard and navigation"
         screenshot.lifetime = .keepAlways
         add(screenshot)
         app.navigationBars.buttons["窗口会话"].tap()
+        XCTAssertTrue(session.waitForExistence(timeout: 5))
         app.navigationBars.buttons["Remote AI"].tap()
         XCTAssertTrue(row.waitForExistence(timeout: 5))
     }

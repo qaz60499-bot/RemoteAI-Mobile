@@ -2148,15 +2148,18 @@ struct CLIComposerInput: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.input = self
-        let wasEditable = view.isEditable
-        let wasInteractive = view.isUserInteractionEnabled
-        view.isEditable = enabled
-        view.isUserInteractionEnabled = enabled
+        let editableChanged = view.isEditable != enabled
+        let interactionChanged = view.isUserInteractionEnabled != enabled
+        if editableChanged { view.isEditable = enabled }
+        if interactionChanged { view.isUserInteractionEnabled = enabled }
+        let currentTraits = view.accessibilityTraits
+        var nextTraits = currentTraits
         if enabled {
-            view.accessibilityTraits.remove(.notEnabled)
+            nextTraits.remove(.notEnabled)
         } else {
-            view.accessibilityTraits.insert(.notEnabled)
+            nextTraits.insert(.notEnabled)
         }
+        if nextTraits != currentTraits { view.accessibilityTraits = nextTraits }
         context.coordinator.trace("update", view)
         var synchronizedText = false
         if view.text != text {
@@ -2167,9 +2170,9 @@ struct CLIComposerInput: UIViewRepresentable {
                 }
             }
         }
-        let accessibilityValueChanged = (view.accessibilityValue as? String) != view.text
-        view.accessibilityValue = view.text
-        let accessibilityStateChanged = wasEditable != enabled || wasInteractive != enabled
+        let accessibilityValueChanged = view.accessibilityValue != view.text
+        if accessibilityValueChanged { view.accessibilityValue = view.text }
+        let accessibilityStateChanged = editableChanged || interactionChanged
         if synchronizedText || accessibilityValueChanged || accessibilityStateChanged {
             context.coordinator.refreshAccessibility(view, stateChanged: accessibilityStateChanged)
         }
@@ -2203,20 +2206,22 @@ struct CLIComposerInput: UIViewRepresentable {
             guard let textView else { return }
             // Commit an IME composition without submitting or discarding the draft.
             textView.unmarkText()
-            input.text = textView.text
+            if input.text != textView.text { input.text = textView.text }
             textView.resignFirstResponder()
         }
 
         func textViewDidChange(_ textView: UITextView) {
             trace("changed", textView)
-            guard !isSynchronizingBinding else { return }
+            guard !isSynchronizingBinding, input.text != textView.text else { return }
             input.text = textView.text
         }
 
         func refreshAccessibility(_ textView: UITextView, stateChanged: Bool) {
             DispatchQueue.main.async { [weak textView] in
                 guard let textView else { return }
-                textView.accessibilityValue = textView.text
+                if textView.accessibilityValue != textView.text {
+                    textView.accessibilityValue = textView.text
+                }
                 if stateChanged {
                     self.trace("layoutChanged", textView)
                     UIAccessibility.post(notification: .layoutChanged, argument: textView)
