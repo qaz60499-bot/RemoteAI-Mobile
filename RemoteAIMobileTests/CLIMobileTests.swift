@@ -3796,7 +3796,14 @@ private actor SourceOrderedCLIHistoryTransport: Transport {
     func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
         guard command.sessionId == rows.first?.sessionId,
               ["loadRecentMessages", "loadMessagesBefore"].contains(command.action)
-        else { return try await base.execute(command) }
+        else {
+            // MockTransport validates its fixed fixture identity. The store keeps
+            // its unique pairing identity; only fixture metadata requests are mapped.
+            let fixtureCommand = RemoteCommand(protocolVersion: command.protocolVersion, commandId: command.commandId,
+                machineId: "my-pc", runtimeId: command.runtimeId, instanceId: command.instanceId,
+                sessionId: command.sessionId, action: command.action, payload: command.payload, createdAt: command.createdAt)
+            return try await base.execute(fixtureCommand)
+        }
         let limit = Int(command.payload["limit"]?.intValue ?? 40)
         let eligible: ArraySlice<ServerMessage>
         if command.action == "loadMessagesBefore" {
