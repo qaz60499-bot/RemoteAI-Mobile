@@ -504,6 +504,20 @@ actor MockTransport: Transport {
             }
             if let limit = command.payload["limit"]?.intValue { rows = Array(rows.prefix(Int(limit))) }
             response = try success(rows)
+#if DEBUG
+        case "deleteSession":
+            guard command.runtimeId == "runtime.codex", let id = command.sessionId,
+                  sessions.contains(where: { $0.sessionId == id && $0.instanceId == command.instanceId }) else {
+                response = CommandResponseEnvelope(ok: false, result: nil,
+                    error: RemoteErrorPayload(code: "INVALID_COMMAND", message: "No matching mock session",
+                        retryable: false, details: nil), idempotentReplay: nil)
+                break
+            }
+            // Acknowledge before the deletion event. In-flight history is still
+            // allowed to return its original rows.
+            sessions.removeAll { $0.sessionId == id && $0.instanceId == command.instanceId }
+            response = success(["ok": .bool(true)])
+#endif
         case "listOpenWebTabs":
             let conversations = webProjectConversations["g-p-remoteai"] ?? []
             let chat = conversations.first

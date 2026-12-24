@@ -396,6 +396,7 @@ struct RuntimeView: View {
                     }
                     .padding(.vertical, 5)
                 }
+                .accessibilityIdentifier("runtime-instance-\(instance.id)")
             }
         }
         .remoteAITopBreathingRoom()
@@ -730,9 +731,15 @@ struct InstanceView: View {
                 }
             } else if runtime.kind == .codex {
                 Section {
-                    Button { newSession = true } label: { Label("新建 CLI Chat", systemImage: "plus.circle.fill") }
-                    Text("使用已有 Codex CLI 通道；首条消息发送后才建立真实 Thread，不等同于 Desktop 原生新建。")
-                        .font(.caption).foregroundColor(.secondary)
+                    Button { newSession = true } label: {
+                        Label(instance.isManagedCLI ? "新建 CLI 会话" : "新建 CLI Chat", systemImage: "plus.circle.fill")
+                    }
+                    .accessibilityIdentifier("codex-instance-create")
+                    .disabled(instance.isManagedCLI && store.machine.state != .online)
+                    if !instance.isManagedCLI {
+                        Text("使用已有 Codex CLI 通道；首条消息发送后才建立真实 Thread，不等同于 Desktop 原生新建。")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
                     TextField("搜索 Projects / Chats", text: $projectSearch)
                         .textInputAutocapitalization(.never).autocorrectionDisabled(true)
                 }
@@ -817,7 +824,13 @@ struct InstanceView: View {
                 }
             }
         )
-        .sheet(isPresented: $newSession) { NewSessionView(runtime: runtime, instance: instance).environmentObject(store) }
+        .sheet(isPresented: $newSession) {
+            if runtime.kind == .codex && instance.isManagedCLI {
+                CLICreateView().environmentObject(store)
+            } else {
+                NewSessionView(runtime: runtime, instance: instance).environmentObject(store)
+            }
+        }
         .alert(runtime.kind == .codex ? "将此 Codex Chat 归档？" : "删除电脑和手机上的 Antigravity 对话？", isPresented: $showingDeleteConfirmation) {
             Button("取消", role: .cancel) { deleteCandidate = nil }
             Button(runtime.kind == .codex ? "归档对话" : "删除对话", role: .destructive) {
@@ -940,10 +953,14 @@ struct CodexDirectoryChatsView: View {
         List {
             Section {
                 Text(path).font(.caption).foregroundColor(.secondary)
-                Button { newSession = true } label: { Label("在此目录新建 CLI Chat", systemImage: "plus.circle.fill") }
-                    .disabled(store.machine.state != .online)
+                Button { newSession = true } label: {
+                    Label(instance.isManagedCLI ? "在此目录新建 CLI 会话" : "在此目录新建 CLI Chat", systemImage: "plus.circle.fill")
+                }
+                .disabled(store.machine.state != .online)
             } footer: {
-                Text("使用 Codex CLI 建立此工作目录的新 Thread（首条消息发送后持久化）；并非 Desktop 原生 owner-bound 新建。")
+                if !instance.isManagedCLI {
+                    Text("使用 Codex CLI 建立此工作目录的新 Thread（首条消息发送后持久化）；并非 Desktop 原生 owner-bound 新建。")
+                }
             }
             Section("Chats") {
                 ForEach(rows) { session in
@@ -964,7 +981,11 @@ struct CodexDirectoryChatsView: View {
         .navigationTitle("Chats").navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "搜索 Chat")
         .sheet(isPresented: $newSession) {
-            NewSessionView(runtime: runtime, instance: instance, codexProjectPath: path).environmentObject(store)
+            if instance.isManagedCLI {
+                CLICreateView(initialProjectPath: path).environmentObject(store)
+            } else {
+                NewSessionView(runtime: runtime, instance: instance, codexProjectPath: path).environmentObject(store)
+            }
         }
         .refreshable { await store.refreshSessions(runtime: runtime, instance: instance) }
         .alert("将此 Codex Chat 归档？", isPresented: $showArchive) {

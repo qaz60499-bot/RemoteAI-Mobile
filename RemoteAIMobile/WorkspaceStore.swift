@@ -2134,13 +2134,14 @@ final class WorkspaceStore: ObservableObject {
             let commandId = await pendingOperationCommandId(key: operationKey, machineId: activeMachineId)
             try await activeTransport.deleteSession(machineId: activeMachineId, runtimeId: runtime.id, instanceId: instance.id, sessionId: session.id, commandId: commandId)
             guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
-            await finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
             sessionRevisions[instance.id, default: 0] &+= 1
-            if instance.config["cliMobile"]?.boolValue == true { cliDirectoryTombstones[session.id] = Date() }
-            sessions.removeAll { $0.id == session.id }
-            messagesBySession.removeValue(forKey: session.id)
-            liveRunStatusBySession.removeValue(forKey: session.id)
+            if runtime.kind == .codex, cliDirectoryTombstones[session.id] == nil {
+                cliDirectoryTombstones[session.id] = Date()
+            }
+            removeDeletedSessionState(session.id)
             await persistMetadata()
+            await finishPendingOperation(key: operationKey, machineId: activeMachineId, expectedCommandId: commandId)
+            guard generation == lifecycleGeneration, transport === activeTransport, machine.id == activeMachineId, !isSuspended else { return false }
             errors["instance.\(instance.id)"] = nil
             return true
         } catch {
@@ -2150,6 +2151,16 @@ final class WorkspaceStore: ObservableObject {
             }
             return false
         }
+    }
+
+    private func removeDeletedSessionState(_ sessionId: String) {
+        cliHistoryPaging.removeValue(forKey: sessionId)
+        cliHistoryPagingRevisionBySession[sessionId, default: 0] &+= 1
+        sessions.removeAll { $0.id == sessionId }
+        sessionRouteHints.removeValue(forKey: sessionId)
+        messagesBySession.removeValue(forKey: sessionId)
+        hasMoreBySession.removeValue(forKey: sessionId)
+        liveRunStatusBySession.removeValue(forKey: sessionId)
     }
 
     func loadMoreCodexSessions(runtime: RuntimeDescriptor, instance: InstanceDescriptor) async {
@@ -2420,7 +2431,7 @@ final class WorkspaceStore: ObservableObject {
             // merged below with newer observations and durable deletion markers.
             let currentRows = sessions.filter { $0.instanceId == instance.id }
             let currentById = Dictionary(uniqueKeysWithValues: currentRows.map { ($0.id, $0) })
-            var remoteRows = remote.map { row in
+            var remoteRows = remote.filter { cliDirectoryTombstones[$0.id] == nil }.map { row in
                 var updated = row
                 if let incoming = row.cliMetadata,
                    let known = cliStatus[row.id],
@@ -2515,7 +2526,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func loadSession(_ sessionId: String, remoteRevision: Date? = nil, preferCache: Bool = true) async {
-        guard sessionLoads.insert(sessionId).inserted else { return }
+        guard cliDirectoryTombstones[sessionId] == nil, sessionLoads.insert(sessionId).inserted else { return }
         defer { sessionLoads.remove(sessionId) }
         let generation = lifecycleGeneration
         let historyRevision = cliHistoryPagingRevisionBySession[sessionId, default: 0]
@@ -4002,13 +4013,19 @@ final class WorkspaceStore: ObservableObject {
         upstreamId: String? = nil,
         cliPermissionMode: String? = nil,
         cliAccountSlot: Int? = nil,
-        cliAccountFingerprint: String? = nil
+        cliAccountFingerprint: String? = nil,
+        cliApproveOnPhone: Bool = false
     ) async -> SessionDescriptor? {
         guard creatingSessions.insert(instance.id).inserted else { return nil }
         defer { creatingSessions.remove(instance.id) }
         let createStartedAt = Date()
         if instance.isManagedCLI && instance.runtimeId != runtime.id {
             errors[instance.id] = "会话类型与所选终端不匹配，请重新选择。"
+            return nil
+        }
+        let cloudCodeCLI = runtime.kind == .cloudcode && runtime.id == "runtime.cloudcode" && instance.id == "cloudcode.remoteai"
+        if cliApproveOnPhone && (!cloudCodeCLI || !["read-only", "workspace-write"].contains(cliPermissionMode ?? "")) {
+            errors[instance.id] = "请为 Cloud Code 的手机审批选择项目权限。"
             return nil
         }
         let generation = lifecycleGeneration
@@ -4022,7 +4039,11 @@ final class WorkspaceStore: ObservableObject {
             payload["accountFingerprint"] = .string(cliAccountFingerprint)
         }
         if instance.isManagedCLI {
-            if !reasoningEffort.isEmpty { payload["reasoningEffort"] = .string(reasoningEffort) }
+            if cliApproveOnPhone {
+                payload["nativeDesktop"] = .bool(false)
+            } else if !reasoningEffort.isEmpty {
+                payload["reasoningEffort"] = .string(reasoningEffort)
+            }
             if let cliPermissionMode { payload["permissionMode"] = .string(cliPermissionMode) }
             if let codexProjectPath, !codexProjectPath.isEmpty { payload["projectPath"] = .string(codexProjectPath) }
         }
@@ -4052,33 +4073,42 @@ final class WorkspaceStore: ObservableObject {
         // an explicit account selection can still be retried after upgrade. For
         // unscoped CLI creates, upstream and permission mode also change the
         // actual request and therefore need their own intent key.
-        let accountSelectionIdentity: String
         let hasAccountSelection = cliAccountSlot != nil || cliAccountFingerprint != nil
-        if hasAccountSelection {
-            let fields = [
-                upstreamId ?? "",
-                cliAccountSlot.map { String($0) } ?? "",
-                cliAccountFingerprint ?? "",
-                cliPermissionMode ?? "",
-            ]
-            accountSelectionIdentity = ".selection." + fields.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
-        } else {
-            accountSelectionIdentity = ""
-        }
         let operationBaseKey = "createSession.\(runtime.id).\(instance.id).\(effectiveTitle).\(model).\(reasoningEffort).\(projectAlias ?? codexProjectPath ?? "")"
         let needsUnscopedCLIIntentKey = !hasAccountSelection
             && (instance.isManagedCLI || upstreamId != nil || cliPermissionMode != nil)
-        let operationKey: String
-        if hasAccountSelection {
-            operationKey = operationBaseKey + accountSelectionIdentity
-        } else if needsUnscopedCLIIntentKey {
-            let fields = [upstreamId ?? "", cliPermissionMode ?? ""]
-            let identity = fields.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
-            operationKey = operationBaseKey + ".selection-v2." + identity
-        } else {
-            operationKey = operationBaseKey
+        func selectionKey(for permission: String?) -> String {
+            if hasAccountSelection {
+                let fields = [upstreamId ?? "", cliAccountSlot.map { String($0) } ?? "",
+                              cliAccountFingerprint ?? "", permission ?? ""]
+                return operationBaseKey + ".selection." + fields.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+            }
+            if needsUnscopedCLIIntentKey {
+                let fields = [upstreamId ?? "", permission ?? ""]
+                return operationBaseKey + ".selection-v2." + fields.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+            }
+            return operationBaseKey
         }
+        let phonePermissions = ["read-only", "workspace-write"]
+        let phoneSuffix = ".phone-approval"
+        let operationKey = selectionKey(for: cliPermissionMode) + (cliApproveOnPhone ? phoneSuffix : "")
         do {
+            if cloudCodeCLI {
+                // An uncertain create cannot be replayed in another terminal mode.
+                // Preserve the original desktop intent key for same-mode retries.
+                let phoneKeys = phonePermissions.map { selectionKey(for: $0) + phoneSuffix }
+                let desktopKeys = (["desktop", nil] + phonePermissions.map(Optional.some)).map { selectionKey(for: $0) }
+                let alternatives = cliApproveOnPhone ? phoneKeys + desktopKeys : phoneKeys
+                if try await cache.get(String.self, key: "pending.operation.\(activeMachineId).\(operationKey)") == nil {
+                    for key in alternatives where key != operationKey {
+                        if let pending = try await cache.get(String.self, key: "pending.operation.\(activeMachineId).\(key)"),
+                           UUID(uuidString: pending) != nil {
+                            errors[instance.id] = "上一次创建尚未确认。请先核对会话列表，或切回原来的确认方式重试。"
+                            return nil
+                        }
+                    }
+                }
+            }
             if needsUnscopedCLIIntentKey {
                 // Older builds did not persist which upstream was used for an
                 // unscoped CLI create. Reusing that legacy key could replay a
@@ -6314,14 +6344,14 @@ final class WorkspaceStore: ObservableObject {
     private func applyEvent(_ event: RemoteEvent, suppressTransientPresentation: Bool = false) async {
         let isCLI = instances.first(where: { $0.id == event.instanceId })?.config["cliMobile"]?.boolValue == true
             || event.type == "CLI_STATUS"
-        if isCLI, let id = event.sessionId {
+        if (isCLI || event.runtimeId == "runtime.codex"), let id = event.sessionId {
             if let deletedAt = cliDirectoryTombstones[id] {
                 guard event.type == "SESSION_CREATED", event.createdAt > deletedAt else { return }
                 cliDirectoryTombstones.removeValue(forKey: id)
             }
-            if ["SESSION_CREATED", "SESSION_UPDATED", "SESSION_RENAMED", "SESSION_DELETED"].contains(event.type) {
+            if event.type == "SESSION_DELETED" { cliDirectoryTombstones[id] = event.createdAt }
+            if isCLI, ["SESSION_CREATED", "SESSION_UPDATED", "SESSION_RENAMED", "SESSION_DELETED"].contains(event.type) {
                 cliDirectoryChanges[id] = Date()
-                if event.type == "SESSION_DELETED" { cliDirectoryTombstones[id] = event.createdAt }
                 if event.type == "SESSION_CREATED" {
                     cliDirectoryRefreshRequests.insert(event.instanceId)
                     scheduleCLIDirectoryRefresh(event.instanceId)
@@ -6450,15 +6480,10 @@ final class WorkspaceStore: ObservableObject {
 
         switch event.type {
         case "SESSION_DELETED":
-            cliHistoryPaging.removeValue(forKey: sessionId)
-            cliHistoryPagingRevisionBySession[sessionId, default: 0] &+= 1
-            sessions.removeAll { $0.id == sessionId }
+            removeDeletedSessionState(sessionId)
             webBindingDetachedSessions.remove(sessionId)
             webChatBindingFaultAtBySession.removeValue(forKey: sessionId)
             webChatRecoveryNotesBySession.removeValue(forKey: sessionId)
-            messagesBySession.removeValue(forKey: sessionId)
-            hasMoreBySession.removeValue(forKey: sessionId)
-            liveRunStatusBySession.removeValue(forKey: sessionId)
             try? await cache.remove(key: Self.webBindingFaultKey(sessionId))
             await persistMetadata()
         case "MESSAGE_REMOVED":

@@ -273,8 +273,19 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendDrainsInFlightSessionDeletionBeforeMetadataSnapshot \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendReportsMetadataPersistenceFailure \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLISendRecordPersistenceFailureKeepsConfirmedDeliveryAndSurfacesWarning \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCloudCodePhoneApprovalDoesNotReplayAnUnconfirmedDesktopCreate \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testDismissKeyboardCommitsCompositionAndPreservesDraftWithoutSending \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testSparseCLICacheDoesNotSkipMiddleHistoryOrSameTimestampRows \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLIRecentRereadKeepsAdvancedOlderHistoryCursor \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testDisjointCLIRecentHistoryDoesNotLoseGapToInFlightOlderPage \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testLateCLIRecentHistoryDoesNotRewindOlderPageCursor \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testRecentCLIHistoryCompletingBeforeOlderPageKeepsOlderCursor \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testLateCLIRecentHistoryDoesNotReopenExhaustedOlderPages \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLIHistoryFollowsSourceCursorWithUnorderedSameTimestampIDs \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testLateCLIRecentHistoryDoesNotRestoreDeletedSession \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testCodexArchiveAcknowledgementInvalidatesInFlightHistoryWithoutAnEvent \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 21 tests, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 32 tests, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'
@@ -310,6 +321,7 @@ jobs:
           elif [[ '${{ inputs.gate }}' == 'cli-new-session' ]]; then
             python3 scripts/run_candidate_ui_tests.py \
               --udid '${{ steps.simulator.outputs.udid }}' \
+              --only testManagedCodexHistoryUsesTheUnifiedCreateForm \
               --only testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation \
               --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable \
               --only testNewManagedCodexSessionFirstSendReopensWithoutDuplicates \
@@ -521,4 +533,16 @@ jobs:
         with:
           name: UI-evidence
           path: build/ui-evidence
+          retention-days: 7
+
+      - name: Preserve focused validation logs
+        if: always() && inputs.gate == 'cli-new-session'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CLI-validation-logs
+          path: |
+            build/build-provenance.txt
+            build/protocol-security.log
+            build/cli-new-session-unit.log
+            build/ui-tests.log
           retention-days: 7

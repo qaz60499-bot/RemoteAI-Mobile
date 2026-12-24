@@ -324,6 +324,35 @@ final class RemoteAIMobileUITests: XCTestCase {
         try verifyNativeCLISend(claude: true)
     }
 
+    func testManagedCodexHistoryUsesTheUnifiedCreateForm() throws {
+        let app = makeMockApp()
+        app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        app.launchEnvironment["REMOTEAI_UI_CLI_HISTORY_COUNT"] = "0"
+        app.launch()
+
+        let history = app.buttons["home-runtime-runtime.codex"]
+        XCTAssertTrue(history.waitForExistence(timeout: 10))
+        history.tap()
+        let managed = app.buttons["runtime-instance-codex.remoteai"]
+        XCTAssertTrue(managed.waitForExistence(timeout: 10))
+        managed.tap()
+        let create = app.buttons["codex-instance-create"]
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        create.tap()
+
+        XCTAssertTrue(app.navigationBars["新建 CLI 会话"].waitForExistence(timeout: 5))
+        let picker = app.descendants(matching: .any)["cli-upstream-picker"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: picker)
+        waitForExpectations(timeout: 10)
+        let loading = app.descendants(matching: .any)["cli-create-catalog-loading"]
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: loading)
+        waitForExpectations(timeout: 10)
+        picker.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["cli-upstream-option-codex-mock-codex"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["cli-upstream-option-cloudcode-mock-cloudcode"].exists)
+    }
+
     func testNewManagedCodexSessionFirstSendReopensWithoutDuplicates() throws {
         try verifyManagedCLINewConversation(runtimeName: "Codex", desktopKind: "codex")
     }

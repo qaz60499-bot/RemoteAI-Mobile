@@ -1115,6 +1115,8 @@ struct CLICreateView: View {
     @State private var model = ""
     @State private var accountFingerprint: String?
     @State private var reasoningEffort = "high"
+    @State private var cloudCodeApprovalOnPhone = true
+    @State private var cloudCodeProjectPermission = "read-only"
     @State private var selectionMade = false
     @State private var selectionNotice: String?
     @State private var retry = 0
@@ -1137,8 +1139,9 @@ struct CLICreateView: View {
         let failed: Bool
     }
 
-    init(initialTitle: String? = nil) {
+    init(initialTitle: String? = nil, initialProjectPath: String? = nil) {
         _title = State(initialValue: initialTitle ?? "")
+        _projectPathOverride = State(initialValue: initialProjectPath)
     }
 
     private var routes: [CLICreateCatalogRoute] {
@@ -1196,6 +1199,24 @@ struct CLICreateView: View {
             }
             Section("Windows 会话") {
                 TextField("会话名称", text: $title)
+                if selected?.route.runtime.kind == .cloudcode {
+                    Picker("确认方式", selection: $cloudCodeApprovalOnPhone) {
+                        Text("手机审批").tag(true)
+                        Text("电脑终端").tag(false)
+                    }
+                    .accessibilityIdentifier("cli-cloudcode-approval-mode")
+                    if cloudCodeApprovalOnPhone {
+                        Picker("项目权限", selection: $cloudCodeProjectPermission) {
+                            Text("只读").tag("read-only")
+                            Text("允许修改项目").tag("workspace-write")
+                        }
+                        Text("需要工具权限时，可以在这台手机上批准或拒绝。")
+                            .font(.caption).foregroundColor(.secondary)
+                    } else {
+                        Text("使用原生终端，确认操作在电脑上完成。")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
                 TextField("项目完整路径", text: Binding(get: { projectPath }, set: { projectPathOverride = $0 }))
                     .autocapitalization(.none).disableAutocorrection(true)
                 if let projectPathError {
@@ -1232,6 +1253,13 @@ struct CLICreateView: View {
             }
         }
         .task(id: load) { await loadCatalogs(load) }
+        .task {
+            // The history entry can be opened before the other runtime's
+            // instances arrive from the workbench inventory.
+            if store.machine.state == .online, routes.count < store.cliWorkbenchRuntimes.count {
+                await store.refreshCLIWorkbench()
+            }
+        }
         .onChange(of: model) { _ in updateAccount() }
     }
 
@@ -1292,13 +1320,15 @@ struct CLICreateView: View {
                     }
                 }
             }
-            Picker("思考强度", selection: $reasoningEffort) {
-                Text("Low / 低").tag("low")
-                Text("Medium / 中").tag("medium")
-                Text("High / 高").tag("high")
-                Text("SuperHigh / 超高").tag("xhigh")
-                Text("Max / 最大").tag("max")
-                if selected.route.runtime.kind == .codex { Text("Ultra / 极高").tag("ultra") }
+            if selected.route.runtime.kind != .cloudcode || !cloudCodeApprovalOnPhone {
+                Picker("思考强度", selection: $reasoningEffort) {
+                    Text("Low / 低").tag("low")
+                    Text("Medium / 中").tag("medium")
+                    Text("High / 高").tag("high")
+                    Text("SuperHigh / 超高").tag("xhigh")
+                    Text("Max / 最大").tag("max")
+                    if selected.route.runtime.kind == .codex { Text("Ultra / 极高").tag("ultra") }
+                }
             }
         }
     }
@@ -1403,6 +1433,8 @@ struct CLICreateView: View {
         let requestTitle = title
         let path = CLIProjectPathValidator.normalizedPath(projectPath)
         let effort = reasoningEffort
+        let approvalOnPhone = route.runtime.kind == .cloudcode && cloudCodeApprovalOnPhone
+        let permission = approvalOnPhone ? cloudCodeProjectPermission : "desktop"
         let startedAt = Date()
         busy = true
         creationError = nil
@@ -1415,8 +1447,9 @@ struct CLICreateView: View {
                     await store.createSessionWithResult(
                         runtime: route.runtime, instance: route.instance, title: requestTitle,
                         model: request.model, reasoningEffort: effort, codexProjectPath: path,
-                        upstreamId: request.upstreamId, cliPermissionMode: "desktop",
-                        cliAccountSlot: request.accountSlot, cliAccountFingerprint: request.accountFingerprint
+                        upstreamId: request.upstreamId, cliPermissionMode: permission,
+                        cliAccountSlot: request.accountSlot, cliAccountFingerprint: request.accountFingerprint,
+                        cliApproveOnPhone: approvalOnPhone
                     )
                 })
             DiagnosticsLog.shared.record("cli_create_ui_stage", fields: [

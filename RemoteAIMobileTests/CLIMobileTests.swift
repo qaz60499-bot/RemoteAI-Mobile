@@ -1321,6 +1321,58 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testCloudCodePhoneApprovalDoesNotReplayAnUnconfirmedDesktopCreate() async throws {
+        let transport = WorkbenchProbeTransport()
+        try await transport.connect()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine.state = .online
+        let runtime = RuntimeDescriptor(id: "runtime.cloudcode", machineId: store.machine.id,
+            kind: .cloudcode, name: "Cloud Code")
+        let instance = InstanceDescriptor(id: "cloudcode.remoteai", runtimeId: runtime.id,
+            name: "Cloud Code", subtitle: nil, config: ["cliMobile": .bool(true)])
+        store.runtimes = [runtime]
+        store.instances = [instance]
+        let fingerprint = String(repeating: "a", count: 64)
+        func create(_ title: String, onPhone: Bool) async -> SessionDescriptor? {
+            await store.createSessionWithResult(
+                runtime: runtime, instance: instance, title: title, model: "test-model", reasoningEffort: "high",
+                codexProjectPath: "D:\\CLI-Test", upstreamId: "nativecloud-provider",
+                cliPermissionMode: onPhone ? "read-only" : "desktop", cliAccountSlot: 2,
+                cliAccountFingerprint: fingerprint, cliApproveOnPhone: onPhone)
+        }
+
+        await transport.loseNextCreateReply(.timeout)
+        let lostReply = await create("Unconfirmed desktop", onPhone: false)
+        XCTAssertNil(lostReply)
+        let blocked = await create("Unconfirmed desktop", onPhone: true)
+        XCTAssertNil(blocked)
+        XCTAssertEqual(store.errors[instance.id], "上一次创建尚未确认。请先核对会话列表，或切回原来的确认方式重试。")
+        let beforeRetry = await transport.commands.filter { $0.action == "createSession" }
+        XCTAssertEqual(beforeRetry.count, 1)
+
+        let resolvedDesktop = await create("Unconfirmed desktop", onPhone: false)
+        XCTAssertNotNil(resolvedDesktop)
+        let newPhoneSession = await create("New on phone", onPhone: true)
+        XCTAssertNotNil(newPhoneSession)
+        let creates = await transport.commands.filter { $0.action == "createSession" }
+        XCTAssertEqual(creates.count, 3)
+        let first = try XCTUnwrap(creates.first)
+        let retry = try XCTUnwrap(creates.dropFirst().first)
+        let phone = try XCTUnwrap(creates.last)
+        XCTAssertEqual(first.commandId, retry.commandId)
+        XCTAssertNil(first.payload["nativeDesktop"])
+        XCTAssertEqual(first.payload["reasoningEffort"]?.stringValue, "high")
+        XCTAssertEqual(phone.payload["nativeDesktop"]?.boolValue, false)
+        XCTAssertEqual(phone.payload["permissionMode"]?.stringValue, "read-only")
+        XCTAssertEqual(phone.payload["upstreamId"]?.stringValue, "nativecloud-provider")
+        XCTAssertEqual(phone.payload["model"]?.stringValue, "test-model")
+        XCTAssertEqual(phone.payload["accountSlot"]?.intValue, 2)
+        XCTAssertEqual(phone.payload["accountFingerprint"]?.stringValue, fingerprint)
+        XCTAssertNil(phone.payload["reasoningEffort"])
+        await store.suspend()
+    }
+
+    @MainActor
     func testSuspendDrainsInFlightSessionDeletionBeforeMetadataSnapshot() async throws {
         let cache = try SQLiteStore.inMemory()
         let transport = MockTransport(historyCount: 0)
@@ -2997,6 +3049,37 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertFalse(store.sessions.contains { $0.id == sessionId })
         XCTAssertNil(store.messagesBySession[sessionId])
         XCTAssertNil(store.hasMoreBySession[sessionId])
+        await store.suspend()
+    }
+
+    @MainActor
+    func testCodexArchiveAcknowledgementInvalidatesInFlightHistoryWithoutAnEvent() async throws {
+        let (mock, store, _) = try await makeCLIHistoryPagingFixture(messageCount: 80)
+        let id = "codex6-a"
+        let runtime = try XCTUnwrap(store.runtimes.first { $0.id == "runtime.codex" })
+        let instance = try XCTUnwrap(store.instances.first { $0.id == "codex.6" })
+        let session = try XCTUnwrap(store.sessions.first { $0.id == id })
+        XCTAssertEqual(store.hasMoreBySession[id], true)
+
+        await mock.pauseNextRecentHistoryForTesting()
+        let recent = Task { await store.loadCLIConversation(id) }
+        await mock.waitForRecentHistoryPauseForTesting()
+        await mock.pauseNextOlderHistoryForTesting()
+        let older = Task { await store.loadOlder(id) }
+        await mock.waitForOlderHistoryPauseForTesting()
+
+        let archived = await store.deleteSession(runtime: runtime, instance: instance, session: session)
+        XCTAssertTrue(archived)
+        XCTAssertNil(store.hasMoreBySession[id])
+        await mock.releaseRecentHistoryForTesting()
+        await mock.releaseOlderHistoryForTesting()
+        await recent.value
+        await older.value
+        await store.loadCLIConversation(id)
+
+        XCTAssertFalse(store.sessions.contains { $0.id == id })
+        XCTAssertNil(store.messagesBySession[id])
+        XCTAssertNil(store.hasMoreBySession[id])
         await store.suspend()
     }
 
