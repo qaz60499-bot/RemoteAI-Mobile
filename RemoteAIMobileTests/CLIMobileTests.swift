@@ -3006,7 +3006,15 @@ final class CLIMobileTests: XCTestCase {
         let rows = (0..<135).reversed().map { cliHistoryPagingRow($0, at: date) }
         let transport = SourceOrderedCLIHistoryTransport(rows: rows)
         let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
-        await store.start()
+        // A wrapper transport follows the real pairing gate, unlike MockTransport.
+        // Use a unique simulator-only key and remove it after the test.
+        let machineId = "cli-source-cursor-\(UUID().uuidString)"
+        defer { PairingKeyStore.deletePairing(machineId: machineId) }
+        try PairingKeyStore.savePairing(machineId: machineId, sharedKey: Data(repeating: 0x41, count: 32))
+        store.machine = MachineMetadata(id: machineId, name: "History cursor regression", state: .connecting)
+        try await store.cache.setLastSequence(1200)
+        let started = await store.start()
+        XCTAssertTrue(started, store.errors["connection"] ?? "Store did not start")
         let runtime = try XCTUnwrap(store.runtimes.first { $0.id == "runtime.codex" })
         await store.refreshRuntime(runtime)
         let instance = try XCTUnwrap(store.instances.first { $0.id == "codex.6" })
