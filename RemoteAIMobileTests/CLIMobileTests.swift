@@ -2946,6 +2946,61 @@ final class CLIMobileTests: XCTestCase {
     }
 
     @MainActor
+    func testCLIHistoryFollowsSourceCursorWithUnorderedSameTimestampIDs() async throws {
+        let sessionId = "codex6-a"
+        let date = Date(timeIntervalSince1970: 1_790_000_000)
+        // A Codex JSONL page ends at an exact native ID in file order. Equal
+        // timestamps and descending IDs deliberately disagree with display order.
+        let rows = (0..<135).reversed().map { cliHistoryPagingRow($0, at: date) }
+        let transport = SourceOrderedCLIHistoryTransport(rows: rows)
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        await store.start()
+        let runtime = try XCTUnwrap(store.runtimes.first { $0.id == "runtime.codex" })
+        await store.refreshRuntime(runtime)
+        let instance = try XCTUnwrap(store.instances.first { $0.id == "codex.6" })
+        await store.refreshSessions(runtime: runtime, instance: instance)
+        await store.loadCLIConversation(sessionId)
+        await store.loadOlder(sessionId)
+        await store.loadCLIConversation(sessionId)
+        await store.loadOlder(sessionId)
+        await store.loadOlder(sessionId)
+        await store.loadOlder(sessionId)
+
+        let anchors = await transport.olderAnchors
+        XCTAssertEqual(anchors, [rows[85].messageId, rows[45].messageId, rows[5].messageId])
+        let actualIDs = store.messagesBySession[sessionId, default: []].map(\.id)
+        XCTAssertEqual(actualIDs.count, rows.count)
+        XCTAssertEqual(Set(actualIDs), Set(rows.map(\.messageId)))
+        XCTAssertEqual(store.hasMoreBySession[sessionId], false)
+        await store.suspend()
+    }
+
+    @MainActor
+    func testLateCLIRecentHistoryDoesNotRestoreDeletedSession() async throws {
+        let (mock, store, _) = try await makeCLIHistoryPagingFixture(messageCount: 80)
+        let sessionId = "codex6-a"
+        await mock.pauseNextRecentHistoryForTesting()
+        let recentLoad = Task { await store.loadCLIConversation(sessionId) }
+        await mock.waitForRecentHistoryPauseForTesting()
+
+        await mock.injectEvent(RemoteEvent(protocolVersion: 1, eventId: UUID(), sequence: 1201,
+            machineId: store.machine.id, runtimeId: "runtime.codex", instanceId: "codex.6",
+            sessionId: sessionId, type: "SESSION_DELETED", payload: [:], createdAt: Date()), deliverLive: true)
+        for _ in 0..<100 {
+            if !store.sessions.contains(where: { $0.id == sessionId }), store.messagesBySession[sessionId] == nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(store.sessions.contains { $0.id == sessionId }, "The server deletion must be applied before the reply returns")
+        await mock.releaseRecentHistoryForTesting()
+        await recentLoad.value
+
+        XCTAssertFalse(store.sessions.contains { $0.id == sessionId })
+        XCTAssertNil(store.messagesBySession[sessionId])
+        XCTAssertNil(store.hasMoreBySession[sessionId])
+        await store.suspend()
+    }
+
+    @MainActor
     private func makeCLIHistoryPagingFixture(messageCount: Int) async throws -> (MockTransport, WorkspaceStore, [ServerMessage]) {
         let mock = MockTransport(historyCount: 0)
         let cache = try SQLiteStore.inMemory()
@@ -3632,6 +3687,38 @@ private actor WorkbenchProbeTransport: Transport {
     }
     func serverSessions(machineId: String, runtimeId: String, instanceId: String) async throws -> [SessionDescriptor] {
         try await base.listSessions(machineId: machineId, runtimeId: runtimeId, instanceId: instanceId)
+    }
+}
+
+private actor SourceOrderedCLIHistoryTransport: Transport {
+    let base = MockTransport(historyCount: 0)
+    let rows: [ServerMessage]
+    private(set) var olderAnchors: [String] = []
+
+    init(rows: [ServerMessage]) { self.rows = rows }
+    var isConnected: Bool { get async { await base.isConnected } }
+    func connect() async throws { try await base.connect() }
+    func disconnect() async { await base.disconnect() }
+    func eventStream() async -> AsyncStream<RemoteEvent> { await base.eventStream() }
+    func healthStream() async -> AsyncStream<TransportHealthEvent> { await base.healthStream() }
+
+    func execute(_ command: RemoteCommand) async throws -> CommandResponseEnvelope {
+        guard command.sessionId == rows.first?.sessionId,
+              ["loadRecentMessages", "loadMessagesBefore"].contains(command.action)
+        else { return try await base.execute(command) }
+        let limit = Int(command.payload["limit"]?.intValue ?? 40)
+        let eligible: ArraySlice<ServerMessage>
+        if command.action == "loadMessagesBefore" {
+            guard let id = command.payload["before"]?.objectValue?["messageId"]?.stringValue,
+                  let index = rows.firstIndex(where: { $0.messageId == id })
+            else { throw TransportError.malformedData }
+            olderAnchors.append(id)
+            eligible = rows[..<index]
+        } else {
+            eligible = rows[...]
+        }
+        return CommandResponseEnvelope(ok: true, result: try JSONValue.encode(Array(eligible.suffix(limit))),
+            error: nil, idempotentReplay: nil)
     }
 }
 

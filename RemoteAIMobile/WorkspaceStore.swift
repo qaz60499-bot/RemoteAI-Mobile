@@ -108,6 +108,7 @@ final class WorkspaceStore: ObservableObject {
         var before: MessageCursor
         var hasMore: Bool
         var recentIDs: Set<String>
+        var visitedBeforeIDs: Set<String>
     }
 
     // Live and cached rows can be sparse. Keep the server's paging position separately.
@@ -2517,9 +2518,13 @@ final class WorkspaceStore: ObservableObject {
         guard sessionLoads.insert(sessionId).inserted else { return }
         defer { sessionLoads.remove(sessionId) }
         let generation = lifecycleGeneration
-        let cliHistoryPagingRevision = cliHistoryPagingRevisionBySession[sessionId, default: 0]
+        let historyRevision = cliHistoryPagingRevisionBySession[sessionId, default: 0]
+        func historyReadIsCurrent() -> Bool {
+            generation == lifecycleGeneration && !isSuspended
+                && cliHistoryPagingRevisionBySession[sessionId, default: 0] == historyRevision
+        }
         await loadCLISendRecords(sessionId)
-        guard generation == lifecycleGeneration, !isSuspended else { return }
+        guard historyReadIsCurrent() else { return }
 
         // Pending commands are authoritative recovery state in their own right. Do not
         // depend on an optimistic message row surviving the previous lifecycle: the
@@ -2578,6 +2583,7 @@ final class WorkspaceStore: ObservableObject {
                 }
                 if changed { await persistTranscriptMessages(local) }
             }
+            guard historyReadIsCurrent() else { return }
             let currentMessages = messagesBySession[sessionId, default: []]
             let currentMessageIDs = Set(currentMessages.map(\.id))
             local.removeAll { currentMessageIDs.contains($0.id) }
@@ -2613,10 +2619,12 @@ final class WorkspaceStore: ObservableObject {
             if isWebHistory { webChatRecoveryNotesBySession[sessionId] = Self.missingWebHistoryRouteNote }
             return
         }
-        await hydrateSessionDescriptorIfNeeded(sessionId: sessionId, route: route, generation: generation)
+        guard historyReadIsCurrent() else { return }
+        await hydrateSessionDescriptorIfNeeded(sessionId: sessionId, route: route, generation: generation, historyRevision: historyRevision)
+        guard historyReadIsCurrent(), machine.state == .online else { return }
         do {
             let page = try await transport.loadRecent(machineId: machine.id, runtimeId: route.runtimeId, instanceId: route.instanceId, sessionId: sessionId, limit: 50, preferCache: preferCache)
-            guard generation == lifecycleGeneration, machine.state == .online, !isSuspended else { return }
+            guard historyReadIsCurrent(), machine.state == .online else { return }
             let authoritativeItems = route.runtimeId == "runtime.web"
                 ? page.items.map(Self.normalizedWebAssistantMessage)
                 : page.items
@@ -2633,8 +2641,10 @@ final class WorkspaceStore: ObservableObject {
                sessions.first(where: { $0.id == sessionId })?.state != .busy {
                 await reconcileAntigravityAuthoritativeAssistantWindow(authoritativeItems, sessionId: sessionId)
             }
+            guard historyReadIsCurrent(), machine.state == .online else { return }
             await persistTranscriptMessages(authoritativeItems, runtimeId: route.runtimeId)
-            if route.runtimeId == "runtime.codex" || route.runtimeId == "runtime.cloudcode" {
+            guard historyReadIsCurrent(), machine.state == .online else { return }
+            if isCLIHistory {
                 await mergeCLIHistory(authoritativeItems, sessionId: sessionId)
             } else {
                 merge(authoritativeItems, into: sessionId)
@@ -2663,6 +2673,7 @@ final class WorkspaceStore: ObservableObject {
                 // marker; a cached 3 User + 1 Assistant page must not claim
                 // the original Assistant history or binding is recovered.
             }
+            guard historyReadIsCurrent(), machine.state == .online else { return }
             ensureSessionDescriptorExists(sessionId: sessionId, instanceId: route.instanceId, updatedAt: authoritativeItems.last?.createdAt ?? Date())
             if route.runtimeId == "runtime.web", webBindingDetachedSessions.contains(sessionId) {
                 // A successful local-cache page cannot erase the more precise
@@ -2695,6 +2706,7 @@ final class WorkspaceStore: ObservableObject {
                 webChatRecoveryNotesBySession.removeValue(forKey: sessionId)
             }
             await settleRunStateIfAuthoritativeFinalExists(authoritativeItems, sessionId: sessionId)
+            guard historyReadIsCurrent(), machine.state == .online else { return }
             // The transport sets hasMore=false whenever the Windows cache
             // returns fewer than 50 messages. For durable Web Chats that is
             // NOT evidence that the Provider's older Assistant archive ends.
@@ -2709,10 +2721,7 @@ final class WorkspaceStore: ObservableObject {
                 && webOlderPageNeedsExplicitRetry.contains(sessionId))
                 ? false : (page.hasMore || mayHaveUnverifiedWebOlder)
             if isCLIHistory {
-                if generation == lifecycleGeneration, machine.state == .online, !isSuspended,
-                   cliHistoryPagingRevisionBySession[sessionId, default: 0] == cliHistoryPagingRevision {
-                    reconcileCLIRecentPaging(page, sessionId: sessionId)
-                }
+                reconcileCLIRecentPaging(page, sessionId: sessionId)
             } else if hasMoreBySession[sessionId] != historyHasMore {
                 hasMoreBySession[sessionId] = historyHasMore
             }
@@ -2744,7 +2753,7 @@ final class WorkspaceStore: ObservableObject {
                 visibleSessionHistoryRemoteRevision[sessionId] = remoteRevision
             }
         } catch {
-            guard generation == lifecycleGeneration, !isSuspended else { return }
+            guard historyReadIsCurrent() else { return }
             if error is CancellationError, ["runtime.codex", "runtime.cloudcode"].contains(route.runtimeId) { return }
             if route.runtimeId == "runtime.web", !preferCache {
                 errors[sessionId] = error.localizedDescription
@@ -3119,28 +3128,27 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    private static func precedesInHistory(_ lhs: MessageCursor, _ rhs: MessageCursor) -> Bool {
-        lhs.createdAt == rhs.createdAt ? lhs.messageId < rhs.messageId : lhs.createdAt < rhs.createdAt
-    }
-
     private func reconcileCLIRecentPaging(_ page: Page<ChatMessage>, sessionId: String) {
         if let before = page.beforeCursor {
             let recentIDs = Set(page.items.map(\.id))
-            if var paging = cliHistoryPaging[sessionId], !paging.recentIDs.isDisjoint(with: recentIDs) {
-                // The latest window still overlaps the known history. Reopening the
-                // chat must not rewind an older cursor or rearm completed pagination.
-                if Self.precedesInHistory(before, paging.before) {
+            if var paging = cliHistoryPaging[sessionId],
+               recentIDs.contains(paging.before.messageId) || !paging.recentIDs.isDisjoint(with: recentIDs) {
+                // Only the server's row order can establish an earlier anchor.
+                // A reread of the same tail cannot rewind a cursor below that tail.
+                if before.messageId == paging.before.messageId {
+                    if !page.hasMore { paging.hasMore = false }
+                } else if recentIDs.contains(paging.before.messageId),
+                          paging.visitedBeforeIDs.insert(before.messageId).inserted {
                     paging.before = before
                     paging.hasMore = page.hasMore
-                } else if before == paging.before, !page.hasMore {
-                    paging.hasMore = false
                 }
                 paging.recentIDs = recentIDs
                 cliHistoryPaging[sessionId] = paging
             } else {
                 // This is the first tail or it moved past the last observed one.
                 // Page from here to fill the gap before continuing into cached rows.
-                cliHistoryPaging[sessionId] = CLIHistoryPaging(before: before, hasMore: page.hasMore, recentIDs: recentIDs)
+                cliHistoryPaging[sessionId] = CLIHistoryPaging(before: before, hasMore: page.hasMore,
+                    recentIDs: recentIDs, visitedBeforeIDs: [before.messageId])
             }
         }
         let hasMore = cliHistoryPaging[sessionId]?.hasMore ?? false
@@ -3213,6 +3221,11 @@ final class WorkspaceStore: ObservableObject {
                 page = Page(items: local, beforeCursor: local.first?.cursor, hasMore: local.count == 40)
             }
             await persistTranscriptMessages(page.items)
+            if isCLIRemoteRead {
+                guard generation == lifecycleGeneration, machine.state == .online, !isSuspended,
+                      cliHistoryPagingRevisionBySession[sessionId, default: 0] == cliHistoryPagingRevision
+                else { return }
+            }
             if let route = routeForSession(sessionId), ["runtime.codex", "runtime.cloudcode"].contains(route.runtimeId) {
                 await mergeCLIHistory(page.items, sessionId: sessionId)
             } else {
@@ -3254,7 +3267,10 @@ final class WorkspaceStore: ObservableObject {
                 if generation == lifecycleGeneration, machine.state == .online, !isSuspended,
                    cliHistoryPagingRevisionBySession[sessionId, default: 0] == cliHistoryPagingRevision,
                    var paging = cliHistoryPaging[sessionId], paging.before == before {
-                    if let next = page.beforeCursor, Self.precedesInHistory(next, before) {
+                    // Exact CLI cursors follow the server source order, even when
+                    // the row's timestamp or ID sorts after the requested anchor.
+                    if let next = page.beforeCursor,
+                       paging.visitedBeforeIDs.insert(next.messageId).inserted {
                         paging.before = next
                         paging.hasMore = historyHasMore
                     } else {
@@ -5123,7 +5139,8 @@ final class WorkspaceStore: ObservableObject {
     private func hydrateSessionDescriptorIfNeeded(
         sessionId: String,
         route: (runtimeId: String, instanceId: String),
-        generation: UInt64
+        generation: UInt64,
+        historyRevision: UInt64
     ) async {
         guard !sessions.contains(where: { $0.id == sessionId }),
               machine.state == .online,
@@ -5131,7 +5148,9 @@ final class WorkspaceStore: ObservableObject {
               !isSuspended else { return }
         do {
             let remote = try await transport.listSessions(machineId: machine.id, runtimeId: route.runtimeId, instanceId: route.instanceId)
-            guard generation == lifecycleGeneration, machine.state == .online, !isSuspended else { return }
+            guard generation == lifecycleGeneration, machine.state == .online, !isSuspended,
+                  cliHistoryPagingRevisionBySession[sessionId, default: 0] == historyRevision
+            else { return }
             if let resolved = remote.first(where: { $0.id == sessionId }),
                !sessions.contains(where: { $0.id == sessionId }) {
                 sessions.append(resolved)
@@ -6437,9 +6456,10 @@ final class WorkspaceStore: ObservableObject {
             webBindingDetachedSessions.remove(sessionId)
             webChatBindingFaultAtBySession.removeValue(forKey: sessionId)
             webChatRecoveryNotesBySession.removeValue(forKey: sessionId)
-            try? await cache.remove(key: Self.webBindingFaultKey(sessionId))
             messagesBySession.removeValue(forKey: sessionId)
+            hasMoreBySession.removeValue(forKey: sessionId)
             liveRunStatusBySession.removeValue(forKey: sessionId)
+            try? await cache.remove(key: Self.webBindingFaultKey(sessionId))
             await persistMetadata()
         case "MESSAGE_REMOVED":
             if let messageID = event.payload["messageId"]?.stringValue {
