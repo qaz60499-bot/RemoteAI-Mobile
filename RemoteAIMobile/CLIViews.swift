@@ -928,9 +928,18 @@ struct CLIWindowSessionsView: View {
 }
 
 enum CLISessionPresentation {
+    static func hasUnconfirmedActivity(_ metadata: [String: JSONValue]) -> Bool {
+        // A start marker from a related or archived transcript does not identify the current turn.
+        let scope = metadata["sessionScope"]?.stringValue
+        return (scope == "related" || scope == "history")
+            && CLIComposerPolicy.isActive(metadata["cliState"]?.stringValue)
+    }
+
     static func taskLabel(_ metadata: [String: JSONValue], stale: Bool) -> String {
         if metadata["cliState"]?.stringValue == "process_exited" { return CLIStateLabel.taskText("process_exited") }
-        return stale ? "等待同步" : CLIStateLabel.taskText(metadata["cliState"]?.stringValue)
+        if stale { return "等待同步" }
+        if hasUnconfirmedActivity(metadata) { return "当前任务未确认" }
+        return CLIStateLabel.taskText(metadata["cliState"]?.stringValue)
     }
 
     static func visibleProgressStage(_ stage: String?, cliState: String?) -> String? {
@@ -2771,9 +2780,10 @@ struct CLIConversationView: View {
                 Text("连接：\(connectionInfo.label)（\(connectionInfo.detail)）")
                     .font(.caption).foregroundColor(connectionInfo.isOnline ? .green : .orange)
                 HStack(spacing: 6) {
-                    Text("任务：\(CLIStateLabel.taskText(cliState))")
+                    Text("任务：\(CLISessionPresentation.taskLabel(snapshot, stale: isStale))")
                         .font(.subheadline).fontWeight(.semibold)
-                    if let stage = CLISessionPresentation.visibleProgressStage(snapshot["progressStage"]?.stringValue, cliState: cliState) {
+                    if !isStale, !CLISessionPresentation.hasUnconfirmedActivity(snapshot),
+                       let stage = CLISessionPresentation.visibleProgressStage(snapshot["progressStage"]?.stringValue, cliState: cliState) {
                         Text("· \(stage)").font(.caption).foregroundColor(.secondary)
                     }
                 }

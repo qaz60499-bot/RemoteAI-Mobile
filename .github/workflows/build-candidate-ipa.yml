@@ -10,6 +10,11 @@ on:
         type: choice
         options: [candidate, streaming, sync, cli, cli-package, cli-new-session, cli-focused, queue-receipt, queue-receipt-ui, home-ui]
         default: candidate
+      cli_ui_scope:
+        description: UI coverage for the cli-new-session gate
+        type: choice
+        options: [full, history]
+        default: full
       resume_failed_run:
         description: Reuse verified unchanged-source successes from run 46887523663; rerun its single failing test
         type: string
@@ -268,6 +273,7 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCatalogReadReturnsBeforeMetadataWriteAndSuspensionDrainsIt \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCatalogReadDiscardsLateResponseAfterInstanceRevisionChanges \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCurrentCLIWindowGroupsUseProcessIdentityAndKeepRelatedSessions \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testRelatedCLIHistoryCannotClaimCurrentExecution \
             -only-testing:RemoteAIMobileTests/RemoteAIMobileTests/testSpeechInputManualEndAcceptsFinalTranscriptBeforeUnlockingDraft \
             -only-testing:RemoteAIMobileTests/RemoteAIMobileTests/testSpeechInputTimeoutAndCancelPreserveDraftAndIgnoreOldCallbacks \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testSuspendDrainsInFlightSessionDeletionBeforeMetadataSnapshot \
@@ -285,7 +291,7 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testLateCLIRecentHistoryDoesNotRestoreDeletedSession \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCodexArchiveAcknowledgementInvalidatesInFlightHistoryWithoutAnEvent \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 32 tests, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 33 tests, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'
@@ -319,13 +325,20 @@ jobs:
               --only testLongStreaming50kTailStaysLiveWhileComposerAndHistoryRemainUsable \
               | tee build/ui-tests.log
           elif [[ '${{ inputs.gate }}' == 'cli-new-session' ]]; then
+            ui_test_args=(--only testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation)
+            if [[ '${{ inputs.cli_ui_scope }}' == 'history' ]]; then
+              ui_test_args+=(--only testUnifiedCLIWorkbenchGroupsRelatedSessionsByWindow)
+            else
+              ui_test_args+=(
+                --only testManagedCodexHistoryUsesTheUnifiedCreateForm
+                --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable
+                --only testNewManagedCodexSessionFirstSendReopensWithoutDuplicates
+                --only testNewManagedCloudCodeSessionFirstSendReopensWithoutDuplicates
+              )
+            fi
             python3 scripts/run_candidate_ui_tests.py \
               --udid '${{ steps.simulator.outputs.udid }}' \
-              --only testManagedCodexHistoryUsesTheUnifiedCreateForm \
-              --only testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation \
-              --only testCLIChatLongHistoryKeepsComposerAndNavigationUsable \
-              --only testNewManagedCodexSessionFirstSendReopensWithoutDuplicates \
-              --only testNewManagedCloudCodeSessionFirstSendReopensWithoutDuplicates \
+              "${ui_test_args[@]}" \
               | tee build/ui-tests.log
           elif [[ '${{ inputs.gate }}' == 'home-ui' || '${{ inputs.gate }}' == 'cli' || '${{ inputs.gate }}' == 'queue-receipt' || '${{ inputs.gate }}' == 'queue-receipt-ui' ]]; then
             ui_test_args=(
@@ -493,7 +506,11 @@ jobs:
             echo '- External Live iOS Relay pairing smoke: intentionally excluded from this workflow'
             if [[ '${{ inputs.gate }}' == 'cli-new-session' ]]; then
               echo '- Focused managed CLI create/offline-response/persistence regression: PASS'
-              echo '- Focused managed CLI UI: PASS (unavailable history retains the draft; Codex and Cloud Code new sessions reopen without duplicates)'
+              if [[ '${{ inputs.cli_ui_scope }}' == 'history' ]]; then
+                echo '- CLI history/UI: PASS (draft retained in unavailable history; related conversations grouped by process)'
+              else
+                echo '- Focused managed CLI UI: PASS (unavailable history retains the draft; Codex and Cloud Code new sessions reopen without duplicates)'
+              fi
               echo '- General unit, streaming cadence, and full-history UI suites: not run in this focused gate'
             elif [[ '${{ inputs.gate }}' == 'cli-package' ]]; then
               echo '- CLI unit regression: PASS'

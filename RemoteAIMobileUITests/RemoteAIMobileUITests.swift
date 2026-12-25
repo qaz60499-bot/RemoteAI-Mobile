@@ -154,8 +154,10 @@ final class RemoteAIMobileUITests: XCTestCase {
     func testUnavailableCLIHistoryKeepsComposerDraftInOriginalConversation() throws {
         let app = makeMockApp()
         app.launchEnvironment["REMOTEAI_UI_CLI"] = "1"
+        // The test exercises the draft and the send route, not catalog size.
+        app.launchEnvironment["REMOTEAI_UI_CLI_HISTORY_COUNT"] = "1"
         app.launch()
-        openCLIWorkbench(app)
+        openCLIWorkbenchFromHome(app)
 
         let cloudCode = app.buttons["cli-workbench-runtime.cloudcode"]
         XCTAssertTrue(cloudCode.waitForExistence(timeout: 5))
@@ -164,15 +166,16 @@ final class RemoteAIMobileUITests: XCTestCase {
         XCTAssertTrue(loadHistory.waitForExistence(timeout: 5))
         loadHistory.tap()
 
-        let historyDisclosure = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS %@", "\u{5386}\u{53F2}\u{4E0E}\u{5F85}\u{6062}\u{590D}\u{4F1A}\u{8BDD}")
-        ).firstMatch
+        let historyDisclosure = app.buttons["查看历史与待恢复会话"]
         XCTAssertTrue(historyDisclosure.waitForExistence(timeout: 10))
         historyDisclosure.tap()
 
-        let historicalSession = app.descendants(matching: .any)["cli-session-row-cloud-history-0"]
-        XCTAssertTrue(historicalSession.waitForExistence(timeout: 10))
+        let historicalSession = app.buttons["cli-session-row-cloud-history-0"]
+        if !historicalSession.isHittable { app.swipeUp() }
+        XCTAssertTrue(historicalSession.waitForExistence(timeout: 10), "Expected the read-only Cloud Code history row")
         historicalSession.tap()
+        let originalConversation = app.navigationBars["历史任务 0"]
+        XCTAssertTrue(originalConversation.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["CLIUnavailableSendRouteNotice"].waitForExistence(timeout: 5))
 
         let composer = app.textViews["CLIMessageComposer"]
@@ -200,6 +203,7 @@ final class RemoteAIMobileUITests: XCTestCase {
         )).firstMatch
         XCTAssertTrue(unavailableMessage.waitForExistence(timeout: 10))
         XCTAssertEqual(composer.value as? String, draft)
+        XCTAssertTrue(originalConversation.exists)
         XCTAssertFalse(app.navigationBars["新建 CLI 会话"].exists)
     }
 

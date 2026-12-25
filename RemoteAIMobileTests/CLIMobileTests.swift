@@ -219,6 +219,19 @@ final class CLIMobileTests: XCTestCase {
         XCTAssertNil(CLISessionPresentation.visibleProgressStage("  ", cliState: "running"))
     }
 
+    func testRelatedCLIHistoryCannotClaimCurrentExecution() {
+        for scope in ["related", "history"] {
+            let metadata: [String: JSONValue] = ["sessionScope": .string(scope), "cliState": .string("running")]
+            XCTAssertEqual(CLISessionPresentation.taskLabel(metadata, stale: false), "当前任务未确认")
+        }
+        for scope in ["current", "subtask"] {
+            let metadata: [String: JSONValue] = ["sessionScope": .string(scope), "cliState": .string("running")]
+            XCTAssertEqual(CLISessionPresentation.taskLabel(metadata, stale: false), "执行中")
+        }
+        let recorded: [String: JSONValue] = ["sessionScope": .string("history"), "cliState": .string("completed")]
+        XCTAssertEqual(CLISessionPresentation.taskLabel(recorded, stale: false), "已完成")
+    }
+
     func testCurrentCLIWindowGroupsUseProcessIdentityAndKeepRelatedSessions() throws {
         let startedAt = "2026-11-27T09:00:00Z"
         let restartedAt = "2026-11-27T10:00:00Z"
