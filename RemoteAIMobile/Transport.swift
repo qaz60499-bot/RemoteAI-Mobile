@@ -126,6 +126,7 @@ struct RemoteSessionStatusSnapshot: Equatable {
     let providerSurfaceState: String?
     let providerSurfaceObservedAt: Date?
     var backgroundTaskStatus: BackgroundTaskStatusSnapshot? = nil
+    var cliMetadata: [String: JSONValue]? = nil
 }
 
 enum TransportError: LocalizedError, Equatable {
@@ -456,7 +457,9 @@ extension Transport {
         guard let object = response.objectValue,
               object["sessionId"]?.stringValue == sessionId,
               let status = object["status"]?.stringValue else { throw TransportError.malformedData }
-        let metadata = object["metadata"]?.objectValue ?? [:]
+        let isCLI = runtimeId == "runtime.codex" || runtimeId == "runtime.cloudcode"
+        // Native CLI status is flat; Web status carries a metadata object.
+        let metadata = object["metadata"]?.objectValue ?? (isCLI ? object : [:])
         let backgroundTaskStatus: BackgroundTaskStatusSnapshot? = {
             guard let value = metadata["backgroundTaskStatus"] else { return nil }
             return try? value.decode(BackgroundTaskStatusSnapshot.self)
@@ -480,14 +483,16 @@ extension Transport {
             sessionId: sessionId,
             state: .server(status),
             browserConnected: object["browserConnected"]?.boolValue,
-            updatedAt: object["updatedAt"]?.stringValue.flatMap(RemoteAIDate.parse),
+            updatedAt: (object["updatedAt"]?.stringValue
+                ?? (isCLI ? metadata["lastProgressAt"]?.stringValue : nil)).flatMap(RemoteAIDate.parse),
             lastActivityAt: metadata["lastActivityAt"]?.stringValue.flatMap(RemoteAIDate.parse),
             lastProgressStatus: metadata["lastProgressStatus"]?.stringValue,
             lastProgressAt: metadata["lastProgressAt"]?.stringValue.flatMap(RemoteAIDate.parse),
             providerSurfaceIssue: providerIssue,
             providerSurfaceState: metadata["providerSurfaceState"]?.stringValue,
             providerSurfaceObservedAt: metadata["providerSurfaceObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse),
-            backgroundTaskStatus: backgroundTaskStatus
+            backgroundTaskStatus: backgroundTaskStatus,
+            cliMetadata: isCLI ? metadata : nil
         )
     }
 

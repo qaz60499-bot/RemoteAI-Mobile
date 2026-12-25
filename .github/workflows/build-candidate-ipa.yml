@@ -290,8 +290,10 @@ jobs:
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCLIHistoryFollowsSourceCursorWithUnorderedSameTimestampIDs \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testLateCLIRecentHistoryDoesNotRestoreDeletedSession \
             -only-testing:RemoteAIMobileTests/CLIMobileTests/testCodexArchiveAcknowledgementInvalidatesInFlightHistoryWithoutAnEvent \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testVisibleCLIRecoversMissedFinalWithoutResendingOrReopening \
+            -only-testing:RemoteAIMobileTests/CLIMobileTests/testFlatCLIStatusPreservesProgressRevisionAndInputMetadata \
             | tee build/cli-new-session-unit.log
-          grep -E 'Executed 33 tests, with 0 failures' build/cli-new-session-unit.log
+          grep -E 'Executed 35 tests, with 0 failures' build/cli-new-session-unit.log
 
       - name: Verify unchanged queue regression evidence
         if: inputs.gate == 'queue-receipt-ui'

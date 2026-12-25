@@ -2814,6 +2814,9 @@ final class WorkspaceStore: ObservableObject {
                 sessionId: sessionId
             )
             guard machine.state == .online, !isSuspended else { return nil }
+            if let metadata = snapshot.cliMetadata {
+                await syncCLIStatusMetadata(metadata, for: sessionId)
+            }
             let liveActivityAt = liveRunActivityAtBySession[sessionId]
             let remoteEvidenceAt = [snapshot.lastProgressAt, snapshot.lastActivityAt].compactMap { $0 }.max()
             let staleIdleSnapshot: Bool

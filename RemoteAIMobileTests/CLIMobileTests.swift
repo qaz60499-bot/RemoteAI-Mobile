@@ -5,6 +5,55 @@ import Combine
 @testable import RemoteAIMobile
 
 final class CLIMobileTests: XCTestCase {
+    @MainActor
+    func testVisibleCLIRecoversMissedFinalWithoutResendingOrReopening() async throws {
+        let revision = Date(timeIntervalSince1970: 1_800_000_000)
+        let sessionId = "native-missed-final"
+        let metadata: [String: JSONValue] = [
+            "sessionId": .string(sessionId), "status": .string("idle"),
+            "cliState": .string("completed"), "controlMode": .string("native-queue"),
+            "lastProgressAt": .string(RemoteAIDate.string(revision)),
+            "lastObservedAt": .string(RemoteAIDate.string(revision)),
+        ]
+        let transport = WorkbenchProbeTransport(nativeStatusSnapshots: [metadata])
+        try await transport.connect()
+        let store = WorkspaceStore(transport: transport, cache: try SQLiteStore.inMemory())
+        store.machine = MachineMetadata(id: "my-pc", name: "Test", state: .online)
+        let runtime = RuntimeDescriptor(id: "runtime.codex", machineId: "my-pc", kind: .codex, name: "Codex")
+        let instance = InstanceDescriptor(id: "codex.remoteai", runtimeId: runtime.id, name: "CLI", subtitle: nil)
+        store.runtimes = [runtime]
+        store.instances = [instance]
+        store.sessions = [SessionDescriptor(id: sessionId, instanceId: instance.id, title: "Test", state: .idle, updatedAt: revision)]
+        await transport.appendHistoryMessage(ServerMessage(messageId: "missed-user", sessionId: sessionId,
+            role: "user", content: "Reply OK", externalId: nil, createdAt: revision.addingTimeInterval(-5)))
+        await store.loadCLIConversation(sessionId)
+        XCTAssertEqual(store.messagesBySession[sessionId]?.filter { $0.role == .assistant }.count, 0)
+        // Persist a server reply without yielding any live event.
+        await transport.appendHistoryMessage(ServerMessage(messageId: "missed-final", sessionId: sessionId,
+            role: "assistant", content: "OK", externalId: nil, createdAt: revision))
+        await store.synchronizeVisibleSession(sessionId)
+        XCTAssertEqual(store.messagesBySession[sessionId]?.filter { $0.role == .assistant }.map(\.text), ["OK"])
+        XCTAssertEqual(store.cliStatus[sessionId]?["cliState"], .string("completed"))
+        let readsBefore = await transport.commands.filter { $0.action == "loadRecentMessages" }.count
+        await store.synchronizeVisibleSession(sessionId)
+        let commands = await transport.commands
+        XCTAssertEqual(commands.filter { $0.action == "loadRecentMessages" }.count, readsBefore)
+        XCTAssertFalse(commands.contains { ["sendMessage", "createSession", "recoverCLISession"].contains($0.action) })
+        await store.suspend()
+    }
+
+    func testFlatCLIStatusPreservesProgressRevisionAndInputMetadata() async throws {
+        let at = "2026-12-25T05:20:16.914Z"
+        let transport = WorkbenchProbeTransport(nativeStatusSnapshots: [[
+            "sessionId": .string("s"), "status": .string("idle"),
+            "lastProgressAt": .string(at), "controlMode": .string("native-queue"),
+        ]])
+        let status = try await transport.sessionStatus(machineId: "my-pc", runtimeId: "runtime.codex", instanceId: "codex.remoteai", sessionId: "s")
+        XCTAssertEqual(status.updatedAt, RemoteAIDate.parse(at))
+        XCTAssertEqual(status.lastProgressAt, RemoteAIDate.parse(at))
+        XCTAssertEqual(status.cliMetadata?["controlMode"], .string("native-queue"))
+    }
+
     func testHomeKeepsLiveAmbiguousWindowsVisibleWithoutGrantingNativeInput() {
         let metadata: [String: JSONValue] = ["processAlive": .bool(true), "pid": .number(77),
             "processStartedAt": .string("2026-11-27T09:00:00Z"), "lastObservedAt": .string("2026-11-27T10:00:00Z"),
@@ -3740,6 +3789,7 @@ private actor WorkbenchProbeTransport: Transport {
     private var nextNativeStatusSnapshot = 0
     private var lostCreateReply: TransportError?
     func loseNextCreateReply(_ error: TransportError) { lostCreateReply = error }
+    func appendHistoryMessage(_ message: ServerMessage) async { await base.appendHistoryMessage(message) }
     init(scenario: MockScenario = .normal, liveSessionOverride: [ServerSession]? = nil,
          nativeStatusSnapshots: [[String: JSONValue]] = [], legacyDirectory: Bool = false) {
         base = MockTransport(scenario: scenario, historyCount: 0, cliMobile: true)

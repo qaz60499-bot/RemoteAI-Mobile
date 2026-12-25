@@ -2702,15 +2702,12 @@ struct CLIConversationView: View {
             }
             guard !Task.isCancelled else { return }
             guard online else { return }
-            var lastRequestedAt = Date()
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: 2_500_000_000) } catch { return }
                 guard visible && scenePhase == .active && online else { return }
-                let observed = snapshot["lastObservedAt"]?.stringValue.flatMap(RemoteAIDate.parse)
-                if CLIWorkbenchPolicy.needsStatusSync(lastObservedAt: observed, lastRequestedAt: lastRequestedAt) {
-                    await refresh()
-                    lastRequestedAt = Date()
-                }
+                // Share the existing active/idle throttle and revision watermark.
+                // A missed final push must recover history, not only the status label.
+                await store.synchronizeVisibleSession(session.id)
             }
         }
     }
